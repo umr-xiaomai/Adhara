@@ -1,0 +1,9 @@
+# Adhara2 — GPU Dynamic-Memory Neural Brain Dependencies
+# Install PyTorch matching your CUDA driver first (RTX 4090 / Pro 6000 / A100 / A800):
+#   pip install torch --index-url https://download.pytorch.org/whl/cu124
+torch>=2.4.0
+numpy>=1.26.0
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0
+websockets>=12.0

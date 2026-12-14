@@ -1,0 +1,385 @@
+"""Commit a sleep update only after checking independent old knowledge and new learning."""
+
+from __future__ import annotations
+
+import math
+import random
+import time
+from collections.abc import Sequence
+from copy import copy
+from itertools import chain
+from statistics import fmean
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+from .config import PAD_ID, default_latent_state
+from .model import AdharaNeuralBrain
+from .sleep_replay import PreferenceReplayPair, ReplayEpisode, SleepConsolidator, _NonFiniteSleepUpdate
+
+
+_TRUSTED_SOURCES = frozenset({
+    "verified_lab", "human_correction", "positive_feedback", "live_feed",
+    "memory_inject", "forced_memory", "human_teaching",
+})
+_TRUSTED_PREF_SOURCES = frozenset({
+    "human_correction", "explicit_preference", "implicit_correction",
+})
+_TRUSTED_ANCHOR_SOURCES = _TRUSTED_SOURCES | {"sleep_anchor"}
+_MIN_NEW_LOSS_DROP = 1e-6
+
+
+def _cpu_copy(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.detach().to(device="cpu", copy=True)
+
+
+class _SleepSnapshot:
+    def __init__(self, model: AdharaNeuralBrain) -> None:
+        self.model = model
+        self.config = copy(model.config)
+        self.rope_bucket = model._rope_bucket_len
+        self.parameters = dict(model.named_parameters())
+        self.weights = {name: _cpu_copy(param) for name, param in self.parameters.items()}
+        self.gradients = [(param, param.grad, param.requires_grad) for param in self.parameters.values()]
+        self.expert_flags = [
+            (exp, exp.frozen)
+            for block in model.blocks
+            for exp in getattr(block.ffn, "micro_experts", ())
+        ]
+
+        # Keep the original registrations so a rollback can also undo depth or width growth.
+        self.modules = [
+            (module, module._modules.copy(), module._parameters.copy(), module._buffers.copy(), module.training)
+            for module in model.modules()
+        ]
+        # RoPE caches are replaced rather than mutated in-place, so their old references suffice.
+        self.buffers = [
+            (buffer, _cpu_copy(buffer)) for name, buffer in model.named_buffers()
+            if name not in ("_rope_cos", "_rope_sin")
+        ]
+
+        self.banks = []
+        for block in model.blocks:
+            memory = block.memory
+            banks = memory.grown_banks
+            entries = [(bank, bank.copy()) for bank in banks]
+            self.banks.append((memory, banks, entries, memory.top_k_banks))
+            self.buffers.extend(
+                (value, _cpu_copy(value)) for _, entry in entries for value in entry.values()
+                if isinstance(value, torch.Tensor)
+            )
+
+    @torch.no_grad()
+    def rollback(self) -> None:
+        for module, children, parameters, buffers, _ in self.modules:
+            module._modules.clear()
+            module._modules.update(children)
+            module._parameters.clear()
+            module._parameters.update(parameters)
+            module._buffers.clear()
+            module._buffers.update(buffers)
+        vars(self.model.config).update(vars(self.config))
+        self.model._rope_bucket_len = self.rope_bucket
+
+        for memory, banks, entries, top_k in self.banks:
+            banks[:] = [bank for bank, _ in entries]
+            memory.grown_banks = banks
+            memory.top_k_banks = top_k
+            for bank, entry in entries:
+                bank.clear()
+                bank.update(entry)
+
+        for name, param in self.parameters.items():
+            param.copy_(self.weights[name])
+        for tensor, value in self.buffers:
+            tensor.copy_(value)
+        for exp, was_frozen in self.expert_flags:
+            exp.frozen = was_frozen
+
+    def restore_runtime(self) -> None:
+        for module, _, _, _, training in self.modules:
+            module.training = training
+        for param, grad, req_grad in self.gradients:
+            param.grad = grad
+            param.requires_grad = req_grad
+
+
+def _valid_episode(episode: ReplayEpisode, tokens: tuple[int, ...], vocab_size: int) -> bool:
+    return (
+        len(tokens) >= 2
+        and any(token != PAD_ID for token in tokens[1:])
+        and all(0 <= token < vocab_size for token in tokens)
+        and all(math.isfinite(value) for value in episode.affect)
+    )
+
+
+@torch.no_grad()
+def _evaluate(
+    consolidator: SleepConsolidator,
+    probes: Sequence[ReplayEpisode],
+    new_examples: Sequence[ReplayEpisode],
+    *,
+    tokenizer: Any | None = None,
+    pref_examples: Sequence[PreferenceReplayPair] = (),
+) -> dict[str, Any]:
+    model = consolidator.model
+    model.eval()
+    device = model.tok_emb.weight.device
+
+    def losses(episodes: Sequence[ReplayEpisode], *, live: bool) -> list[float]:
+        values = []
+        for episode in episodes:
+            x, y, affect = consolidator._collate((episode,), device)
+            logits = model(x, affect=affect, use_live_memory=live)["logits"]
+            value = float(F.cross_entropy(logits[0].float(), y[0], ignore_index=PAD_ID))
+            if not math.isfinite(value):
+                raise _NonFiniteSleepUpdate("non-finite evaluation loss")
+            values.append(value)
+            del logits
+        return values
+
+    def pref_margins() -> list[float]:
+        if tokenizer is None or not pref_examples:
+            return []
+        aff = torch.tensor([default_latent_state(model.config.affect_dim)], dtype=torch.float32, device=device)
+        margins = []
+        for pair in pref_examples:
+            enc = consolidator._encode_preference(tokenizer, pair, model.config.max_seq_len)
+            if enc is None:
+                continue
+            c_ids, r_ids, p_len = enc
+            c_lp = float(consolidator._response_avg_logp(c_ids, p_len, device=device, amp_dtype=None, affect=aff).item())
+            r_lp = float(consolidator._response_avg_logp(r_ids, p_len, device=device, amp_dtype=None, affect=aff).item())
+            m = c_lp - r_lp
+            if not math.isfinite(m):
+                raise _NonFiniteSleepUpdate("non-finite preference margin")
+            margins.append(m)
+        return margins
+
+    # A live forward refreshes grown-bank access times. Evaluation must not affect pruning.
+    access_times = [
+        (bank, bank.get("last_accessed_at"))
+        for block in model.blocks for bank in block.memory.grown_banks
+    ]
+    probe_losses = losses(probes, live=False)
+    try:
+        live_probe_losses = losses(probes, live=True)
+    finally:
+        for bank, last_accessed in access_times:
+            if last_accessed is None:
+                bank.pop("last_accessed_at", None)
+            else:
+                bank["last_accessed_at"] = last_accessed
+
+    new_vals = losses(new_examples, live=False) if new_examples else []
+    p_margins = pref_margins()
+    result: dict[str, Any] = {
+        "probe_loss": fmean(probe_losses),
+        "probe_losses": probe_losses,
+        "live_probe_loss": fmean(live_probe_losses),
+        "live_probe_losses": live_probe_losses,
+        "new_loss": fmean(new_vals) if new_vals else None,
+    }
+    if p_margins:
+        result["preference_margin"] = fmean(p_margins)
+    return result
+
+
+@torch.no_grad()
+def _finite_model(model: AdharaNeuralBrain) -> bool:
+    grown_tensors = (
+        value for block in model.blocks for bank in block.memory.grown_banks
+        for value in bank.values() if isinstance(value, torch.Tensor)
+    )
+    for tensor in chain(model.parameters(), model.buffers(), grown_tensors):
+        if tensor.is_floating_point() and tensor.numel():
+            # Reduce to two scalars without allocating a mask the size of a parameter.
+            if not bool(torch.isfinite(torch.stack(torch.aminmax(tensor))).all()):
+                return False
+    return True
+
+
+def guarded_sleep(
+    consolidator: SleepConsolidator,
+    *,
+    probes: Sequence[ReplayEpisode],
+    steps: int,
+    batch_size: int,
+    relax_blend: float,
+    seed: int | None = None,
+    max_loss_increase: float = 0.05,
+    tokenizer: Any | None = None,
+    simpo_beta: float = 2.0,
+    simpo_gamma: float = 0.5,
+    simpo_weight: float = 0.35,
+    train_experts_only: bool = False,
+) -> dict:
+    """Try training and pruning under exclusive access to the model and replay buffer.
+
+    ``before`` and ``after`` contain next-token losses in nats on the same data.
+    Each probe is checked with both slow and live memory. The mean slow loss on
+    a fixed sample of new replay must improve. Skipped or unavailable scores are None.
+    The legacy training report describes the attempt; pruning and replay counters
+    are committed only on acceptance. Unexpected exceptions propagate after rollback.
+    """
+    if not math.isfinite(max_loss_increase) or max_loss_increase < 0.0:
+        raise ValueError("max_loss_increase must be finite and non-negative")
+    if not math.isfinite(relax_blend) or not 0.0 <= relax_blend <= 1.0:
+        raise ValueError("relax_blend must be in [0, 1]")
+
+    report: dict[str, Any] = {
+        "accepted": False,
+        "reason": "missing_probes",
+        "before": None,
+        "after": None,
+        "max_probe_loss_increase": None,
+        "new_eval_count": 0,
+        "pruned_memory_banks": 0,
+        "steps_run": 0,
+        "episodes_replayed": 0,
+        "preference_pairs_replayed": 0,
+        "anchor_replayed": 0,
+        "expired_purged": 0,
+        "loss_before": 0.0,
+        "loss_after": 0.0,
+        "relaxed_blend": 0.0,
+        "drift_before_relax": None,
+        "drift_after_relax": None,
+        "elapsed_s": 0.0,
+    }
+    if not probes:
+        return report
+    if steps <= 0:
+        return dict(report, reason="no_steps")
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+
+    model = consolidator.model
+    buffer = consolidator.buffer
+    probe_items = tuple(probes)
+    context_len = max(2, model.config.max_seq_len)
+    vocab_size = model.tok_emb.num_embeddings
+    probe_tokens = {tuple(ep.token_ids[-context_len:]) for ep in probe_items}
+    if any(not _valid_episode(ep, tuple(ep.token_ids[-context_len:]), vocab_size) for ep in probe_items):
+        return dict(report, reason="invalid_probes")
+    pending_prefs_raw = (
+        [
+            p for p in getattr(buffer, "preference_pairs", ())
+            if not p.consolidated
+            and p.source in _TRUSTED_PREF_SOURCES
+            and consolidator._encode_preference(tokenizer, p, context_len) is not None
+        ]
+        if tokenizer is not None
+        else []
+    )
+    if not buffer.episodes and not pending_prefs_raw:
+        return dict(report, reason="empty_replay")
+
+    def eligible(episode: ReplayEpisode, sources: frozenset[str]) -> bool:
+        tokens = tuple(episode.token_ids[-context_len:])
+        return (
+            episode.source in sources and math.isfinite(episode.reward) and episode.reward >= 0.0
+            and tokens not in probe_tokens and _valid_episode(episode, tokens, vocab_size)
+        )
+
+    pending = [ep for ep in buffer.episodes if not ep.consolidated and eligible(ep, _TRUSTED_SOURCES)]
+    if not pending and not pending_prefs_raw:
+        return dict(report, reason="no_new_replay")
+    anchors = [ep for ep in consolidator.anchor_episodes if eligible(ep, _TRUSTED_ANCHOR_SOURCES)]
+    staged = copy(buffer)
+    pairs = [(ep, copy(ep)) for ep in pending]
+    staged.episodes = [candidate for _, candidate in pairs]
+    pref_pairs_map = [(p, copy(p)) for p in pending_prefs_raw]
+    staged.preference_pairs = [candidate for _, candidate in pref_pairs_map]
+
+    now = time.time()
+    replay_seed = random.Random().getrandbits(64) if seed is None else seed
+    # The fixed evaluation sample covers the first replay draw, including when anchors share its batch.
+    new_examples = staged.sample(batch_size, now=now, rng=random.Random(replay_seed)) if staged.episodes else []
+    eval_prefs = [cand for _, cand in pref_pairs_map[: min(8, len(pref_pairs_map))]]
+    report["new_eval_count"] = len(new_examples)
+
+    snapshot = _SleepSnapshot(model)
+    updated_replay: list[tuple[ReplayEpisode, int, bool]] = []
+    updated_prefs: list[tuple[PreferenceReplayPair, int, bool]] = []
+    try:
+        report["before"] = _evaluate(
+            consolidator, probe_items, new_examples, tokenizer=tokenizer, pref_examples=eval_prefs,
+        )
+        for param in snapshot.parameters.values():
+            param.grad = None
+
+        consolidator.buffer = staged
+        try:
+            with torch.enable_grad():
+                replay_report = consolidator.consolidate(
+                    steps=steps, batch_size=batch_size, relax_blend=relax_blend, seed=replay_seed,
+                    anchor_episodes=anchors, purge_expired=False, now=now, _guard_weights=snapshot.weights,
+                    tokenizer=tokenizer, preference_pairs=staged.preference_pairs,
+                    simpo_beta=simpo_beta, simpo_gamma=simpo_gamma, simpo_weight=simpo_weight,
+                    train_experts_only=train_experts_only,
+                )
+        finally:
+            consolidator.buffer = buffer
+
+        for name, value in replay_report.items():
+            report[name] = None if isinstance(value, float) and not math.isfinite(value) else value
+        if any(isinstance(value, float) and not math.isfinite(value) for value in replay_report.values()):
+            raise _NonFiniteSleepUpdate("non-finite consolidation report")
+        if not report["episodes_replayed"] and not report.get("preference_pairs_replayed", 0):
+            return dict(report, reason="no_update")
+
+        pruned_count = model.prune_memory_banks(
+            idle_window_seconds=buffer.short_term_window_hours * 3600.0,
+        )["banks_pruned_total"]
+        if not _finite_model(model):
+            raise _NonFiniteSleepUpdate("non-finite model state")
+
+        before = report["before"]
+        after = report["after"] = _evaluate(
+            consolidator, probe_items, new_examples, tokenizer=tokenizer, pref_examples=eval_prefs,
+        )
+        increase = max(
+            end - start for key in ("probe_losses", "live_probe_losses")
+            for start, end in zip(before[key], after[key])
+        )
+        report["max_probe_loss_increase"] = increase
+        if increase > max_loss_increase:
+            return dict(report, reason="probe_regression")
+        if new_examples:
+            if before["new_loss"] - after["new_loss"] <= _MIN_NEW_LOSS_DROP:
+                return dict(report, reason="no_new_gain")
+        elif eval_prefs:
+            if after.get("preference_margin", 0.0) - before.get("preference_margin", 0.0) <= _MIN_NEW_LOSS_DROP:
+                return dict(report, reason="no_new_gain")
+
+        for original, candidate in pairs:
+            if candidate.rehearsals == original.rehearsals:
+                continue
+            updated_replay.append((original, original.rehearsals, original.consolidated))
+            original.rehearsals = candidate.rehearsals
+            original.consolidated = candidate.consolidated
+        for original_p, candidate_p in pref_pairs_map:
+            if candidate_p.rehearsals == original_p.rehearsals:
+                continue
+            updated_prefs.append((original_p, original_p.rehearsals, original_p.consolidated))
+            original_p.rehearsals = candidate_p.rehearsals
+            original_p.consolidated = candidate_p.consolidated
+        report.update(accepted=True, reason="accepted", pruned_memory_banks=pruned_count)
+        return report
+    except _NonFiniteSleepUpdate:
+        reason = "non_finite_before" if report["before"] is None else "non_finite"
+        return dict(report, reason=reason)
+    finally:
+        try:
+            if not report["accepted"]:
+                for episode, rehearsals, consolidated in reversed(updated_replay):
+                    episode.rehearsals = rehearsals
+                    episode.consolidated = consolidated
+                for pref, rehearsals, consolidated in reversed(updated_prefs):
+                    pref.rehearsals = rehearsals
+                    pref.consolidated = consolidated
+                snapshot.rollback()
+        finally:
+            snapshot.restore_runtime()

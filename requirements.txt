@@ -1,0 +1,6 @@
+numpy>=1.24
+fastapi>=0.115,<1
+anyio>=4,<5
+uvicorn>=0.32,<1
+websockets>=13,<17
+pydantic>=2.9,<3

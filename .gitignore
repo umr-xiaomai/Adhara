@@ -1,0 +1,49 @@
+# Virtual environments & Python caches
+.venv/
+.venv*/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Large training corpora & datasets (~24 GB local cache)
+corpora/
+corpora_v43/
+*.jsonl.gz
+*.parquet
+*.bin
+*.tar.gz
+*.tgz
+*.zip
+
+# Trained neural weights, soul snapshots & runtime state
+souls/
+runs/
+*.pt
+*.pth
+*.safetensors
+
+# Local review copies, experiment artifacts & logs
+work/
+tmp/
+*.log
+
+# Secrets, private keys & machine-specific tunnel scripts
+.env
+.env.*
+*.env
+*.pem
+*.key
+open_ascend_web.bat
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

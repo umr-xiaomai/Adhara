@@ -1,0 +1,1012 @@
+<!doctype html>
+<!--
+  Adhara2 — Live Neural Brain & Dynamic VRAM Memory Visualizer
+  Visual aesthetic inspired by HALOFLUX by Ryder191 (https://github.com/Ryder191/haloflux).
+  Original implementation driven by real-time 12-layer neural telemetry from Adhara2.
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>ADHARA2 // NEURAL BRAIN TELEMETRY</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #08090b;
+  --panel: #0e0f12;
+  --line: #23262c;
+  --line2: #393d46;
+  --text: #cfd2d8;
+  --dim: #6c707a;
+  --faint: #3c4048;
+  --white: #f4f5f7;
+  --pink: #f0a6c6;
+  --teal: #98e0cf;
+  --blue: #5aa7ff;
+  --amber: #f2b84b;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  block-size: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+.app {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  block-size: 100dvh;
+}
+
+/* ---------- header ---------- */
+header {
+  display: grid;
+  grid-template-columns: minmax(340px, 2.35fr) repeat(5, minmax(0, 1fr));
+  align-items: end;
+  gap: 0 8px;
+  border-block-end: 1px solid var(--line);
+  padding: 10px 18px 0;
+  background: #0a0b0d;
+}
+.brand { min-inline-size: 0; overflow: hidden; }
+.brand h1 {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 800;
+  letter-spacing: 1.1px;
+  color: var(--white);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.brand p {
+  margin: 3px 0 9px;
+  font-size: 8.5px;
+  color: var(--dim);
+  letter-spacing: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kpi {
+  padding: 0 10px 9px;
+  position: relative;
+}
+.kpi .k {
+  font-size: 9px;
+  color: var(--dim);
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+}
+.kpi .v {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--white);
+  font-variant-numeric: tabular-nums;
+  margin-block-start: 2px;
+}
+.kpi .v.pink { color: var(--pink); }
+.kpi .v.teal { color: var(--teal); }
+.kpi .seg {
+  position: absolute;
+  inset-inline: 10px 0;
+  inset-block-end: -1px;
+  block-size: 2px;
+  background: var(--line);
+}
+.kpi .seg i {
+  display: block;
+  block-size: 100%;
+  background: var(--text);
+  inline-size: 0;
+  transition: inline-size 0.8s ease;
+}
+
+/* ---------- stage ---------- */
+.stage {
+  position: relative;
+  min-block-size: 0;
+  overflow: hidden;
+  background: #060709;
+}
+#stage {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  display: block;
+}
+.stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    repeating-linear-gradient(0deg, rgba(0, 0, 0, .18) 0 1px, transparent 1px 3px),
+    radial-gradient(ellipse at 40% 50%, transparent 56%, rgba(0, 0, 0, .58) 100%);
+}
+.ov {
+  position: absolute;
+  font-size: 10px;
+  letter-spacing: 1px;
+  color: var(--text);
+  z-index: 3;
+}
+.topbar-actions {
+  inset-block-start: 10px;
+  inset-inline-end: 14px;
+  display: flex;
+  gap: 6px;
+}
+.hud-btn {
+  border: 1px solid var(--line2);
+  padding: 4px 10px;
+  background: rgba(8, 9, 11, 0.84);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.9px;
+  text-decoration: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.hud-btn:hover {
+  border-color: var(--white);
+  color: var(--white);
+}
+.hud-btn.active {
+  background: rgba(152, 224, 207, 0.16);
+  border-color: var(--teal);
+  color: var(--teal);
+}
+.chk {
+  inset-inline-start: 0;
+  inset-block-start: 0;
+  will-change: transform;
+  background: rgba(8, 9, 11, 0.86);
+  border: 1px solid var(--line2);
+  padding: 6px 10px;
+  pointer-events: none;
+}
+.chk b {
+  display: block;
+  font-size: 8px;
+  color: var(--dim);
+  font-weight: 600;
+  margin-block-end: 3px;
+  letter-spacing: 1.2px;
+}
+.chk span {
+  font-size: 12px;
+  color: var(--white);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.status {
+  inset-inline-end: 16px;
+  inset-block-end: 12px;
+  text-align: right;
+  pointer-events: none;
+}
+.status .big {
+  font-size: 11px;
+  color: var(--white);
+  font-weight: 800;
+}
+.status .sm {
+  color: var(--dim);
+  font-size: 8.5px;
+  margin-block-start: 2px;
+}
+.layer-badge {
+  inset-inline-start: 16px;
+  inset-block-end: 12px;
+  pointer-events: none;
+}
+.layer-badge .big {
+  font-size: 10px;
+  color: var(--teal);
+  font-weight: 700;
+}
+.layer-badge .sm {
+  font-size: 8.5px;
+  color: var(--dim);
+  margin-block-start: 2px;
+}
+
+/* ---------- bottom 8 telemetry panels ---------- */
+.panels {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 8px 12px 10px;
+  border-block-start: 1px solid var(--line);
+  background: #0a0b0d;
+}
+.p {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 7px 10px 6px;
+  block-size: clamp(114px, 16.5dvh, 162px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-inline-size: 0;
+}
+.p h3 {
+  margin: 0 0 5px;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 1.3px;
+  color: var(--white);
+  white-space: nowrap;
+  display: flex;
+  justify-content: space-between;
+}
+.p h3 em {
+  font-style: normal;
+  color: var(--dim);
+  font-weight: 400;
+}
+.p .cap {
+  margin-block-start: auto;
+  font-size: 8px;
+  color: var(--dim);
+  padding-block-start: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p canvas {
+  inline-size: 100%;
+  flex: 1;
+  min-block-size: 0;
+  display: block;
+}
+
+.feed {
+  flex: 1;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  font-size: 9px;
+  line-height: 1.42;
+  overflow: hidden;
+}
+.feed div {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--dim);
+}
+.feed div:last-child {
+  color: var(--white);
+  font-weight: 600;
+}
+.tag { display: inline-block; inline-size: 46px; font-weight: 800; }
+.tag.mem { color: var(--pink); }
+.tag.step { color: var(--teal); }
+.tag.think { color: var(--blue); }
+
+.code {
+  flex: 1;
+  min-block-size: 0;
+  font-size: 9px;
+  line-height: 1.46;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.code div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.code .ln { color: var(--faint); margin-inline-end: 8px; }
+.code .fn { color: var(--white); font-weight: 700; }
+.code .op { color: var(--dim); }
+.code .val { color: var(--teal); }
+.caret {
+  display: inline-block;
+  inline-size: 6px;
+  block-size: 9px;
+  background: var(--white);
+  vertical-align: -1px;
+  animation: blink 1s steps(1) infinite;
+}
+@keyframes blink { 50% { opacity: 0; } }
+
+.routes {
+  display: grid;
+  grid-template-columns: 1.35fr repeat(3, 1fr);
+  gap: 3px 6px;
+  font-size: 8.5px;
+  align-content: start;
+}
+.routes .h { color: var(--dim); font-weight: 800; letter-spacing: 0.8px; }
+.routes .nm { color: var(--text); white-space: nowrap; overflow: hidden; }
+.chip {
+  display: inline-block;
+  padding: 0 4px;
+  border: 1px solid var(--line2);
+  border-radius: 2px;
+  color: var(--faint);
+  line-height: 12px;
+  text-align: center;
+}
+.chip.on { background: #d6d8dd; color: #000; border-color: #d6d8dd; font-weight: 700; }
+.chip.done { background: rgba(152, 224, 207, 0.16); color: var(--teal); border-color: rgba(152, 224, 207, 0.45); }
+.chip.pk { background: rgba(240, 166, 198, 0.2); color: var(--pink); border-color: rgba(240, 166, 198, 0.45); }
+
+.layers-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px 10px;
+  font-size: 8.5px;
+  align-content: start;
+}
+.lg {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.lg .id { color: var(--faint); inline-size: 20px; }
+.lg .cells { display: flex; gap: 1px; }
+.lg .cells i { inline-size: 7px; block-size: 7px; background: #1c1f25; }
+.lg .st { color: var(--dim); font-variant-numeric: tabular-nums; margin-inline-start: auto; }
+.lg .st.hi { color: var(--white); }
+
+@media (max-width: 1020px) {
+  html, body { overflow: auto; }
+  .app { block-size: auto; }
+  .stage { block-size: 58dvh; }
+  header { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 0; }
+  .brand { grid-column: 1 / -1; }
+  .panels { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .p { block-size: 148px; }
+}
+@media (max-width: 560px) {
+  .panels { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <h1>ADHARA2 / DYNAMIC NEURAL BRAIN</h1>
+      <p id="brand-sub">ZERO PRETRAINED BASE · TITANS LIVE MEMORY · DYNAMIC NEUROGENESIS</p>
+    </div>
+    <div class="kpi"><div class="k">TRAIN STEP</div><div class="v" id="k-step">-</div><div class="seg"><i id="s-step"></i></div></div>
+    <div class="kpi"><div class="k">NEURAL LAYERS</div><div class="v pink" id="k-layers">20</div><div class="seg"><i id="s-layers" style="width:100%"></i></div></div>
+    <div class="kpi"><div class="k">VAL LOSS</div><div class="v teal" id="k-loss">-</div><div class="seg"><i id="s-loss"></i></div></div>
+    <div class="kpi"><div class="k">MEM SURPRISE</div><div class="v" id="k-surp">-</div><div class="seg"><i id="s-surp"></i></div></div>
+    <div class="kpi"><div class="k" id="k-vram-lbl">ACCELERATOR HBM</div><div class="v" id="k-vram">-</div><div class="seg"><i id="s-vram"></i></div></div>
+  </header>
+
+  <div class="stage" id="stageWrap">
+    <canvas id="stage"></canvas>
+    <div class="ov topbar-actions">
+      <a class="hud-btn" href="./">← OVERVIEW</a>
+      <a class="hud-btn" id="openwebui-link" href="chat" target="_blank" rel="noopener">ADHARA CHAT ↗</a>
+      <button type="button" class="hud-btn active" id="btn-cam">AUTO CAM</button>
+      <button type="button" class="hud-btn" id="btn-full">FULLSCREEN</button>
+    </div>
+    <div class="ov chk" id="chk">
+      <b id="chkK">TITANS MEMORY UPDATE</b>
+      <span id="chkV">W_t = (1 − α_t) W_{t-1} + S_t</span>
+    </div>
+    <div class="ov layer-badge">
+      <div class="big" id="lb-top">SYNAPTIC CORE · 365.3M SLOW + 21.0M LIVE HBM</div>
+      <div class="sm" id="lb-sub">Inspired by HALOFLUX · real-time checkpoint &amp; accelerator feed</div>
+    </div>
+    <div class="ov status">
+      <div class="big" id="stBig">SYNCING TELEMETRY…</div>
+      <div class="sm" id="stSub">70% ZH · 25% EN · 5% MULTI · 32,768 ByteBPE</div>
+    </div>
+  </div>
+
+  <section class="panels">
+    <div class="p">
+      <h3>EMERGENCE / THOUGHT FEED <em id="p-feed-cnt">live</em></h3>
+      <div class="feed" id="feed"></div>
+    </div>
+    <div class="p">
+      <h3>HOMEOSTASIS VECTOR FIELD <em id="p-homeo-val">4D affect</em></h3>
+      <canvas id="cAffect"></canvas>
+      <div class="cap" id="capAffect">energy · boredom · valence · social_drive</div>
+    </div>
+    <div class="p">
+      <h3>FAST-WEIGHT KERNEL WORKSPACE <em>fp32 inner</em></h3>
+      <div class="code" id="code"></div>
+    </div>
+    <div class="p">
+      <h3><span id="lbl-field-n">12</span>-LAYER WEIGHT FIELD <em>W1 · W2 · QKV · FFN</em></h3>
+      <canvas id="cField"></canvas>
+      <div class="cap" id="capField">real layer tensor norms extracted from live soul.pt</div>
+    </div>
+    <div class="p">
+      <h3>POST-NATAL STAGE PIPELINE <em>auto-chain</em></h3>
+      <div class="routes" id="routes"></div>
+      <div class="cap">same scratch weights · zero base swap</div>
+    </div>
+    <div class="p">
+      <h3>LOSS &amp; SURPRISE TRAJECTORY <em id="p-loss-rng">live</em></h3>
+      <canvas id="cCurve"></canvas>
+      <div class="cap">train (pink) · val (teal) · surprise (amber)</div>
+    </div>
+    <div class="p">
+      <h3><span id="lbl-layers-n">12</span> COGNITIVE LAYERS / GATES <em>α · η · θ</em></h3>
+      <div class="layers-grid" id="layersGrid"></div>
+      <div class="cap">learned forgetting &amp; write plasticity gates</div>
+    </div>
+    <div class="p">
+      <h3>MULTILINGUAL CORPUS MATRIX <em>70 / 25 / 5</em></h3>
+      <canvas id="cMatrix"></canvas>
+      <div class="cap">70% ZH · 25% EN · 5% OTHER · zero pretrained base</div>
+    </div>
+  </section>
+</div>
+
+<script>
+const TAU = Math.PI * 2;
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+const FONT = 'ui-monospace, "SF Mono", Consolas, monospace';
+
+// Native Adhara Chat on same port 6006
+const webuiUrl = `${location.origin}/chat`;
+document.getElementById('openwebui-link').href = webuiUrl;
+
+// ---------- Live Brain Telemetry State ----------
+const BRAIN = {
+  step: 0,
+  target: 12000,
+  trainLoss: 10.5,
+  valLoss: 10.5,
+  surprise: 0.50,
+  tokS: 11000,
+  tokensSeen: 0,
+  gpuUtil: 70,
+  gpuMem: 7100,
+  gpuTotal: 12288,
+  gpuTemp: 59,
+  gpuPower: 320,
+  running: true,
+  stage: 'STAGE 1',
+  homeo: { energy: 0.88, boredom: 0.12, valence: 0.18, social_drive: 0.55 },
+  layers: Array.from({ length: 12 }, (_, i) => ({
+    layer: i, w1_norm: 2.0 + i * 0.08, w2_norm: 2.0 + i * 0.07,
+    drift: 0.05 * i, updates: 0, attn_norm: 15 + i * 0.4, ffn_norm: 24 + i * 0.5,
+    alpha_bias: 0.047, eta_bias: 0.27, theta_bias: 0.73, read_bias: 0.18,
+  })),
+  history: [],
+  samples: [],
+};
+
+// ---------- Canvas Utilities ----------
+function fitCanvas(canvas) {
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(1, Math.floor(rect.width));
+  const h = Math.max(1, Math.floor(rect.height));
+  if (canvas.width !== Math.ceil(w * DPR) || canvas.height !== Math.ceil(h * DPR)) {
+    canvas.width = Math.ceil(w * DPR);
+    canvas.height = Math.ceil(h * DPR);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  return { ctx, w, h };
+}
+
+// ---------- Pre-generated Synaptic Field & Layered Beams ----------
+const SYNAPSES = Array.from({ length: 240 }, (_, i) => ({
+  a1: (i * 2.39996) % TAU,
+  r1: 0.15 + ((i * 73) % 100) / 105,
+  a2: ((i * 1.61803 + 1.1) % TAU),
+  r2: 0.15 + ((i * 41) % 100) / 105,
+  tint: i % 9 === 0 ? 'pink' : (i % 7 === 0 ? 'teal' : 'dim'),
+  phase: (i * 0.37) % TAU,
+}));
+const NODES = Array.from({ length: 48 }, (_, i) => ({
+  a: (i * 2.39996) % TAU,
+  r: 0.1 + Math.sqrt((i + 1) / 50) * 0.85,
+  size: 1.2 + (i % 4) * 0.7,
+  phase: i * 0.6,
+}));
+const BEAMS = Array.from({ length: 190 }, (_, i) => {
+  const layer = i % 5; // 5 depth layers: far, mid, main, near, bounce
+  return {
+    layer,
+    yNorm: (Math.random() - 0.5) * 1.85,
+    len: 0.18 + Math.random() * (layer === 2 ? 0.72 : 0.45),
+    speed: 0.35 + layer * 0.28 + Math.random() * 0.45,
+    offset: Math.random(),
+    thick: layer === 2 ? 2.2 : (layer === 3 ? 1.6 : 0.9),
+    tint: i % 11 === 0 ? 'pink' : (i % 8 === 0 ? 'teal' : (i % 5 === 0 ? 'blue' : 'white')),
+  };
+});
+const PARTICLES = Array.from({ length: 90 }, () => ({
+  x: Math.random(), y: Math.random(), vx: 0, vy: 0,
+}));
+
+// ---------- Main Stage Renderer (HaloFlux-Inspired Orbital Neural Ring) ----------
+const stageCanvas = document.getElementById('stage');
+const chkEl = document.getElementById('chk');
+const chkK = document.getElementById('chkK');
+const chkV = document.getElementById('chkV');
+let autoCam = true;
+document.getElementById('btn-cam').onclick = (e) => {
+  autoCam = !autoCam;
+  e.currentTarget.classList.toggle('active', autoCam);
+};
+document.getElementById('btn-full').onclick = () => {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+  else document.exitFullscreen?.();
+};
+
+const FORMULAS = [
+  () => ['TITANS FAST MEMORY', `W_t = (1 − α) W + S  |  α=${(BRAIN.layers[0]?.alpha_bias ?? 0.047).toFixed(3)}`],
+  () => ['ASSOCIATIVE SURPRISE', `L_mem = ½‖SiLU(kW₁)W₂ − v‖² = ${BRAIN.surprise.toFixed(4)}`],
+  () => ['GENERALIZATION LOSS', `CE_val = ${BRAIN.valLoss.toFixed(4)}  ·  ${Math.round(BRAIN.tokS).toLocaleString()} tok/s`],
+  () => ['HOMEOSTASIS AFFECT', `E=${BRAIN.homeo.energy.toFixed(2)}  B=${BRAIN.homeo.boredom.toFixed(2)}  V=${BRAIN.homeo.valence >= 0 ? '+' : ''}${BRAIN.homeo.valence.toFixed(2)}`],
+];
+
+let t0 = performance.now();
+let ringAngle = 0;
+let beatAccum = 0;
+
+function drawStage(now) {
+  const dt = Math.min(0.05, (now - t0) / 1000);
+  t0 = now;
+  const sec = now * 0.001;
+
+  // Non-uniform organic beat driven by real tok/s and surprise
+  const tempo = 0.6 + Math.min(1.6, BRAIN.tokS / 12000) * 0.55;
+  const pulse = Math.pow(0.5 + 0.5 * Math.sin(sec * tempo * 2.4 + Math.sin(sec * 0.7) * 1.4), 3);
+  const stutter = 0.25 + 0.75 * Math.abs(Math.sin(sec * 0.55));
+  ringAngle += dt * (0.28 + pulse * 0.65) * stutter;
+  beatAccum += dt * (1.2 + pulse * 2.5);
+
+  const { ctx, w, h } = fitCanvas(stageCanvas);
+  ctx.clearRect(0, 0, w, h);
+
+  // Subtle camera breath
+  const camScale = autoCam ? 1.0 + Math.sin(sec * 0.22) * 0.035 + pulse * 0.015 : 1.0;
+  const camShiftX = autoCam ? Math.sin(sec * 0.17) * 18 : 0;
+  const camShiftY = autoCam ? Math.cos(sec * 0.13) * 10 : 0;
+
+  ctx.save();
+  ctx.translate(w * 0.5 + camShiftX, h * 0.5 + camShiftY);
+  ctx.scale(camScale, camScale);
+  ctx.translate(-w * 0.5, -h * 0.5);
+
+  const ringCx = w * 0.34;
+  const ringCy = h * 0.50;
+  const ringRx = Math.min(w * 0.14, 195);
+  const ringRy = h * 0.64;
+
+  // 1. LEFT HEMISPHERE: Woven Synaptic Light-Field Core
+  const coreX = w * 0.18;
+  const coreY = h * 0.50;
+  const coreR = Math.max(w * 0.28, h * 0.58);
+  ctx.lineWidth = 0.7;
+  for (let i = 0; i < SYNAPSES.length; i++) {
+    const s = SYNAPSES[i];
+    const drift = sec * 0.05 * (i % 2 === 0 ? 1 : -1);
+    const x1 = coreX + Math.cos(s.a1 + drift) * coreR * s.r1;
+    const y1 = coreY + Math.sin(s.a1 + drift) * coreR * s.r1;
+    const x2 = coreX + Math.cos(s.a2 - drift * 0.7) * coreR * s.r2;
+    const y2 = coreY + Math.sin(s.a2 - drift * 0.7) * coreR * s.r2;
+    if (x1 > ringCx + ringRx * 0.2 && x2 > ringCx + ringRx * 0.2) continue;
+    const glow = 0.06 + 0.12 * Math.max(0, Math.sin(sec * 1.4 + s.phase));
+    if (s.tint === 'pink') ctx.strokeStyle = `rgba(240,166,198,${(glow * 1.4).toFixed(3)})`;
+    else if (s.tint === 'teal') ctx.strokeStyle = `rgba(152,224,207,${(glow * 1.3).toFixed(3)})`;
+    else ctx.strokeStyle = `rgba(210,216,228,${glow.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+  }
+  // Firing synaptic nodes
+  for (const n of NODES) {
+    const a = n.a + sec * 0.04;
+    const nx = coreX + Math.cos(a) * coreR * n.r * 0.75;
+    const ny = coreY + Math.sin(a) * coreR * n.r * 0.75;
+    if (nx > ringCx - 10) continue;
+    const fire = Math.pow(0.5 + 0.5 * Math.sin(sec * 2.5 + n.phase), 4);
+    ctx.fillStyle = fire > 0.7 ? `rgba(240,166,198,${(0.35 + fire * 0.6).toFixed(2)})` : `rgba(235,240,250,${(0.18 + fire * 0.4).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.arc(nx, ny, n.size * (0.8 + fire * 0.7), 0, TAU);
+    ctx.fill();
+  }
+
+  // 2. RIGHT HEMISPHERE: 5-Layer Outward Energy Beams Anchored to Curved Ring Edge
+  const beamEnergy = 0.65 + pulse * 0.55 + Math.min(0.6, BRAIN.surprise * 0.8);
+  const maxBeamSpan = w - ringCx;
+  // Soft central bloom behind ring
+  const bloom = ctx.createRadialGradient(ringCx + ringRx * 0.65, ringCy, 12, ringCx + ringRx * 0.9, ringCy, maxBeamSpan * 0.55);
+  bloom.addColorStop(0, `rgba(220,235,255,${(0.24 * beamEnergy).toFixed(3)})`);
+  bloom.addColorStop(0.35, `rgba(152,224,207,${(0.08 * beamEnergy).toFixed(3)})`);
+  bloom.addColorStop(0.65, `rgba(240,166,198,${(0.045 * beamEnergy).toFixed(3)})`);
+  bloom.addColorStop(1, 'rgba(6,7,9,0)');
+  ctx.fillStyle = bloom;
+  ctx.fillRect(ringCx - 40, 0, w - ringCx + 40, h);
+
+  for (const b of BEAMS) {
+    const theta = b.yNorm * 1.15; // arc angle on right edge of ring
+    const rootX = ringCx + Math.cos(theta) * ringRx;
+    const rootY = ringCy + Math.sin(theta) * ringRy * 0.78;
+    const travel = (b.offset + beatAccum * b.speed * 0.14) % 1.0;
+    const span = maxBeamSpan * b.len * (0.55 + 0.55 * beamEnergy);
+    const startX = rootX + (b.layer >= 3 ? travel * maxBeamSpan * 0.42 : 0);
+    const endX = startX + span * (1.0 - Math.abs(b.yNorm) * 0.25);
+    const slope = Math.sin(theta) * (endX - startX) * 0.14;
+    const alphaBase = b.layer === 2 ? 0.82 : (b.layer === 3 ? 0.55 : (b.layer === 1 ? 0.32 : 0.18));
+    const alpha = alphaBase * (0.55 + 0.45 * Math.sin(travel * Math.PI));
+
+    const grad = ctx.createLinearGradient(startX, rootY, endX, rootY + slope);
+    const rgb = b.tint === 'pink' ? '240,166,198'
+      : b.tint === 'teal' ? '152,224,207'
+      : b.tint === 'blue' ? '140,185,255'
+      : '242,245,252';
+    grad.addColorStop(0, `rgba(${rgb},${alpha.toFixed(3)})`);
+    grad.addColorStop(0.7, `rgba(${rgb},${(alpha * 0.45).toFixed(3)})`);
+    grad.addColorStop(1, `rgba(${rgb},0)`);
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = b.thick * (0.8 + pulse * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(startX, rootY);
+    ctx.lineTo(endX, rootY + slope);
+    ctx.stroke();
+  }
+
+  // 3. CENTER: 3D-Projected Curved Orbital Ring of 12 Live AdharaBlock Micro-Panels
+  const bandW = Math.min(118, Math.max(76, w * 0.088));
+  const segs = 12;
+  const arcSpan = Math.PI * 1.16;
+  const startA = -arcSpan * 0.5;
+
+  // Metallic dark ring shell backdrop
+  ctx.save();
+  ctx.beginPath();
+  for (let i = 0; i <= 48; i++) {
+    const a = startA + (i / 48) * arcSpan;
+    const x = ringCx + Math.cos(a) * (ringRx + 8);
+    const y = ringCy + Math.sin(a) * ringRy;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  for (let i = 48; i >= 0; i--) {
+    const a = startA + (i / 48) * arcSpan;
+    const x = ringCx + Math.cos(a) * (ringRx - bandW - 8);
+    const y = ringCy + Math.sin(a) * ringRy;
+    ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(7, 8, 11, 0.94)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(195, 202, 214, 0.55)';
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  // Outer tick notches around ring perimeter
+  ctx.strokeStyle = 'rgba(220, 226, 236, 0.45)';
+  ctx.lineWidth = 1;
+  for (let t = 0; t <= 72; t++) {
+    const a = startA + (t / 72) * arcSpan;
+    const rOut = ringRx + 8;
+    const rIn = ringRx + (t % 6 === 0 ? 1 : 4);
+    ctx.beginPath();
+    ctx.moveTo(ringCx + Math.cos(a) * rOut, ringCy + Math.sin(a) * ringRy);
+    ctx.lineTo(ringCx + Math.cos(a) * rIn, ringCy + Math.sin(a) * ringRy);
+    ctx.stroke();
+  }
+
+  // Draw 12 rotating live micro-panels (each mapped to one real AdharaBlock layer)
+  for (let i = 0; i < segs; i++) {
+    const u = ((i / segs) + (ringAngle / TAU)) % 1.0;
+    const a0 = startA + u * arcSpan;
+    const a1 = a0 + (arcSpan / segs) * 0.88;
+    if (a1 > startA + arcSpan + 0.08) continue;
+
+    const lay = BRAIN.layers[i % BRAIN.layers.length];
+    const xOut0 = ringCx + Math.cos(a0) * ringRx;
+    const yOut0 = ringCy + Math.sin(a0) * ringRy;
+    const xOut1 = ringCx + Math.cos(a1) * ringRx;
+    const yOut1 = ringCy + Math.sin(a1) * ringRy;
+    const xIn0 = ringCx + Math.cos(a0) * (ringRx - bandW);
+    const yIn0 = ringCy + Math.sin(a0) * ringRy;
+    const xIn1 = ringCx + Math.cos(a1) * (ringRx - bandW);
+    const yIn1 = ringCy + Math.sin(a1) * ringRy;
+
+    const midA = (a0 + a1) * 0.5;
+    const focus = Math.max(0.22, Math.cos(midA));
+
+    ctx.beginPath();
+    ctx.moveTo(xIn0, yIn0);
+    ctx.lineTo(xOut0, yOut0);
+    ctx.lineTo(xOut1, yOut1);
+    ctx.lineTo(xIn1, yIn1);
+    ctx.closePath();
+    ctx.fillStyle = `rgba(18, 21, 27, ${(0.75 * focus + 0.2).toFixed(2)})`;
+    ctx.fill();
+    ctx.strokeStyle = `rgba(155, 165, 182, ${(0.35 * focus + 0.1).toFixed(2)})`;
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+
+    // Live micro data telemetry inside each ring panel
+    const cx = (xIn0 + xOut0 + xOut1 + xIn1) * 0.25;
+    const cy = (yIn0 + yOut0 + yOut1 + yIn1) * 0.25;
+    const panelH = Math.abs(yOut1 - yOut0);
+    if (panelH > 18) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.globalAlpha = Math.min(1, focus * 1.15);
+      ctx.font = `700 8px ${FONT}`;
+      ctx.fillStyle = i % 3 === 0 ? '#98e0cf' : (i % 4 === 0 ? '#f0a6c6' : '#e4e7ee');
+      ctx.fillText(`L${String(lay.layer).padStart(2, '0')} · W1:${lay.w1_norm.toFixed(1)}`, -bandW * 0.42, -panelH * 0.16);
+
+      // Mini activity bar representing attention & memory gate strength
+      const bw = bandW * 0.78;
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.fillRect(-bandW * 0.42, -2, bw, 3);
+      const fillRatio = Math.min(1, 0.25 + (lay.w1_norm / 28) + pulse * 0.15);
+      ctx.fillStyle = i % 2 === 0 ? '#98e0cf' : '#f0a6c6';
+      ctx.fillRect(-bandW * 0.42, -2, bw * fillRatio, 3);
+
+      // Micro waveform inside cell
+      ctx.strokeStyle = 'rgba(215, 224, 240, 0.65)';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      for (let k = 0; k <= 12; k++) {
+        const px = -bandW * 0.42 + (k / 12) * bw;
+        const py = panelH * 0.22 + Math.sin(sec * 3 + i + k * 0.8) * Math.min(7, panelH * 0.14);
+        if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+  ctx.restore();
+  ctx.restore();
+
+  // Floating formula HUD position & cycle
+  const fIdx = Math.floor(sec / 4.5) % FORMULAS.length;
+  const [fk, fv] = FORMULAS[fIdx]();
+  chkK.textContent = fk;
+  chkV.textContent = fv;
+  const fx = Math.min(w - 280, Math.max(ringCx + ringRx + 28, w * 0.56 + Math.sin(sec * 0.4) * 26));
+  const fy = Math.max(46, Math.min(h - 90, h * 0.24 + Math.cos(sec * 0.35) * 18));
+  chkEl.style.transform = `translate(${fx.toFixed(1)}px, ${fy.toFixed(1)}px)`;
+
+  drawMiniPanels(sec, pulse);
+  requestAnimationFrame(drawStage);
+}
+
+// ---------- Mini Bottom Canvases (Driven by Real Telemetry) ----------
+function drawMiniPanels(sec, pulse) {
+  // 1. Homeostasis 4D Affect Advection Field
+  {
+    const { ctx, w, h } = fitCanvas(document.getElementById('cAffect'));
+    ctx.clearRect(0, 0, w, h);
+    const speed = 0.002 + BRAIN.homeo.energy * 0.004;
+    const swirl = 1.5 + Math.abs(BRAIN.homeo.valence) * 4.0;
+    ctx.strokeStyle = BRAIN.homeo.valence >= 0 ? 'rgba(152,224,207,0.72)' : 'rgba(240,166,198,0.72)';
+    ctx.lineWidth = 1.1;
+    for (const p of PARTICLES) {
+      const ang = Math.sin(p.x * 5 + sec * 0.6) * swirl + Math.cos(p.y * 4 - sec * 0.5) * 2.0;
+      p.vx = Math.cos(ang) * speed;
+      p.vy = Math.sin(ang) * speed;
+      p.x = (p.x + p.vx + 1) % 1;
+      p.y = (p.y + p.vy + 1) % 1;
+      ctx.beginPath();
+      ctx.moveTo(p.x * w, p.y * h);
+      ctx.lineTo((p.x - p.vx * 5) * w, (p.y - p.vy * 5) * h);
+      ctx.stroke();
+    }
+  }
+
+  // 2. 12-Layer Real Weight & Memory Norm Field
+  {
+    const { ctx, w, h } = fitCanvas(document.getElementById('cField'));
+    ctx.clearRect(0, 0, w, h);
+    const layers = BRAIN.layers;
+    const cols = layers.length || 12;
+    const rows = 4; // W1, W2, Attn, FFN
+    const cw = (w - 4) / cols;
+    const ch = (h - 14) / rows;
+    const maxVals = [
+      Math.max(1, ...layers.map(l => l.w1_norm)),
+      Math.max(1, ...layers.map(l => l.w2_norm)),
+      Math.max(1, ...layers.map(l => l.attn_norm)),
+      Math.max(1, ...layers.map(l => l.ffn_norm)),
+    ];
+    for (let c = 0; c < cols; c++) {
+      const l = layers[c];
+      const vals = [l.w1_norm, l.w2_norm, l.attn_norm, l.ffn_norm];
+      for (let r = 0; r < rows; r++) {
+        const norm = Math.min(1, vals[r] / maxVals[r]);
+        const v = Math.max(0.08, norm * (0.85 + 0.15 * Math.sin(sec * 2 + c * 0.5 + r)));
+        ctx.fillStyle = r < 2
+          ? `rgba(240,166,198,${v.toFixed(2)})`
+          : `rgba(152,224,207,${(v * 0.85).toFixed(2)})`;
+        ctx.fillRect(2 + c * cw + 1, 2 + r * ch + 1, Math.max(2, cw - 2), Math.max(2, ch - 2));
+      }
+    }
+    ctx.fillStyle = '#6c707a';
+    ctx.font = `8px ${FONT}`;
+    ctx.fillText('L00', 2, h - 2);
+    ctx.fillText(`L${cols - 1}`, w - 20, h - 2);
+  }
+
+  // 3. Real Loss & Surprise Sparklines
+  {
+    const { ctx, w, h } = fitCanvas(document.getElementById('cCurve'));
+    ctx.clearRect(0, 0, w, h);
+    const hist = BRAIN.history;
+    if (hist.length >= 2) {
+      const plot = (arr, color, minV, maxV) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        arr.forEach((v, idx) => {
+          const x = (idx / Math.max(1, arr.length - 1)) * (w - 8) + 4;
+          const y = h - 6 - ((v - minV) / Math.max(1e-5, maxV - minV)) * (h - 14);
+          if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      };
+      const losses = hist.map(d => d.loss);
+      const vals = hist.map(d => d.val ?? d.loss);
+      const minL = Math.min(...losses, ...vals) * 0.95;
+      const maxL = Math.max(...losses, ...vals) * 1.02;
+      plot(losses, '#f0a6c6', minL, maxL);
+      plot(vals, '#98e0cf', minL, maxL);
+      const surps = hist.map(d => d.mem_surp ?? 0.5);
+      plot(surps, '#f2b84b', Math.min(...surps) - 0.02, Math.max(...surps) + 0.02);
+    }
+  }
+
+  // 4. Multilingual 70/25/5 Corpus & 32k Vocab Matrix
+  {
+    const { ctx, w, h } = fitCanvas(document.getElementById('cMatrix'));
+    ctx.clearRect(0, 0, w, h);
+    const cols = 20, rows = 6;
+    const cw = w / cols, ch = h / rows;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const idx = r * cols + c;
+        const frac = idx / (cols * rows);
+        const wave = 0.5 + 0.5 * Math.sin(sec * 2.2 + c * 0.4 + r * 0.7);
+        if (frac < 0.70) ctx.fillStyle = `rgba(240,166,198,${(0.18 + wave * 0.55).toFixed(2)})`;
+        else if (frac < 0.95) ctx.fillStyle = `rgba(90,167,255,${(0.22 + wave * 0.55).toFixed(2)})`;
+        else ctx.fillStyle = `rgba(152,224,207,${(0.28 + wave * 0.65).toFixed(2)})`;
+        ctx.fillRect(c * cw + 1, r * ch + 1, Math.max(2, cw - 2), Math.max(2, ch - 2));
+      }
+    }
+  }
+}
+
+// ---------- Live Telemetry Polling ----------
+function renderStaticHud() {
+  // Code workspace
+  const l0 = BRAIN.layers[0] || {};
+  document.getElementById('code').innerHTML = [
+    `<span class="ln">01</span><span class="fn">q, k, v</span> <span class="op">= norm(proj(x))</span>`,
+    `<span class="ln">02</span><span class="fn">err</span> <span class="op">= SiLU(k @ live_W1) @ live_W2 - v</span> <span class="val"># ${BRAIN.surprise.toFixed(4)}</span>`,
+    `<span class="ln">03</span><span class="fn">S_t</span> <span class="op">= ${(l0.theta_bias ?? 0.73).toFixed(2)} * S_{t-1} - η * ∇L</span>`,
+    `<span class="ln">04</span><span class="fn">W_t</span> <span class="op">= (1 - ${(l0.alpha_bias ?? 0.047).toFixed(3)}) * W_{t-1} + S_t</span><i class="caret"></i>`,
+  ].map(s => `<div>${s}</div>`).join('');
+
+  // Pipeline routes (Adhara2 pure language-logic)
+  const st = BRAIN.stage || '';
+  const isS1 = st.includes('STAGE 1') || BRAIN.step < 46000;
+  const isS2 = st.includes('STAGE 2') || (BRAIN.step >= 46000 && BRAIN.step < 66000);
+  const isS3 = st.includes('STAGE 3');
+  const doneAll = st.includes('COMPLETE') || (!BRAIN.running && BRAIN.step >= 66000);
+  const row = (nm, a, b, c) =>
+    `<div class="nm">${nm}</div><span class="chip ${a[0]}">${a[1]}</span><span class="chip ${b[0]}">${b[1]}</span><span class="chip ${c[0]}">${c[1]}</span>`;
+  document.getElementById('routes').innerHTML =
+    `<div class="h">STAGE</div><div class="h">DATA</div><div class="h">WEIGHTS</div><div class="h">STATE</div>` +
+    row('S1 fluency', ['done', '70/25/5'], ['done', '3.01B tok'], [isS1 ? 'on' : 'done', isS1 ? 'active' : 'done']) +
+    row('S2 logic', ['done', '<MEM>'], [isS2 ? 'on' : 'done', '1.31B tok'], [isS2 ? 'on' : (isS1 ? '' : 'done'), isS2 ? 'active' : (isS1 ? 'queued' : 'done')]) +
+    row('S3 pref', ['done', 'SimPO'], [isS3 ? 'pk' : '', 'honesty'], [isS3 ? 'pk' : (doneAll ? 'done' : ''), isS3 ? 'active' : (doneAll ? 'done' : 'queued')]) +
+    row('Adhara2 live', ['done', 'Native'], ['done', 'HBM'], [doneAll ? 'done' : 'pk', doneAll ? 'online' : 'preview']);
+
+  // N Layers gate bars (dynamic for 12/16/20/24-layer presets)
+  const nL = BRAIN.layers.length;
+  const fLbl = document.getElementById('lbl-field-n');
+  const lLbl = document.getElementById('lbl-layers-n');
+  if (fLbl) fLbl.textContent = String(nL);
+  if (lLbl) lLbl.textContent = String(nL);
+  const lg = document.getElementById('layersGrid');
+  lg.innerHTML = BRAIN.layers.map(l => {
+    const activeCells = Math.max(1, Math.min(5, Math.round((l.w1_norm / 24) * 5)));
+    const cells = Array.from({ length: 5 }, (_, k) => {
+      const col = k < activeCells ? (l.layer % 2 === 0 ? '#98e0cf' : '#f0a6c6') : '#1c1f25';
+      return `<i style="background:${col}"></i>`;
+    }).join('');
+    return `<div class="lg"><span class="id">L${String(l.layer).padStart(2, '0')}</span><span class="cells">${cells}</span><span class="st ${l.drift > 0 ? 'hi' : ''}">W:${l.w1_norm.toFixed(1)}</span></div>`;
+  }).join('');
+
+  // Emergence / sample feed
+  const feed = document.getElementById('feed');
+  const lines = (BRAIN.samples || []).slice(-6).map(s => {
+    const txt = (s.thought ? `[MEM] ${s.thought} → ` : '') + (s.reply || '');
+    return `<div><span class="tag step">S${s.step}</span>${txt.replace(/</g, '&lt;')}</div>`;
+  });
+  if (!lines.length) {
+    lines.push(`<div><span class="tag mem">LIVE</span>awaiting next sampling checkpoint…</div>`);
+  }
+  feed.innerHTML = lines.join('');
+}
+
+async function pollTelemetry() {
+  try {
+    const r = await fetch('api/brain/telemetry');
+    const d = await r.json();
+    const st = d.status || {};
+    const gpu = d.gpu || d.hardware || {};
+    BRAIN.running = d.trainer_running ?? (d.mode === 'live_serve');
+    BRAIN.stage = d.stage || d.mode || '';
+    BRAIN.step = st.step ?? d.train_steps ?? BRAIN.step;
+    BRAIN.target = st.target_steps ?? 12000;
+    BRAIN.trainLoss = st.train_loss ?? BRAIN.trainLoss;
+    BRAIN.valLoss = st.val_loss ?? BRAIN.trainLoss;
+    BRAIN.surprise = st.memory_surprise ?? BRAIN.surprise;
+    BRAIN.tokS = st.tokens_per_sec ?? BRAIN.tokS;
+    BRAIN.tokensSeen = st.tokens_seen ?? BRAIN.tokensSeen;
+    BRAIN.gpuUtil = gpu.util_pct ?? BRAIN.gpuUtil;
+    BRAIN.gpuMem = gpu.mem_used_mb ?? gpu.vram_allocated_mb ?? BRAIN.gpuMem;
+    BRAIN.gpuTotal = gpu.mem_total_mb ?? gpu.vram_total_mb ?? 12288;
+    BRAIN.gpuTemp = gpu.temp_c ?? BRAIN.gpuTemp;
+    BRAIN.gpuPower = gpu.power_w ?? BRAIN.gpuPower;
+    if (d.homeostasis) BRAIN.homeo = d.homeostasis;
+    if (Array.isArray(d.layers) && d.layers.length) BRAIN.layers = d.layers;
+    if (Array.isArray(d.history)) BRAIN.history = d.history;
+    if (Array.isArray(d.samples)) BRAIN.samples = d.samples;
+
+    // Header KPIs
+    const pct = Math.min(100, (BRAIN.step / Math.max(1, BRAIN.target)) * 100);
+    document.getElementById('k-step').textContent = `${BRAIN.step.toLocaleString()} / ${BRAIN.target.toLocaleString()}`;
+    document.getElementById('s-step').style.width = `${pct.toFixed(1)}%`;
+    document.getElementById('k-layers').textContent = String(BRAIN.layers.length);
+    document.getElementById('k-loss').textContent = BRAIN.valLoss.toFixed(4);
+    document.getElementById('s-loss').style.width = `${Math.max(5, Math.min(100, (1 - BRAIN.valLoss / 11) * 100)).toFixed(0)}%`;
+    document.getElementById('k-surp').textContent = BRAIN.surprise.toFixed(4);
+    document.getElementById('s-surp').style.width = `${Math.min(100, BRAIN.surprise * 100).toFixed(0)}%`;
+    document.getElementById('k-vram').textContent = `${(BRAIN.gpuMem / 1024).toFixed(2)} / ${(BRAIN.gpuTotal / 1024).toFixed(0)} GB`;
+    document.getElementById('s-vram').style.width = `${Math.min(100, (BRAIN.gpuMem / Math.max(1, BRAIN.gpuTotal)) * 100).toFixed(0)}%`;
+
+    const gpuName = gpu.name || gpu.gpu_name || 'Ascend NPU';
+    const vLbl = document.getElementById('k-vram-lbl');
+    if (vLbl) vLbl.textContent = `${gpuName.replace(/^Huawei\s+/i, '')} ${gpu.backend === 'npu' ? 'HBM' : 'VRAM'}`;
+    if (d.params && d.params.slow_backbone_params) {
+      const sm = (d.params.slow_backbone_params / 1e6).toFixed(1);
+      const fm = ((d.params.live_fast_memory_weights || 0) / 1e6).toFixed(1);
+      document.getElementById('lb-top').textContent = `SYNAPTIC CORE · ${sm}M SLOW + ${fm}M LIVE ${gpu.backend === 'npu' ? 'HBM' : 'VRAM'}`;
+    }
+    document.getElementById('stBig').textContent =
+      `${BRAIN.running ? 'TRAINING LIVE' : 'PREPARING / ONLINE'} · ${Math.round(BRAIN.tokS).toLocaleString()} TOK/S · ${(BRAIN.tokensSeen / 1e6).toFixed(1)}M SEEN`;
+    document.getElementById('stSub').textContent =
+      `${gpuName} ${BRAIN.gpuUtil}% · ${BRAIN.gpuTemp}°C · ${BRAIN.gpuPower}W · checkpoint step ${d.checkpoint?.train_steps ?? BRAIN.step}`;
+    document.getElementById('capAffect').textContent =
+      `E ${BRAIN.homeo.energy} · B ${BRAIN.homeo.boredom} · V ${BRAIN.homeo.valence} · S ${BRAIN.homeo.social_drive}`;
+    document.getElementById('p-loss-rng').textContent = `${BRAIN.history.length} pts`;
+    renderStaticHud();
+  } catch (e) {
+    // keep animating smoothly on transient network hiccup
+  }
+}
+
+renderStaticHud();
+pollTelemetry();
+setInterval(pollTelemetry, 4000);
+requestAnimationFrame(drawStage);
+</script>
+</body>
+</html>

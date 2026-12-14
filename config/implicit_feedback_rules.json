@@ -1,0 +1,21 @@
+{
+  "max_chars": 240,
+  "rules": [
+    {
+      "kind": "too_verbose",
+      "pattern": "(太长了|太啰嗦|简短一点|短一点|说重点|别写这么多|too long|too verbose|be briefer|shorter please)"
+    },
+    {
+      "kind": "lecturing",
+      "pattern": "(别说教|不要说教|别讲道理|不要给建议|别给我提建议|别教育我|stop lecturing|don'?t lecture|no advice)"
+    },
+    {
+      "kind": "ooc",
+      "pattern": "(出戏了|别出戏|保持人设|人设崩了|忘了人设|out of character|stay in character|broke character)"
+    },
+    {
+      "kind": "off_target",
+      "pattern": "(答非所问|没回答我的问题|你没听懂|理解错了|不对[，,\\s]|不是这个意思|off topic|didn'?t answer|wrong answer)"
+    }
+  ]
+}
