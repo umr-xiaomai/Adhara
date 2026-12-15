@@ -202,6 +202,14 @@ class CausalSelfAttention(nn.Module):
             k_attn = k
             v_attn = v
 
+        if eff_mask is None and use_causal and x.device.type == "npu":
+            # Avoid CANN 8.0 is_causal=True -inf mask tripping 910A FP16 hardware overflow flags
+            causal = torch.tril(torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool))
+            eff_mask = torch.zeros((1, 1, seq_len, seq_len), device=x.device, dtype=q.dtype).masked_fill(
+                ~causal.unsqueeze(0).unsqueeze(0), -1e4
+            )
+            use_causal = False
+
         if eff_mask is not None and eff_mask.is_floating_point() and eff_mask.dtype != q.dtype:
             eff_mask = eff_mask.to(dtype=q.dtype)
 

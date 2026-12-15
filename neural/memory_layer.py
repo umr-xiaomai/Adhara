@@ -601,6 +601,8 @@ class NeuralLongTermMemory(nn.Module):
             W1.float().unsqueeze(0).expand(bsz, -1, -1),
             W2.float().unsqueeze(0).expand(bsz, -1, -1),
         )
+        if x.dtype == torch.float16:
+            y = y.clamp(-1e4, 1e4)
         return self.o_proj(y.to(x.dtype)) * read_gate, state
 
     @torch.no_grad()

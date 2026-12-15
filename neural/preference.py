@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from neural.config import AI_ID, EOS_ID, MEM_ID, default_latent_state
 from neural.device_utils import (
     autocast_context,
+    clear_spurious_npu_overflow,
     configure_accelerator,
     is_accelerator,
     make_adamw_optimizer,
@@ -258,6 +259,7 @@ def align_preferences(
                 for group in optimizer.param_groups:
                     group["lr"] = cur_lr
                 if use_scaler:
+                    clear_spurious_npu_overflow(dev, model.parameters())
                     scaler.unscale_(optimizer)
                     nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                     scaler.step(optimizer)
@@ -265,12 +267,15 @@ def align_preferences(
                 else:
                     nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                     optimizer.step()
+                for _blk in model.blocks:
+                    _blk.memory.clamp_prior_norms()
                 optimizer.zero_grad(set_to_none=True)
                 accum_count = 0
                 opt_step += 1
 
         if accum_count > 0:
             if use_scaler:
+                clear_spurious_npu_overflow(dev, model.parameters())
                 scaler.unscale_(optimizer)
                 nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 scaler.step(optimizer)
@@ -278,6 +283,8 @@ def align_preferences(
             else:
                 nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
+            for _blk in model.blocks:
+                _blk.memory.clamp_prior_norms()
             optimizer.zero_grad(set_to_none=True)
             accum_count = 0
             opt_step += 1

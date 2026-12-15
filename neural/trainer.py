@@ -47,6 +47,7 @@ from .corpus import CorpusSample, iter_corpus_files, iter_corpus_samples
 from .device_utils import (
     autocast_context,
     cleanup_distributed,
+    clear_spurious_npu_overflow,
     init_distributed,
     is_accelerator,
     make_adamw_optimizer,
@@ -641,6 +642,8 @@ def train_from_scratch(
                         scaler=scaler,
                         weight=recall_weight,
                     )
+                if use_scaler:
+                    clear_spurious_npu_overflow(dev, model.parameters())
 
             accum_loss = 0.0
             accum_surprise = 0.0

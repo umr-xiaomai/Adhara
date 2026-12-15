@@ -284,7 +284,7 @@ if [ ! -f "$SOUL_DIR/.stage2_done" ]; then
     if [ "$DONE_S2" -lt 0 ]; then DONE_S2=0; fi
     REM_S2=$(( STAGE2_STEPS - DONE_S2 ))
     REBUILD_ARGS=()
-    if [ "$DONE_S2" -eq 0 ]; then
+    if [ "$DONE_S2" -eq 0 ] && [ "${ADHARA_SKIP_REBUILD:-0}" != "1" ]; then
         REBUILD_ARGS=(--rebuild-cache)
     fi
     if [ "$REM_S2" -gt 0 ]; then

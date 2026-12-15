@@ -223,6 +223,42 @@ def make_grad_scaler(device: torch.device, enabled: bool) -> Any:
     return torch.cuda.amp.GradScaler(enabled=True)
 
 
+def clear_spurious_npu_overflow(device: torch.device, parameters: Any) -> bool:
+    """Clear Ascend 910A's sticky hardware float-status flag ONLY if all grads are finite.
+
+    CANN 8.0 on Ascend 910A sets the hardware overflow flag on certain short/unaligned
+    auxiliary ops (e.g. counterfactual recall loss and variable-length SimPO pairs) even
+    when every parameter gradient is 100% finite. Clearing the flag strictly after
+    verifying ``all(isfinite(p.grad))`` prevents false-positive GradScaler skips without
+    ever masking genuine NaN/Inf gradients.
+    """
+    if device.type != "npu":
+        return False
+    npu_mod = getattr(torch, "npu", None)
+    if (
+        npu_mod is None
+        or not hasattr(npu_mod, "get_npu_overflow_flag")
+        or not hasattr(npu_mod, "clear_npu_overflow_flag")
+    ):
+        return False
+    try:
+        if hasattr(npu_mod, "synchronize"):
+            npu_mod.synchronize()
+        if not bool(npu_mod.get_npu_overflow_flag()):
+            return False
+        grads = [p.grad for p in parameters if getattr(p, "grad", None) is not None]
+        if not grads:
+            npu_mod.clear_npu_overflow_flag()
+            return True
+        all_finite = bool(torch.stack([torch.isfinite(g).all() for g in grads]).all().item())
+        if all_finite:
+            npu_mod.clear_npu_overflow_flag()
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def make_adamw_optimizer(
     param_groups: list[dict[str, Any]],
     *,
