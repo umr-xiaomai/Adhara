@@ -308,8 +308,8 @@ if [ ! -f "$SOUL_DIR/.stage2_done" ]; then
             --log-every 50 \
             --num-workers "$WORKERS" \
             ${REBUILD_ARGS[@]+"${REBUILD_ARGS[@]}"} \
-            --patience 15 \
-            --min-val-delta 0.002 \
+            --patience "${ADHARA_S2_PATIENCE:-60}" \
+            --min-val-delta "${ADHARA_S2_MIN_VAL_DELTA:-0.0005}" \
             --device npu \
             --dtype "$DTYPE" \
             ${EXTRA_CKPT_ARGS[@]+"${EXTRA_CKPT_ARGS[@]}"} \
