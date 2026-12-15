@@ -192,6 +192,18 @@ def autocast_context(device: torch.device, amp_dtype: torch.dtype | None) -> Con
     return torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=True)
 
 
+def autocast_disabled(device: torch.device) -> ContextManager[Any]:
+    """Explicitly disable any outer FP16/BF16 autocast so sensitive inner ops stay true FP32."""
+    if device.type == "npu":
+        npu_mod = getattr(torch, "npu", None)
+        if npu_mod is not None and hasattr(npu_mod, "amp") and hasattr(npu_mod.amp, "autocast"):
+            return npu_mod.amp.autocast(enabled=False)
+        return torch.amp.autocast(device_type="npu", enabled=False)
+    if device.type == "cuda":
+        return torch.amp.autocast(device_type="cuda", enabled=False)
+    return contextlib.nullcontext()
+
+
 class _NoOpGradScaler:
     """Fallback scaler interface when mixed-precision fp16 scaling is disabled."""
 

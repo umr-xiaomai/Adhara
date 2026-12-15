@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import NeuralBrainConfig
+from .device_utils import autocast_disabled
 
 
 _MemoryState = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -276,9 +277,10 @@ class NeuralLongTermMemory(nn.Module):
 
     @staticmethod
     def _mlp_read(u: torch.Tensor, W1: torch.Tensor, W2: torch.Tensor) -> torch.Tensor:
-        z = torch.bmm(u, W1)
-        h = F.silu(z)
-        return torch.bmm(h, W2)
+        with autocast_disabled(u.device):
+            z = torch.bmm(u.float(), W1.float())
+            h = F.silu(z)
+            return torch.bmm(h, W2.float())
 
     @torch.no_grad()
     def clamp_prior_norms(self, max_norm: float | None = None) -> tuple[float, float]:
@@ -316,68 +318,69 @@ class NeuralLongTermMemory(nn.Module):
         write_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute exact analytical gradient of 0.5 * ||M(k) - v||^2 and update fast weights."""
-        # Execute inner fast-weight math in fp32 for rock-solid bf16/fp16 stability
-        k32 = k_c.float()
-        v32 = v_c.float()
-        alpha32 = alpha_c.float()
-        eta32 = eta_c.float()
-        theta32 = theta_c.float()
-        W1_32 = W1.float()
-        W2_32 = W2.float()
-        S1_32 = S1.float()
-        S2_32 = S2.float()
+        # Disable outer FP16/BF16 autocast so torch.bmm fast-weight math stays truly FP32
+        with autocast_disabled(k_c.device):
+            k32 = k_c.float()
+            v32 = v_c.float()
+            alpha32 = alpha_c.float()
+            eta32 = eta_c.float()
+            theta32 = theta_c.float()
+            W1_32 = W1.float()
+            W2_32 = W2.float()
+            S1_32 = S1.float()
+            S2_32 = S2.float()
 
-        z = torch.bmm(k32, W1_32)
-        W1_prior, W2_prior = priors
-        if carry_mask is not None:
-            z = torch.where(carry_mask, z, torch.bmm(k32, W1_prior))
-        sig_z = torch.sigmoid(z)
-        h = z * sig_z  # exact SiLU(z)
-        pred = torch.bmm(h, W2_32)
-        if carry_mask is not None:
-            pred = torch.where(carry_mask, pred, torch.bmm(h, W2_prior))
-            # Only the final document can carry a write into the next chunk.
-            carry_tail = carry_mask[:, -1:, :]
-            W1_32 = torch.where(carry_tail, W1_32, W1_prior)
-            W2_32 = torch.where(carry_tail, W2_32, W2_prior)
-            S1_32 = S1_32.masked_fill(~carry_tail, 0.0)
-            S2_32 = S2_32.masked_fill(~carry_tail, 0.0)
-        err = pred - v32
+            z = torch.bmm(k32, W1_32)
+            W1_prior, W2_prior = priors
+            if carry_mask is not None:
+                z = torch.where(carry_mask, z, torch.bmm(k32, W1_prior.float()))
+            sig_z = torch.sigmoid(z)
+            h = z * sig_z  # exact SiLU(z)
+            pred = torch.bmm(h, W2_32)
+            if carry_mask is not None:
+                pred = torch.where(carry_mask, pred, torch.bmm(h, W2_prior.float()))
+                # Only the final document can carry a write into the next chunk.
+                carry_tail = carry_mask[:, -1:, :]
+                W1_32 = torch.where(carry_tail, W1_32, W1_prior.float())
+                W2_32 = torch.where(carry_tail, W2_32, W2_prior.float())
+                S1_32 = S1_32.masked_fill(~carry_tail, 0.0)
+                S2_32 = S2_32.masked_fill(~carry_tail, 0.0)
+            err = pred - v32
 
-        # Associative surprise loss per batch item
-        surprise = 0.5 * (err * err).sum(dim=-1).mean(dim=-1)
+            # Associative surprise loss per batch item
+            surprise = 0.5 * (err * err).sum(dim=-1).mean(dim=-1)
 
-        # Token-weighted analytical gradients (important/surprising tokens write harder via eta_t)
-        w_err = err * eta32.unsqueeze(-1)
-        if write_mask is None:
-            inv_l = 1.0 / float(max(1, k32.shape[1]))
-            mean_theta = theta32.mean(dim=1, keepdim=True).unsqueeze(-1)
-            mean_alpha = alpha32.mean(dim=1, keepdim=True).unsqueeze(-1)
-        else:
-            count = write_mask.sum(dim=1, keepdim=True, dtype=k32.dtype)
-            inv_l = count.reciprocal().unsqueeze(-1)
-            w_err = w_err.masked_fill(~write_mask.unsqueeze(-1), 0.0)
-            mean_theta = (theta32.masked_fill(~write_mask, 0.0).sum(dim=1, keepdim=True) / count).unsqueeze(-1)
-            mean_alpha = (alpha32.masked_fill(~write_mask, 0.0).sum(dim=1, keepdim=True) / count).unsqueeze(-1)
-        grad_W2 = torch.bmm(h.transpose(1, 2), w_err)
+            # Token-weighted analytical gradients (important/surprising tokens write harder via eta_t)
+            w_err = err * eta32.unsqueeze(-1)
+            if write_mask is None:
+                inv_l = 1.0 / float(max(1, k32.shape[1]))
+                mean_theta = theta32.mean(dim=1, keepdim=True).unsqueeze(-1)
+                mean_alpha = alpha32.mean(dim=1, keepdim=True).unsqueeze(-1)
+            else:
+                count = write_mask.sum(dim=1, keepdim=True, dtype=k32.dtype)
+                inv_l = count.reciprocal().unsqueeze(-1)
+                w_err = w_err.masked_fill(~write_mask.unsqueeze(-1), 0.0)
+                mean_theta = (theta32.masked_fill(~write_mask, 0.0).sum(dim=1, keepdim=True) / count).unsqueeze(-1)
+                mean_alpha = (alpha32.masked_fill(~write_mask, 0.0).sum(dim=1, keepdim=True) / count).unsqueeze(-1)
+            grad_W2 = torch.bmm(h.transpose(1, 2), w_err)
 
-        dh = torch.bmm(w_err, W2_32.transpose(1, 2))
-        silu_prime = sig_z * (1.0 + z * (1.0 - sig_z))
-        dz = dh * silu_prime
-        grad_W1 = torch.bmm(k32.transpose(1, 2), dz)
+            dh = torch.bmm(w_err, W2_32.transpose(1, 2))
+            silu_prime = sig_z * (1.0 + z * (1.0 - sig_z))
+            dz = dh * silu_prime
+            grad_W1 = torch.bmm(k32.transpose(1, 2), dz)
 
-        # A tensor denominator can promote the product under autocast.
-        grad_W1 = self._clip_matrix_norm((grad_W1 * inv_l).to(grad_W1.dtype), self.grad_clip)
-        grad_W2 = self._clip_matrix_norm((grad_W2 * inv_l).to(grad_W2.dtype), self.grad_clip)
+            # A tensor denominator can promote the product under autocast.
+            grad_W1 = self._clip_matrix_norm((grad_W1 * inv_l).to(grad_W1.dtype), self.grad_clip)
+            grad_W2 = self._clip_matrix_norm((grad_W2 * inv_l).to(grad_W2.dtype), self.grad_clip)
 
-        new_S1 = mean_theta * S1_32 - grad_W1
-        new_S2 = mean_theta * S2_32 - grad_W2
-        new_W1 = (1.0 - mean_alpha) * W1_32 + new_S1
-        new_W2 = (1.0 - mean_alpha) * W2_32 + new_S2
+            new_S1 = mean_theta * S1_32 - grad_W1
+            new_S2 = mean_theta * S2_32 - grad_W2
+            new_W1 = (1.0 - mean_alpha) * W1_32 + new_S1
+            new_W2 = (1.0 - mean_alpha) * W2_32 + new_S2
 
-        new_W1 = self._clip_matrix_norm(new_W1, self.weight_norm_cap)
-        new_W2 = self._clip_matrix_norm(new_W2, self.weight_norm_cap)
-        return new_W1, new_W2, new_S1, new_S2, surprise
+            new_W1 = self._clip_matrix_norm(new_W1, self.weight_norm_cap)
+            new_W2 = self._clip_matrix_norm(new_W2, self.weight_norm_cap)
+            return new_W1, new_W2, new_S1, new_S2, surprise
 
     def forward(
         self,
@@ -511,41 +514,42 @@ class NeuralLongTermMemory(nn.Module):
         steps: int,
         drift_cap: float,
     ) -> _MemoryState:
-        cap1 = (W1_anchor.norm() + drift_cap).clamp_min(self.weight_norm_cap)
-        cap2 = (W2_anchor.norm() + drift_cap).clamp_min(self.weight_norm_cap)
-        seq_len = k32.shape[1]
-        for _ in range(max(1, int(steps))):
-            for start in range(0, seq_len, self.chunk_size):
-                end = min(seq_len, start + self.chunk_size)
-                k_c = k32[:, start:end, :]
-                v_c = v32[:, start:end, :]
-                alpha_c = online_alpha[:, start:end].float()
-                eta_c = scaled_eta[:, start:end].float()
-                theta_c = theta[:, start:end].float()
+        with autocast_disabled(k32.device):
+            cap1 = (W1_anchor.norm() + drift_cap).clamp_min(self.weight_norm_cap)
+            cap2 = (W2_anchor.norm() + drift_cap).clamp_min(self.weight_norm_cap)
+            seq_len = k32.shape[1]
+            for _ in range(max(1, int(steps))):
+                for start in range(0, seq_len, self.chunk_size):
+                    end = min(seq_len, start + self.chunk_size)
+                    k_c = k32[:, start:end, :]
+                    v_c = v32[:, start:end, :]
+                    alpha_c = online_alpha[:, start:end].float()
+                    eta_c = scaled_eta[:, start:end].float()
+                    theta_c = theta[:, start:end].float()
 
-                z = torch.bmm(k_c, W1)
-                sig_z = torch.sigmoid(z)
-                h = z * sig_z
-                pred = torch.bmm(h, W2)
-                err = pred - v_c
+                    z = torch.bmm(k_c, W1)
+                    sig_z = torch.sigmoid(z)
+                    h = z * sig_z
+                    pred = torch.bmm(h, W2)
+                    err = pred - v_c
 
-                w_err = err * eta_c.unsqueeze(-1)
-                inv_l = 1.0 / float(max(1, k_c.shape[1]))
-                grad_W2 = self._clip_matrix_norm(torch.bmm(h.transpose(1, 2), w_err) * inv_l, self.grad_clip * 0.5)
-                dh = torch.bmm(w_err, W2.transpose(1, 2))
-                dz = dh * (sig_z * (1.0 + z * (1.0 - sig_z)))
-                grad_W1 = self._clip_matrix_norm(torch.bmm(k_c.transpose(1, 2), dz) * inv_l, self.grad_clip * 0.5)
+                    w_err = err * eta_c.unsqueeze(-1)
+                    inv_l = 1.0 / float(max(1, k_c.shape[1]))
+                    grad_W2 = self._clip_matrix_norm(torch.bmm(h.transpose(1, 2), w_err) * inv_l, self.grad_clip * 0.5)
+                    dh = torch.bmm(w_err, W2.transpose(1, 2))
+                    dz = dh * (sig_z * (1.0 + z * (1.0 - sig_z)))
+                    grad_W1 = self._clip_matrix_norm(torch.bmm(k_c.transpose(1, 2), dz) * inv_l, self.grad_clip * 0.5)
 
-                mean_theta = theta_c.mean(dim=1, keepdim=True).unsqueeze(-1)
-                mean_alpha = alpha_c.mean(dim=1, keepdim=True).unsqueeze(-1)
+                    mean_theta = theta_c.mean(dim=1, keepdim=True).unsqueeze(-1)
+                    mean_alpha = alpha_c.mean(dim=1, keepdim=True).unsqueeze(-1)
 
-                S1 = mean_theta * S1 - grad_W1
-                S2 = mean_theta * S2 - grad_W2
-                dW1 = self._clip_matrix_norm((1.0 - mean_alpha) * (W1 - W1_anchor) + S1, drift_cap)
-                dW2 = self._clip_matrix_norm((1.0 - mean_alpha) * (W2 - W2_anchor) + S2, drift_cap)
-                W1 = self._clip_matrix_norm(W1_anchor + dW1, cap1)
-                W2 = self._clip_matrix_norm(W2_anchor + dW2, cap2)
-        return W1, W2, S1, S2
+                    S1 = mean_theta * S1 - grad_W1
+                    S2 = mean_theta * S2 - grad_W2
+                    dW1 = self._clip_matrix_norm((1.0 - mean_alpha) * (W1 - W1_anchor) + S1, drift_cap)
+                    dW2 = self._clip_matrix_norm((1.0 - mean_alpha) * (W2 - W2_anchor) + S2, drift_cap)
+                    W1 = self._clip_matrix_norm(W1_anchor + dW1, cap1)
+                    W2 = self._clip_matrix_norm(W2_anchor + dW2, cap2)
+            return W1, W2, S1, S2
 
     def episode_step(
         self,

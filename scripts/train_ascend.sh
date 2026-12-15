@@ -149,9 +149,9 @@ else
     S1_LR="3.5e-4"
     S1_MIN_LR="5.0e-5"
     S1_WARMUP=800
-    S2_LR="6.0e-5"
-    S2_MIN_LR="8.0e-6"
-    S2_WARMUP=200
+    S2_LR="${ADHARA_S2_LR:-3.0e-5}"
+    S2_MIN_LR="${ADHARA_S2_MIN_LR:-5.0e-6}"
+    S2_WARMUP=300
     if [ "$BUDGET_TIER" = "600" ] || [ "$BUDGET_TIER" = "500" ]; then
         STAGE1_STEPS=20000
         STAGE2_STEPS=10000
