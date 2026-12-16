@@ -5,7 +5,7 @@
 - 详细规格与独立验收报告索引：
   - **持续学习（证据账本、限预算实验、保护性睡眠与生命周期诊断）**：[spec/continual_learning.md](spec/continual_learning.md)
   - **无原文神经记忆回忆训练与对照验收**：[spec/memory_recall.md](spec/memory_recall.md)
-- 启动、语料、训练与接口速查见 [README.md](README.md)（[English README](README_EN.md)）；开源权重规格见 [MODEL_CARD.md](MODEL_CARD.md)；协议为 [Apache-2.0](LICENSE)。
+- 启动、语料、训练与接口速查见 [README.md (English)](README.md)（[简体中文文档](README_ZH.md)）；开源权重规格见 [MODEL_CARD.md](MODEL_CARD.md)；协议为 [Apache-2.0](LICENSE)。
 
 ---
 
