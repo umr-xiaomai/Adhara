@@ -338,7 +338,7 @@ if [ ! -f "$SOUL_DIR/.stage3_done" ] && [ -f "$PREF_PAIRS" ]; then
         --pref-weight 1.0 \
         --sft-weight 0.6 \
         --grad-accum 4 \
-        --device npu:0 \
+        --device npu \
         --dtype "$DTYPE" \
         ${EXTRA_CKPT_ARGS[@]+"${EXTRA_CKPT_ARGS[@]}"}
     touch "$SOUL_DIR/.stage3_done"
