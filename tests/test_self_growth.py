@@ -282,3 +282,114 @@ def test_service_v45_semantic_recall_implicit_feedback_prefer_and_grow_expert(tm
     restored = NeuralSoulSession(tmp_path, preset="tiny", device="cpu", auto_save_every=0, auto_sleep_every=0)
     assert restored.model.parameter_summary()["micro_experts_total"] == grow_ok.json()["micro_experts_total"]
     assert len(restored.replay_buffer.preference_pairs) >= 1
+
+
+def test_micro_experts_trained_prior_unconditional_birth_invariance():
+    """Adding new zero-init micro-experts must leave outputs bit-for-bit identical even after earlier experts are trained."""
+    model, tok = _tiny_brain(47)
+    c_a = model.encode_text_embedding(tok, "concise scientific explanations")
+    model.grow_micro_experts(rank=8, label="expert_a", centroid=c_a)
+
+    # Actively train expert A so its W_up is strongly non-zero
+    x = torch.tensor([[BOS_ID, 40, 41, 42, 43, 44, 45, EOS_ID]], dtype=torch.long)
+    model.set_backbone_trainable(False, include_experts=False)
+    opt = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.25)
+    model.train()
+    for _ in range(5):
+        opt.zero_grad(set_to_none=True)
+        out = model(x[:, :-1], targets=x[:, 1:], use_live_memory=False)
+        out["loss"].backward()
+        opt.step()
+    model.set_backbone_trainable(True, include_experts=False)
+    model.eval()
+    exp_a = model.blocks[1].ffn.micro_experts[0]
+    assert float(exp_a.up.weight.abs().max().item()) > 1e-4
+
+    with torch.no_grad():
+        logits_with_a = model(x, use_live_memory=False)["logits"].clone()
+
+    # Spawn Expert B with the EXACT SAME centroid as A, Expert C with another centroid, and Expert D unseeded
+    model.grow_micro_experts(rank=8, label="expert_b_same_centroid", centroid=c_a.clone(), freeze_existing=True)
+    c_c = model.encode_text_embedding(tok, "casual friendly banter")
+    model.grow_micro_experts(rank=8, label="expert_c_other", centroid=c_c, freeze_existing=True)
+    model.grow_micro_experts(rank=8, label="expert_d_unseeded", centroid=None, freeze_existing=True)
+
+    with torch.no_grad():
+        logits_after_bcd = model(x, use_live_memory=False)["logits"]
+    torch.testing.assert_close(logits_after_bcd, logits_with_a, rtol=0.0, atol=0.0)
+
+
+def test_micro_experts_strict_causality_and_kv_cache_equivalence():
+    """Trained micro-experts must have zero future-token leakage and match full vs incremental KV-cache decoding."""
+    model, tok = _tiny_brain(48)
+    c1 = model.encode_text_embedding(tok, "python debugging assistant")
+    c2 = model.encode_text_embedding(tok, "poetry and literature")
+    model.grow_micro_experts(rank=8, label="exp1", centroid=c1)
+    model.grow_micro_experts(rank=8, label="exp2", centroid=c2, freeze_existing=False)
+
+    # Give both experts non-zero output weights so routing changes are directly observable in logits
+    with torch.no_grad():
+        for exp in model.blocks[1].ffn.micro_experts:
+            exp.up.weight.normal_(std=0.15)
+    model.eval()
+
+    x1 = torch.tensor([[BOS_ID, 35, 36, 37, 38, 39, 40, 41, 42, 43]], dtype=torch.long)
+    x2 = torch.tensor([[BOS_ID, 35, 36, 37, 38, 99, 100, 101, 102, 103]], dtype=torch.long)
+    with torch.no_grad():
+        out1 = model(x1, use_live_memory=False)["logits"]
+        out2 = model(x2, use_live_memory=False)["logits"]
+    # Prefix tokens [0..4] must be bit-for-bit invariant to future token mutations [5..9]
+    torch.testing.assert_close(out1[:, :5, :], out2[:, :5, :], rtol=0.0, atol=0.0)
+    assert float((out1[:, 5:, :] - out2[:, 5:, :]).abs().max().item()) > 1e-4
+
+    # Prefill first 5 tokens, then decode tokens 5..9 one by one using past_kv (live inference mode)
+    with torch.no_grad():
+        full_live = model(x1, use_live_memory=True)["logits"]
+        pf = model(x1[:, :5], use_live_memory=True, past_kv=None)
+        past_kv = pf["present_kv"]
+        step_logits = [pf["logits"]]
+        for t in range(5, x1.shape[1]):
+            st = model(x1[:, t : t + 1], use_live_memory=True, past_kv=past_kv)
+            past_kv = st["present_kv"]
+            step_logits.append(st["logits"])
+        inc_logits = torch.cat(step_logits, dim=1)
+    torch.testing.assert_close(inc_logits, full_live, rtol=1e-5, atol=1e-5)
+
+
+def test_grown_memory_banks_causality_birth_invariance_and_kv_equivalence():
+    """Live grown memory banks must preserve causal prefix invariance, KV-cache equivalence, and birth invariance."""
+    model, _ = _tiny_brain(49)
+    model.eval()
+    x1 = torch.tensor([[BOS_ID, 30, 31, 32, 33, 34, 35, 36, 37]], dtype=torch.long)
+    x2 = torch.tensor([[BOS_ID, 30, 31, 32, 33, 88, 89, 90, 91]], dtype=torch.long)
+
+    # Create two active populated grown banks in layer 0
+    model.grow_memory_banks(count=2)
+    mem0 = model.blocks[0].memory
+    with torch.no_grad():
+        q_seed = torch.randn_like(mem0.grown_banks[0]["centroid"])
+        q_seed = q_seed / q_seed.norm()
+        for bank in mem0.grown_banks:
+            bank["centroid"].copy_(q_seed)
+            bank["W1"].normal_(std=0.2)
+            bank["W2"].normal_(std=0.2)
+
+        full1 = model(x1, use_live_memory=True)["logits"]
+        full2 = model(x2, use_live_memory=True)["logits"]
+        # Prefix [0..4] strictly invariant to future tokens [5..8]
+        torch.testing.assert_close(full1[:, :5, :], full2[:, :5, :], rtol=0.0, atol=0.0)
+
+        # Prefill + incremental KV-cache must match full forward pass
+        pf = model(x1[:, :4], use_live_memory=True, past_kv=None)
+        past_kv = pf["present_kv"]
+        chunks = [pf["logits"]]
+        for t in range(4, x1.shape[1]):
+            st = model(x1[:, t : t + 1], use_live_memory=True, past_kv=past_kv)
+            past_kv = st["present_kv"]
+            chunks.append(st["logits"])
+        torch.testing.assert_close(torch.cat(chunks, dim=1), full1, rtol=1e-5, atol=1e-5)
+
+        # Spawning a 3rd fresh zero-centroid bank must leave active-bank output bit-for-bit identical
+        model.grow_memory_banks(count=1)
+        after_birth = model(x1, use_live_memory=True)["logits"]
+        torch.testing.assert_close(after_birth, full1, rtol=0.0, atol=0.0)

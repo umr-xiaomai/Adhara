@@ -342,31 +342,95 @@ class SwiGLU(nn.Module):
     def micro_expert_param_count(self) -> int:
         return sum(p.numel() for exp in self.micro_experts for p in exp.parameters())
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    @staticmethod
+    def _causal_prefix_query(
+        x: torch.Tensor,
+        *,
+        prefix_state: tuple[torch.Tensor, int] | None = None,
+        doc_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, int]]:
+        """Compute strictly causal unit-normalized prefix mean queries (B, T, D)."""
+        bsz, seq_len, _ = x.shape
+        x_f = x.float()
+        if doc_ids is not None and prefix_state is None and seq_len > 1:
+            # Segment-wise causal cumulative mean inside each <BOS>-delimited document
+            if bool((doc_ids[:, -1] != doc_ids[:, 0]).any()):
+                q_rows: list[torch.Tensor] = []
+                last_sums: list[torch.Tensor] = []
+                for b in range(bsz):
+                    row_x = x_f[b]
+                    row_d = doc_ids[b]
+                    q_b = torch.empty_like(row_x)
+                    start = 0
+                    while start < seq_len:
+                        d_val = row_d[start]
+                        end = start + 1
+                        while end < seq_len and row_d[end] == d_val:
+                            end += 1
+                        seg = row_x[start:end]
+                        seg_steps = torch.arange(
+                            1, end - start + 1, device=x.device, dtype=torch.float32
+                        ).unsqueeze(-1)
+                        seg_sum = seg.cumsum(dim=0)
+                        q_b[start:end] = F.normalize(seg_sum / seg_steps, p=2.0, dim=-1, eps=1e-6)
+                        if end == seq_len:
+                            last_sums.append(seg_sum[-1:])
+                        start = end
+                    q_rows.append(q_b)
+                q_norm = torch.stack(q_rows, dim=0)
+                return q_norm, (torch.stack(last_sums, dim=0).detach(), seq_len)
+
+        if prefix_state is not None:
+            prev_sum, prev_cnt = prefix_state
+            running_sum = prev_sum.to(device=x.device, dtype=torch.float32) + x_f.cumsum(dim=1)
+            steps = torch.arange(1, seq_len + 1, device=x.device, dtype=torch.float32).view(1, seq_len, 1) + float(
+                prev_cnt
+            )
+            new_cnt = int(prev_cnt) + seq_len
+        else:
+            running_sum = x_f.cumsum(dim=1)
+            steps = torch.arange(1, seq_len + 1, device=x.device, dtype=torch.float32).view(1, seq_len, 1)
+            new_cnt = seq_len
+
+        q_norm = F.normalize(running_sum / steps, p=2.0, dim=-1, eps=1e-6)
+        return q_norm, (running_sum[:, -1:, :].detach(), new_cnt)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        prefix_state: tuple[torch.Tensor, int] | None = None,
+        doc_ids: torch.Tensor | None = None,
+        return_prefix: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, int] | None]:
         base = self.w2(F.silu(self.w1(x)) * self.w3(x))
         n_exp = len(self.micro_experts)
         if n_exp == 0:
-            return base
-        # Sequence-level normalized query for coherent persona/domain expert routing
-        q_norm = F.normalize(x.float().mean(dim=1), p=2.0, dim=-1, eps=1e-6)  # (B, d_model)
+            return (base, None) if return_prefix else base
+
+        # Strictly causal prefix-mean query + independent non-competing per-expert residual gates:
+        # (1) zero future-token leakage and exact prefill/KV-cache decode equivalence;
+        # (2) no cross-expert softmax dilution or Top-K eviction -> exact 0.0 birth invariance
+        #     even when previously grown experts are already trained.
+        q_norm, new_prefix = self._causal_prefix_query(x, prefix_state=prefix_state, doc_ids=doc_ids)
         centroids = torch.stack([exp.centroid.float() for exp in self.micro_experts], dim=0)  # (E, d_model)
         c_norms = centroids.norm(dim=-1)  # (E,)
-        sims = torch.matmul(q_norm, centroids.transpose(0, 1))  # (B, E)
-        # Uninitialized (zero-centroid) experts get a neutral score so they can receive training grads
+        sims = torch.matmul(q_norm, centroids.transpose(0, 1))  # (B, T, E)
         uninit = c_norms <= 1e-6
+        gates = torch.sigmoid(6.0 * (sims - 0.25))
+        gates = torch.where(sims > 0.0, gates, torch.zeros_like(gates))
         if bool(uninit.any()):
-            sims = torch.where(uninit.unsqueeze(0), torch.full_like(sims, 0.25), sims)
-        k_sel = min(max(1, int(self.top_k_experts)), n_exp)
-        top_vals, top_idx = torch.topk(sims, k=k_sel, dim=-1)  # (B, K)
-        weights = F.softmax(top_vals * 4.0, dim=-1).to(dtype=base.dtype)  # (B, K)
-        # Sparse sum over only experts selected by at least one batch item
-        selected_ids = sorted({int(i) for i in top_idx.reshape(-1).tolist()})
+            gates = torch.where(uninit.view(1, 1, -1), torch.full_like(gates, 0.5), gates)
+        gates = gates.to(dtype=base.dtype)
+
         delta = torch.zeros_like(base)
-        for exp_id in selected_ids:
-            mask = (top_idx == exp_id)
-            gate_w = (weights * mask.to(dtype=weights.dtype)).sum(dim=-1)  # (B,)
-            delta = delta + gate_w.view(-1, 1, 1) * self.micro_experts[exp_id](x)
-        return base + delta
+        for exp_id, expert in enumerate(self.micro_experts):
+            gate_w = gates[..., exp_id : exp_id + 1]  # (B, T, 1)
+            if not bool((gate_w > 0).any()):
+                continue
+            delta = delta + gate_w * expert(x)
+        out = base + delta
+        return (out, new_prefix) if return_prefix else out
 
 
 class AffectEncoder(nn.Module):
@@ -433,11 +497,22 @@ class AdharaBlock(nn.Module):
         return x, h2, shift3, scale3, present_kv
 
     def _memory_residual(
-        self, x: torch.Tensor, mem_out: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor
-    ) -> torch.Tensor:
+        self,
+        x: torch.Tensor,
+        mem_out: torch.Tensor,
+        shift: torch.Tensor,
+        scale: torch.Tensor,
+        *,
+        ffn_prefix: tuple[torch.Tensor, int] | None = None,
+        doc_ids: torch.Tensor | None = None,
+        return_prefix: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, int] | None]:
         x = x + mem_out
         h3 = self._modulate(self.norm3(x), shift, scale)
-        return x + self.ffn(h3)
+        if return_prefix:
+            ffn_out, new_ffn_prefix = self.ffn(h3, prefix_state=ffn_prefix, doc_ids=doc_ids, return_prefix=True)
+            return x + ffn_out, new_ffn_prefix
+        return x + self.ffn(h3, prefix_state=ffn_prefix, doc_ids=doc_ids, return_prefix=False)
 
     def forward(
         self,
@@ -448,16 +523,32 @@ class AdharaBlock(nn.Module):
         sin: torch.Tensor,
         *,
         use_live_memory: bool = False,
-        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        kv_cache: tuple[Any, ...] | None = None,
         attn_mask: torch.Tensor | None = None,
         doc_ids: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[Any, ...]]:
+        attn_kv = (kv_cache[0], kv_cache[1]) if kv_cache is not None else None
+        ffn_prefix = kv_cache[2] if (kv_cache is not None and len(kv_cache) > 2) else None
+        mem_prefix = kv_cache[3] if (kv_cache is not None and len(kv_cache) > 3) else None
         x, h2, shift3, scale3, present_kv = self._memory_input(
-            x, affect_emb, cos, sin, kv_cache=kv_cache, attn_mask=attn_mask
+            x, affect_emb, cos, sin, kv_cache=attn_kv, attn_mask=attn_mask
         )
-        mem_out, mem_surprise = self.memory(h2, affect, use_live_memory=use_live_memory, doc_ids=doc_ids)
-        x = self._memory_residual(x, mem_out, shift3, scale3)
-        return x, mem_surprise, present_kv
+        mem_out, mem_surprise, new_mem_prefix = self.memory(
+            h2,
+            affect,
+            use_live_memory=use_live_memory,
+            doc_ids=doc_ids,
+            bank_prefix_state=mem_prefix,
+            return_prefix=True,
+        )
+        x, new_ffn_prefix = self._memory_residual(
+            x, mem_out, shift3, scale3, ffn_prefix=ffn_prefix, doc_ids=doc_ids, return_prefix=True
+        )
+        if new_ffn_prefix is not None or new_mem_prefix is not None:
+            full_kv: tuple[Any, ...] = (present_kv[0], present_kv[1], new_ffn_prefix, new_mem_prefix)
+        else:
+            full_kv = present_kv
+        return x, mem_surprise, full_kv
 
     def recall_step(
         self,

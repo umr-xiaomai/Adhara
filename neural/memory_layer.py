@@ -389,7 +389,9 @@ class NeuralLongTermMemory(nn.Module):
         *,
         use_live_memory: bool = False,
         doc_ids: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bank_prefix_state: tuple[torch.Tensor, int] | None = None,
+        return_prefix: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, int] | None]:
         """Read chunkwise or live memory. Packed training accepts monotonic [B, T] document IDs."""
         bsz, seq_len, _ = x.shape
         q, k, v, alpha, eta, theta, read_gate = self._project(x, affect)
@@ -399,35 +401,46 @@ class NeuralLongTermMemory(nn.Module):
             W2 = self.live_W2.float().unsqueeze(0).expand(bsz, -1, -1)
             q32 = q.float()
             y32 = self._mlp_read(q32, W1, W2)
+            new_bank_prefix: tuple[torch.Tensor, int] | None = None
 
-            # Sparse Top-K semantic routing across dynamically grown specialized memory banks
+            # Strictly causal prefix-mean + independent non-competing per-bank residual gates
             if self.grown_banks:
-                q_mean = F.normalize(q32.mean(dim=1), p=2.0, dim=-1, eps=1e-6)  # (B, d_k)
-                centroids = torch.stack([b["centroid"].float() for b in self.grown_banks], dim=0)  # (K, d_k)
-                sims = torch.matmul(q_mean, centroids.transpose(0, 1))  # (B, K)
-                k_sel = min(max(1, self.top_k_banks), len(self.grown_banks))
-                top_vals, top_idx = torch.topk(sims, k=k_sel, dim=-1)
-                # Use batch-mean routing for single-sequence live inference (fast & zero branch divergence)
-                mean_vals = top_vals.mean(dim=0)
-                mean_idx = top_idx[0]
-                active_weights = F.softmax(mean_vals * 4.0, dim=0)
-                for rank_i in range(k_sel):
-                    sim_score = float(mean_vals[rank_i].item())
-                    if sim_score <= 0.15:
+                if bank_prefix_state is not None:
+                    prev_sum, prev_cnt = bank_prefix_state
+                    running_sum = prev_sum.to(device=q32.device, dtype=torch.float32) + q32.cumsum(dim=1)
+                    steps = torch.arange(1, seq_len + 1, device=q32.device, dtype=torch.float32).view(
+                        1, seq_len, 1
+                    ) + float(prev_cnt)
+                    new_bank_prefix = (running_sum[:, -1:, :].detach(), int(prev_cnt) + seq_len)
+                else:
+                    running_sum = q32.cumsum(dim=1)
+                    steps = torch.arange(1, seq_len + 1, device=q32.device, dtype=torch.float32).view(1, seq_len, 1)
+                    new_bank_prefix = (running_sum[:, -1:, :].detach(), seq_len)
+
+                q_prefix = F.normalize(running_sum / steps, p=2.0, dim=-1, eps=1e-6)  # (B, T, d_k)
+                centroids = torch.stack([b["centroid"].float() for b in self.grown_banks], dim=0)  # (M, d_k)
+                sims = torch.matmul(q_prefix, centroids.transpose(0, 1))  # (B, T, M)
+                gates = torch.where(
+                    sims > 0.15,
+                    0.35 * torch.sigmoid(4.0 * sims) * sims.clamp(max=1.0),
+                    torch.zeros_like(sims),
+                )
+                for bank_idx, bank in enumerate(self.grown_banks):
+                    g = gates[..., bank_idx : bank_idx + 1]  # (B, T, 1)
+                    if not bool((g > 0).any()):
                         continue
-                    bank = self.grown_banks[int(mean_idx[rank_i].item())]
                     bank["last_accessed_at"] = time.time()
                     bW1 = bank["W1"].float().unsqueeze(0).expand(bsz, -1, -1)
                     bW2 = bank["W2"].float().unsqueeze(0).expand(bsz, -1, -1)
-                    blend = 0.35 * float(active_weights[rank_i].item()) * min(1.0, sim_score)
-                    y32 = y32 + blend * self._mlp_read(q32, bW1, bW2)
+                    y32 = y32 + g * self._mlp_read(q32, bW1, bW2)
 
             y = y32.to(x.dtype)
             with torch.no_grad():
                 pred = self._mlp_read(k.float(), W1, W2)
                 err = pred - v.float()
                 surprise = 0.5 * (err * err).sum(dim=-1).mean()
-            return self.o_proj(y) * read_gate, surprise
+            out = self.o_proj(y) * read_gate
+            return (out, surprise, new_bank_prefix) if return_prefix else (out, surprise)
 
         # Training / differentiable chunkwise Titans memory:
         # Chunk c reads from fast weights updated by chunks 0..c-1 (strictly causal).
@@ -488,7 +501,8 @@ class NeuralLongTermMemory(nn.Module):
 
         y_all = torch.cat(outputs, dim=1)
         mean_surprise = torch.stack(surprises).mean() if surprises else x.new_zeros(())
-        return self.o_proj(y_all) * read_gate, mean_surprise
+        out = self.o_proj(y_all) * read_gate
+        return (out, mean_surprise, None) if return_prefix else (out, mean_surprise)
 
     @staticmethod
     def _online_write_gates(
