@@ -13,7 +13,8 @@
   <img src="https://img.shields.io/badge/Tests-125%20Passed-brightgreen.svg" alt="Tests">
 </p>
 
-**Adhara2** (by **HoiLai / [`hoilai-ltd`](https://huggingface.co/hoilai-ltd)**) is an open-source, **100% from-scratch, self-growing, live-weight neural brain** (`neural/`, codebase `v1.0.0`) built with **zero pretrained LLM weights** and **zero third-party LLM inference libraries**.
+> **When Training Ends, Growth Begins.**
+> **Adhara2** (by **HoiLai / [`hoilai-ltd`](https://huggingface.co/hoilai-ltd)**) is an open-source, **100% from-scratch, self-growing, live-weight neural brain** (`neural/`, codebase `v1.0.0`) built with **zero pretrained LLM weights** and **zero third-party LLM inference libraries**.
 
 Alongside HoiLai's physical world-state vision branch ([`Adhara2-WSV-Pulsar-12B`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Pulsar-12B) & [`Adhara2-WSV-Horizon-27B-Preview`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Horizon-27B-Preview)), this repository introduces the **zero-pretrained continual-learning brain architecture**: instead of freezing weights at release time and faking memory with giant prompts or external RAG pipelines, Adhara2 updates VRAM-resident fast weights online during conversation, consolidates user feedback via guarded SimPO sleep cycles, and dynamically grows routed micro-experts on demand without catastrophic forgetting.
 
@@ -62,7 +63,7 @@ All source code and official weights are released under **[Apache-2.0](LICENSE)*
 
 | Release | Total Live Params | Training Setup | `val_loss` | `eval_recall` Paired Flip | Links |
 | --- | ---: | --- | ---: | ---: | --- |
-| **`hoilai-ltd/Adhara2-363M-Preview`** *(first checkpoint)* | `362.65M` (20L GQA + Titans) | ZH/EN logic & dialogue (~4.3B tokens, 2× Ascend 910A, **training · ETA Dec 16**) | `[TBD · Dec 16]` | `[TBD · Dec 16]` | [Hugging Face (`hoilai-ltd`)](https://huggingface.co/hoilai-ltd) · ModelScope · [HF Space Kit](deploy/hf_space/) |
+| **`hoilai-ltd/Adhara2-0.3B`** *(first checkpoint + code)* | `363.37M` (20L GQA + Titans) | ZH/EN logic & dialogue (`47.5k` steps / `3.11B` tok + 459 SimPO pairs, 2× Ascend 910A) | `1.5316` (S1) / `1.5370` (S2) | `79.17%` (`hist`) · `66.67%` (`sleep`) | [`hoilai-ltd/Adhara2-0.3B`](https://huggingface.co/hoilai-ltd/Adhara2-0.3B) · [HF Space Kit](deploy/hf_space/) |
 | `Adhara2-1B` *(community target)* | `1,058.86M` (24L 7:1 GQA) | 10B+ tokens (A800/A100 80G scripts ready) | — | — | See [Community Roadmap](#community-roadmap-toward-a--8b-local-self-growing-brain) |
 
 ---
@@ -72,8 +73,8 @@ All source code and official weights are released under **[Apache-2.0](LICENSE)*
 ### 1. Install
 
 ```bash
-git clone https://github.com/hoilai-ltd/Adhara2.git
-cd Adhara2
+git clone https://huggingface.co/hoilai-ltd/Adhara2-0.3B
+cd Adhara2-0.3B
 
 # Fast CPU install (demo + full 125-test suite)
 pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -93,13 +94,13 @@ python -B -m neural.serve \
   --openwebui-upstream "" --auto-sleep-every 0 --auto-save-every 0
 ```
 
-### 3. Run with a Trained Checkpoint
+### 3. Run with the Released `Adhara2-0.3B` Checkpoint
 
-Download `hoilai-ltd/Adhara2-363M-Preview` into `souls/Adhara2-363M-Preview/` and launch:
+Cloning [`hoilai-ltd/Adhara2-0.3B`](https://huggingface.co/hoilai-ltd/Adhara2-0.3B) includes both the codebase and exported `BF16` weights at root (`--soul-dir .`):
 
 ```bash
 python -m neural.serve \
-  --soul-dir souls/Adhara2-363M-Preview \
+  --soul-dir . \
   --host 0.0.0.0 --port 8766 \
   --device auto --dtype auto \
   --online-memory-steps 3 --auto-sleep-every 64 --auto-save-every 16 \
@@ -122,7 +123,7 @@ Defined in [neural/config.py](neural/config.py). `mid`, `pro`, `1b`, and `xl` us
 | `tiny` | `4` (`0 / 4`) | `128 / 320` | `4 / 4` | `1.50M` | `0.07M` | **`1.56M`** | `0.25 GB` | `2.00 GB` | `4.00 GB` | CPU CI / flow demo |
 | `mini` | `8` (`0 / 8`) | `512 / 1408` | `8 / 8` | `43.55M` | `2.10M` | **`45.65M`** | `2.00 GB` | `16.00 GB` | `32.00 GB` | Fast ablation |
 | `base` | `12` (`0 / 12`) | `768 / 2048` | `12 / 12` | `138.47M` | `7.08M` | **`145.55M`** | `4.50 GB` | `36.00 GB` | `72.00 GB` | 12 GB GPU prototype |
-| `mid` | `20` (`15 / 5`) | `1024 / 2880` | `16 / 4` | `341.68M` | `20.97M` | **`362.65M`** | `0.68 GB` | `5.06 GB` | `10.06 GB` | **`Adhara2-363M-Preview`** (4090 / Ascend 910A·910B) |
+| `mid` | `20` (`15 / 5`) | `1024 / 2880` | `16 / 4` | `342.40M` | `20.97M` | **`363.37M`** | `0.68 GB` | `5.06 GB` | `10.06 GB` | **`Adhara2-0.3B`** (4090 / Ascend 910A·910B) |
 | `pro` | `20` (`15 / 5`) | `1536 / 4416` | `16 / 4` | `682.90M` | `20.97M` | **`703.87M`** | `1.03 GB` | `7.59 GB` | `15.09 GB` | A800/A100 80G (~12.5B tok) |
 | **`1b`** | **`24` (`18 / 6`)** | **`1792 / 5056`** | **`14 / 2`** | **`1,033.69M`** | **`25.17M`** | **`1,058.86M`** | **`0.82 GB`** | **`6.07 GB`** | **`12.07 GB`** | **`Adhara2-1B`** (A800 80G flagship, 1M/2M ready) |
 | `xl` | `24` (`18 / 6`) | `2048 / 5888` | `16 / 4` | `1,390.10M` | `39.32M` | **`1,429.43M`** | `1.64 GB` | `12.14 GB` | `24.14 GB` | Multi-GPU A800/A100 |
@@ -131,7 +132,7 @@ Defined in [neural/config.py](neural/config.py). `mid`, `pro`, `1b`, and `xl` us
 
 ## Corpus Recipe, Training & Pure-Neural Evaluation
 
-Large third-party corpora are **not** bundled in Git. All original seed sets, 409 SimPO preference pairs, 18 bilingual counterfactual recall scenarios, 64 sleep probes, and the reproducible corpus builder live under `config/` and `scripts/`:
+Large third-party corpora are **not** bundled in Git. All original seed sets, 459 SimPO preference pairs, 18 bilingual counterfactual recall scenarios, 64 sleep probes, and the reproducible corpus builder live under `config/` and `scripts/`:
 
 ```bash
 # 1. Build reproducible 70% ZH / 25% EN / 5% multilingual corpus (use --smoke for offline dry-run)
@@ -144,14 +145,14 @@ MODEL_PRESET=1b ADHARA_CORPORA_DIR=./corpora bash scripts/train_a800.sh
 # Or Ascend 910A/B: bash scripts/prep_ascend.sh && MODEL_PRESET=mid bash scripts/train_ascend.sh
 
 # 3. Pure-neural benchmarks (strictly bypasses server history and evidence ledger)
-python -m neural.eval_recall --soul-dir souls/Adhara2-363M-Preview --device cpu --pairs 12 --seed 42
-python -m neural.eval_lifetime --soul-dir souls/Adhara2-363M-Preview --device cpu --pairs 6 --seed 42 --no-generation
+python -m neural.eval_recall --soul-dir . --device auto --pairs 36 --seed 42
+python -m neural.eval_lifetime --soul-dir . --device auto --pairs 12 --seed 42
 
 # 4. Package clean weights for Hugging Face / ModelScope (strips private users/ and caches)
 python scripts/export_model_release.py \
-  --soul-dir souls/Adhara2-363M-Preview \
-  --out-dir dist/Adhara2-363M-Preview \
-  --hf-repo hoilai-ltd/Adhara2-363M-Preview
+  --soul-dir souls/adhara2_0_3b \
+  --out-dir dist/Adhara2-0.3B \
+  --hf-repo hoilai-ltd/Adhara2-0.3B
 ```
 
 ---
@@ -182,7 +183,7 @@ All **125 tests** cover the AST anti-LLM/anti-hardcoding firewall, ByteBPE zero-
 Our north star is a **local-first `≤ 8B` dense backbone** that any individual can host on consumer hardware and grow over months of real conversation via isolated micro-experts and guarded sleep:
 
 - [x] **Adhara2 Core Engine (`v1.0.0`)**: Titans live fast weights, counterfactual no-context recall, guarded 64-probe sleep, routed `SwiGLUMicroExpert` growth, self-embedded semantic ledger, personalized SimPO sleep, CUDA + Ascend NPU DDP.
-- [ ] **`hoilai-ltd/Adhara2-363M-Preview` Public Checkpoint** (releasing Dec 16 with full `eval_recall` & `eval_lifetime` benchmark report).
+- [x] **`hoilai-ltd/Adhara2-0.3B` Public Checkpoint & Code Release** (`47.5k` steps / `3.11B` tokens + `459` SimPO pairs; `eval_recall` `history_only = 79.17%`, `memory_only = 50.00%`; `eval_lifetime` post-sleep `retained 33.33% → 66.67%` persisting across reload — see [MODEL_CARD.md](MODEL_CARD.md)).
 - [ ] **Open Community Scaling Goals** (contributions & compute grants welcome — see [CONTRIBUTING.md](CONTRIBUTING.md)):
   - FSDP2 / ZeRO-3 + 128K Ring/Context Parallelism for `Adhara2-1B → 4B → 8B` dense live-weight pretraining.
   - Autonomous document self-learning pipeline (chunking → hypothesis testing → micro-expert consolidation).

@@ -39,7 +39,7 @@
 
 | 模型版本 | 活体总参数 | 训练配置与状态 | `val_loss` | `eval_recall` 成对翻转率 | 发布平台 |
 | --- | ---: | --- | ---: | ---: | --- |
-| **`hoilai-ltd/Adhara2-363M-Preview`**（首个预览权重） | `362.65M`（20 层 GQA + Titans） | 中英双语逻辑与多轮对话（~4.3B tokens，2× 昇腾 910A，**训练中 · 预计 12/16 发布**） | `[TBD · 12/16 实测填入]` | `[TBD · 12/16 实测填入]` | [Hugging Face (`hoilai-ltd`)](https://huggingface.co/hoilai-ltd) · ModelScope · [HF Space 套件](deploy/hf_space/) |
+| **`hoilai-ltd/Adhara2-0.3B`**（首个公开权重，含完整源码） | `363.37M`（20 层 GQA + Titans） | 中英双语逻辑与多轮对话（`47.5k` 步 / `3.11B` tok + 459 对 SimPO，2× 昇腾 910A） | `1.5316` (S1) / `1.5370` (S2) | `79.17%` (`hist`) · `66.67%` (`sleep`) | [`hoilai-ltd/Adhara2-0.3B`](https://huggingface.co/hoilai-ltd/Adhara2-0.3B) · [HF Space 套件](deploy/hf_space/) |
 | `Adhara2-1B`（下一档主力） | `1,058.86M`（24 层 7:1 GQA） | 10B+ tokens（A800/A100 80G 流水线已就绪） | — | — | 欢迎社区算力共创（见 [路线图](#六社区共创路线图迈向-8b-本地自生长活体大脑)） |
 
 ---
@@ -49,8 +49,8 @@
 ### 1. 安装依赖
 
 ```bash
-git clone https://github.com/hoilai-ltd/Adhara2.git
-cd Adhara2
+git clone https://huggingface.co/hoilai-ltd/Adhara2-0.3B
+cd Adhara2-0.3B
 
 # 纯 CPU 体验 / 开发测试（轻量极速）
 pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -70,14 +70,14 @@ python -B -m neural.serve \
   --openwebui-upstream "" --auto-sleep-every 0 --auto-save-every 0
 ```
 
-### 3. 加载官方预训权重运行（12/16 权重发布后）
+### 3. 直接运行已发布的 `Adhara2-0.3B` 权重
 
-将 `hoilai-ltd/Adhara2-363M-Preview` 下载到 `souls/Adhara2-363M-Preview/` 后启动：
+从 [`hoilai-ltd/Adhara2-0.3B`](https://huggingface.co/hoilai-ltd/Adhara2-0.3B) 克隆仓库（仓库根目录已同时包含代码与 `soul.pt` 权重）或放入 `souls/Adhara2-0.3B/` 后启动：
 
 ```bash
 # 自动选择 CUDA BF16 / Tesla P40 FP32 / Ascend NPU / CPU
 python -m neural.serve \
-  --soul-dir souls/Adhara2-363M-Preview \
+  --soul-dir . \
   --host 0.0.0.0 --port 8766 \
   --device auto --dtype auto \
   --online-memory-steps 3 --auto-sleep-every 64 --auto-save-every 16 \
@@ -120,7 +120,7 @@ Adhara2/
 │   ├── openai_compat.py    #   标准 OpenAI /v1 接口（单一自主思考模型 adhara + 后台任务防污染）
 │   └── static/             #   监控台 monitor.html、大脑遥测 brain.html、原生对话 chat.html
 ├── scripts/                # 语料配方与清洗脚本、A800/4090/昇腾 910A·910B 训练流水线、权重打包导出脚本
-├── config/                 # 原创种子语料、409 组偏好对、18 场景回忆题、64 睡眠探针、安全与隐式反馈规则
+├── config/                 # 原创种子语料、459 组偏好对、18 场景回忆题、64 睡眠探针、安全与隐式反馈规则
 ├── deploy/hf_space/        # Hugging Face Free CPU / Docker Space 一键部署套件
 ├── spec/                   # 无原文回忆与持续学习设计规格与独立验收文档
 └── tests/                  # 全量自动化测试与 AST 防火墙（125 passed）
@@ -139,7 +139,7 @@ Adhara2/
 | `tiny` | `4`（`0 / 4`） | `128 / 320` | `4 / 4` | `1.50M` | `0.07M` | **`1.56M`** | `0.25 GB` | `2.00 GB` | `4.00 GB` | CPU 流程测试 / CI / 演示 |
 | `mini` | `8`（`0 / 8`） | `512 / 1408` | `8 / 8` | `43.55M` | `2.10M` | **`45.65M`** | `2.00 GB` | `16.00 GB` | `32.00 GB` | 快速小规模消融验证 |
 | `base` | `12`（`0 / 12`） | `768 / 2048` | `12 / 12` | `138.47M` | `7.08M` | **`145.55M`** | `4.50 GB` | `36.00 GB` | `72.00 GB` | 12G 显存轻量原型 |
-| `mid` | `20`（`15 / 5`） | `1024 / 2880` | `16 / 4` (4:1) | `341.68M` | `20.97M` | **`362.65M`** | `0.68 GB` | `5.06 GB` | `10.06 GB` | **`Adhara2-363M-Preview`（4090 / 910A·910B 甜点档）** |
+| `mid` | `20`（`15 / 5`） | `1024 / 2880` | `16 / 4` (4:1) | `342.40M` | `20.97M` | **`363.37M`** | `0.68 GB` | `5.06 GB` | `10.06 GB` | **`Adhara2-0.3B`（4090 / 910A·910B 甜点档）** |
 | `pro` | `20`（`15 / 5`） | `1536 / 4416` | `16 / 4` (4:1) | `682.90M` | `20.97M` | **`703.87M`** | `1.03 GB` | `7.59 GB` | `15.09 GB` | A800/A100 80G 满饱稳健档（~12.5B tok） |
 | **`1b`（主力）** | **`24`（`18 / 6`）** | **`1792 / 5056`** | **`14 / 2` (7:1)** | **`1,033.69M`** | **`25.17M`** | **`1,058.86M`** | **`0.82 GB`** | **`6.07 GB`** | **`12.07 GB`** | **`Adhara2-1B` A800 80G 旗舰档（1M/2M 就绪）** |
 | `xl` | `24`（`18 / 6`） | `2048 / 5888` | `16 / 4` (4:1) | `1,390.10M` | `39.32M` | **`1,429.43M`** | `1.64 GB` | `12.14 GB` | `24.14 GB` | 多卡 A800/A100 / Pro 6000 96G 合训 |
@@ -153,7 +153,7 @@ Adhara2/
 | **1× NVIDIA A800 / A100 (80G)** | `pro` (704M) | S1 68k（免重算）+ S2 28k (`4K`) + SimPO | ~48–62 GB | `22k–28k tok/s` | **~12.5B tokens / ~130–145h** | Chinchilla 满饱稳健档 |
 | **1× RTX 4090 (48G)** | `mid` (363M) | S1 `seq=1024` 50k + S2 24k + SimPO，BF16 | ~32 GB | `~21k–25k tok/s` | **~5.4B tokens / ~70–75h** | 跑 `1b` (10B tok) 需开重算约 195–240h |
 | **1×/4× 华为昇腾 910B (64G)** | `mid` / `pro` | CANN 8.0 + PyTorch 2.1 + HCCL DDP，原生 BF16 | ~30–40 GB / 卡 | 单卡 `12k–16k tok/s` | `mid` ~5.9B tok / 4 卡 ~21h | 支持 24h 自动停止无缝续训 |
-| **2× 华为昇腾 910A (32G×2)** | `mid` (363M) | `bs=16, accum=2, chunk=512, fp16, grad-ckpt` + HCCL DDP | `15.0G` / 卡（HBM `17.3G`，实测） | **`18,100–18,300 tok/s`（实测）** | `4.32B` tok / ~60–65h | FP16 0 溢出已双卡实测验证 |
+| **2× 华为昇腾 910A (32G×2)** | `mid` (`Adhara2-0.3B`) | `bs=16, accum=2, chunk=512, fp16, grad-ckpt` + HCCL DDP | `15.0G` / 卡（HBM `17.3G`，实测） | **`15.7k–18.3k tok/s`（实测）** | `47.5k` 步 / `3.11B` tok（已完训） | FP16 0 溢出已双卡实测验证 |
 | **1× RTX 3080 Ti (12G)** | `base` (146M) | `seq=512/1024`, BF16 + `grad-ckpt` | `7.2 GB`（实测） | **`~11,000 tok/s`（实测）** | 23k 步 / `0.85B` tok | 12G 可流畅部署 `1b` 推理 |
 
 ### 3. 推理常驻显存估算
@@ -177,7 +177,7 @@ Adhara2/
 | [config/corpus_time_awareness.jsonl](config/corpus_time_awareness.jsonl) | 21 条 | 相对时间跨度感知与时间窗记忆变化示范 |
 | [config/corpus_thinking_seed.jsonl](config/corpus_thinking_seed.jsonl) | 35 条 | 日常 `<MEM>` 内心判断与真伪辨别种子 |
 | [config/corpus_ai_bootstrap.jsonl](config/corpus_ai_bootstrap.jsonl) & [_en](config/corpus_ai_bootstrap_en.jsonl) | 152 条 | 基础 AI 认知与双语启动问答 |
-| [config/preference_logic_pairs.jsonl](config/preference_logic_pairs.jsonl) | **409 组** | Stage 3 SimPO/ORPO 正负偏好对（手工 249 + 合成 160，0 泄漏） |
+| [config/preference_logic_pairs.jsonl](config/preference_logic_pairs.jsonl) | **459 组** | Stage 3 SimPO/ORPO 正负偏好对（0 泄漏） |
 | [config/recall_episodes.json](config/recall_episodes.json) | 18 场景（12 中 + 6 英） | 反事实无原文记忆回忆训练/评测隔离题池（144 主语 / 432 候选值，`direct`/`distractor`/`correction`） |
 | [config/sleep_probes.jsonl](config/sleep_probes.jsonl) | 64 条（中英双语） | 保护性睡眠默认回归探针（时空、算术、逻辑、诚实性、双语、常识、CS、身份边界） |
 | [config/implicit_feedback_rules.json](config/implicit_feedback_rules.json) | 4 类双语规则 | 对话隐式不满识别规则（`too_verbose` / `lecturing` / `ooc` / `off_target`），零硬编码中文 |
@@ -262,19 +262,19 @@ python -m neural.monitor_app \
 
 ```bash
 # 四条件（空白 / 仅历史 / 仅记忆 / 历史+记忆）反事实成对翻转评测
-python -m neural.eval_recall --soul-dir souls/Adhara2-363M-Preview --device cpu --pairs 12 --seed 42
+python -m neural.eval_recall --soul-dir . --device auto --pairs 36 --seed 42
 
 # 6 阶段全生命周期纯神经对照诊断（基线 -> 写入 -> 干扰 -> 更正 -> 睡眠 -> 重载）
-python -m neural.eval_lifetime --soul-dir souls/Adhara2-363M-Preview --device cpu --pairs 6 --seed 42 --no-generation
+python -m neural.eval_lifetime --soul-dir . --device auto --pairs 12 --seed 42
 ```
 
 ### 4. 打包干净权重用于 Hugging Face / ModelScope 发布
 
 ```bash
 python scripts/export_model_release.py \
-  --soul-dir souls/Adhara2-363M-Preview \
-  --out-dir dist/Adhara2-363M-Preview \
-  --hf-repo hoilai-ltd/Adhara2-363M-Preview
+  --soul-dir souls/adhara2_0_3b \
+  --out-dir dist/Adhara2-0.3B \
+  --hf-repo hoilai-ltd/Adhara2-0.3B
 ```
 
 ---
@@ -311,7 +311,7 @@ python -B -m pytest -q -p no:cacheprovider tests
 我们的目标不是拼参数榜单，而是让**每一个普通人都能在本地显卡上养大一个会自己记住你、自己长参数、永远不遗忘旧回忆的 `≤ 8B` 活体神经大脑**：
 
 - [x] **Adhara2 核心引擎（`v1.0.0`）**：3:1 混合注意力 + Titans 活体快权重 + 无原文反事实回忆 + 证据账本与自主实验台 + 64 探针保护性睡眠 + 路由微专家自生长 + 隐式负反馈个性化 SimPO 睡眠 + CUDA/昇腾 DDP 管线
-- [ ] **`hoilai-ltd/Adhara2-363M-Preview` 开源权重发布**（预计 2026-12-16 随双卡 910A 完训与 `eval_recall` / `eval_lifetime` 评测报告上线）
+- [x] **`hoilai-ltd/Adhara2-0.3B` 开源权重与代码同步发布**（`47.5k` 步 / `3.11B` tokens + `459` 对 SimPO 对齐；`eval_recall` `history_only = 79.17%`、`memory_only = 50.00%`；`eval_lifetime` 睡后 `retained 33.33% → 66.67%` 跨重启保持，完整 JSON 见仓库与 [MODEL_CARD.md](MODEL_CARD.md)）
 - [ ] **下一阶段社区共创方向**（欢迎 PR、算力赞助与学术合作，见 [CONTRIBUTING.md](CONTRIBUTING.md)）：
   - `Adhara2-1B → 4B → 8B` 稠密活体基座规模化训练（FSDP2 / ZeRO-3 + 128K Ring/Context Parallelism）
   - 文档阅读自主学习闭环（自动分块 → 提取假设 → 自测验证 → 沉淀进专属微专家）

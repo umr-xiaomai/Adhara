@@ -14,7 +14,7 @@
 1. **零先天预训练基座与零第三方大模型框架**：
    - `neural/` 仅基于原生 PyTorch 编写全部注意力、RoPE、Titans 快权重、字节级 BPE 与 SimPO 对齐，AST 审计（[tests/test_neural_brain.py](tests/test_neural_brain.py)）强制禁止导入 `transformers`、`huggingface_hub`、`peft`、`trl`、`vllm`、`tiktoken`、`sentencepiece`、`jieba`、`openai`、`anthropic`、`ollama`、`sqlite3`，并禁止在核心神经模块中硬编码中文回复话术。
 2. **开源基座与个性化分叉设计**：
-   - **开源通用活体基座（`Adhara2-363M-Preview → Adhara2-1B → Adhara2-8B`）**：不靠系统提示词演戏，具备自然流畅语言逻辑、温和有人情味、诚实“不懂就问”与可生长记忆机制，采用 Apache-2.0 向社区完全开源。
+   - **开源通用活体基座（`Adhara2-0.3B → Adhara2-1B → Adhara2-8B`）**：不靠系统提示词演戏，具备自然流畅语言逻辑、温和有人情味、诚实“不懂就问”与可生长记忆机制，采用 Apache-2.0 向社区完全开源。
    - **冻结主干的私有个性化微专家**：用户或开发者可在开源基座上冻结慢权重主干，通过 `SwiGLUMicroExpert` 与保护性 SimPO 睡眠将个人偏好、人设或领域知识沉淀进独立增量参数中，零灾难性遗忘。
 
 ---

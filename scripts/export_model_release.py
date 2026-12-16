@@ -57,7 +57,7 @@ def export_release(
     license_file: Path | None = None,
     eval_recall: Path | None = None,
     eval_lifetime: Path | None = None,
-    hf_repo: str = "hoilai-ltd/Adhara2-363M-Preview",
+    hf_repo: str = "hoilai-ltd/Adhara2-0.3B",
 ) -> Path:
     if not (soul_dir / "soul.pt").is_file():
         raise FileNotFoundError(f"Missing required checkpoint: {soul_dir / 'soul.pt'}")
@@ -131,7 +131,7 @@ def main() -> None:
     p.add_argument("--license-file", default=None, help="Path to LICENSE (defaults to repo LICENSE).")
     p.add_argument("--eval-recall", default=None, help="Optional eval_recall JSON report to bundle.")
     p.add_argument("--eval-lifetime", default=None, help="Optional eval_lifetime JSON report to bundle.")
-    p.add_argument("--hf-repo", default="hoilai-ltd/Adhara2-363M-Preview", help="Target repo id for printed upload commands.")
+    p.add_argument("--hf-repo", default="hoilai-ltd/Adhara2-0.3B", help="Target repo id for printed upload commands.")
     args = p.parse_args()
 
     export_release(
