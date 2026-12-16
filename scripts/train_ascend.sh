@@ -330,7 +330,7 @@ if [ ! -f "$SOUL_DIR/.stage3_done" ] && [ -f "$PREF_PAIRS" ]; then
     $PY -m neural.preference \
         --pairs "$PREF_PAIRS" \
         --soul-dir "$SOUL_DIR" \
-        --epochs 6 \
+        --epochs "${ADHARA_S3_EPOCHS:-4}" \
         --lr 1.5e-5 \
         --min-lr 2e-6 \
         --beta 2.0 \
@@ -339,8 +339,7 @@ if [ ! -f "$SOUL_DIR/.stage3_done" ] && [ -f "$PREF_PAIRS" ]; then
         --sft-weight 0.6 \
         --grad-accum 4 \
         --device npu \
-        --dtype "$DTYPE" \
-        ${EXTRA_CKPT_ARGS[@]+"${EXTRA_CKPT_ARGS[@]}"}
+        --dtype "$DTYPE"
     touch "$SOUL_DIR/.stage3_done"
 fi
 

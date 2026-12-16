@@ -234,11 +234,14 @@ def align_preferences(
     accum_count = 0
     last_loss = 0.0
 
-    for ep in range(1, max(1, int(epochs)) + 1):
+    margin_after, win_rate_after = margin_before, win_rate_before
+    n_epochs = max(1, int(epochs))
+    for ep in range(1, n_epochs + 1):
+        t_ep = time.perf_counter()
         order = list(range(len(encoded)))
         random.shuffle(order)
         ep_loss = 0.0
-        for idx in order:
+        for step_i, idx in enumerate(order, start=1):
             c_ids, r_ids, p_len = encoded[idx]
             c_lp = _avg_response_logp(model, c_ids, p_len, device=dev, amp_dtype=amp_dtype, affect=affect)
             r_lp = _avg_response_logp(model, r_ids, p_len, device=dev, amp_dtype=amp_dtype, affect=affect)
@@ -273,6 +276,12 @@ def align_preferences(
                 accum_count = 0
                 opt_step += 1
 
+            if verbose and step_i % 150 == 0 and step_i < len(order):
+                print(
+                    f"  pref epoch {ep}/{n_epochs} [{step_i}/{len(order)}] | avg_loss={ep_loss / step_i:.4f} | elapsed={time.perf_counter() - t_ep:.1f}s",
+                    flush=True,
+                )
+
         if accum_count > 0:
             if use_scaler:
                 clear_spurious_npu_overflow(dev, model.parameters())
@@ -290,14 +299,20 @@ def align_preferences(
             opt_step += 1
 
         last_loss = ep_loss / max(1, len(encoded))
-        m_ep, w_ep = _eval_margin()
-        if verbose:
+        if ep == n_epochs or ep == max(1, n_epochs // 2):
+            m_ep, w_ep = _eval_margin()
+            margin_after, win_rate_after = m_ep, w_ep
+            if verbose:
+                print(
+                    f"  pref epoch {ep}/{n_epochs} | loss={last_loss:.4f} | margin={m_ep:+.4f} | win_rate={w_ep:.1%} | dt={time.perf_counter() - t_ep:.1f}s",
+                    flush=True,
+                )
+        elif verbose:
             print(
-                f"  pref epoch {ep}/{epochs} | loss={last_loss:.4f} | margin={m_ep:+.4f} | win_rate={w_ep:.1%}",
+                f"  pref epoch {ep}/{n_epochs} | loss={last_loss:.4f} | dt={time.perf_counter() - t_ep:.1f}s",
                 flush=True,
             )
 
-    margin_after, win_rate_after = _eval_margin()
     model.sync_live_memory_from_init()
     meta.update(
         {
