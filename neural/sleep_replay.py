@@ -151,6 +151,8 @@ class SurpriseReplayBuffer:
         self.short_term_token_budget = max(1024, int(short_term_token_budget))
         self.episodes: list[ReplayEpisode] = []
         self.preference_pairs: list[PreferenceReplayPair] = []
+        # Separate from chat cadence. Persist admitted teaching even if its weight update is rejected.
+        self.teaching_turns = 0
         self.max_preference_pairs = 512
 
     def __len__(self) -> int:
@@ -376,6 +378,7 @@ class SurpriseReplayBuffer:
         tmp = target.with_suffix(target.suffix + ".tmp")
         payload: dict[str, Any] = {
             "max_episodes": self.max_episodes,
+            "teaching_turns": self.teaching_turns,
             "short_term_window_hours": self.short_term_window_hours,
             "importance_threshold": self.importance_threshold,
             "short_term_token_budget": self.short_term_token_budget,
@@ -409,6 +412,7 @@ class SurpriseReplayBuffer:
             importance_threshold=float(raw.get("importance_threshold", importance_threshold)),
             short_term_token_budget=int(raw.get("short_term_token_budget", 131_072)),
         )
+        buf.teaching_turns = max(0, int(raw.get("teaching_turns", 0)))
         valid_fields = set(ReplayEpisode.__dataclass_fields__.keys())
         for item in raw.get("episodes", ()):
             filtered = {k: v for k, v in item.items() if k in valid_fields}
@@ -562,6 +566,8 @@ class SleepConsolidator:
         simpo_weight: float = 0.35,
         train_experts_only: bool = False,
         orthogonal_projector: Any | None = None,
+        response_only: bool = False,
+        incremental: bool = False,
     ) -> dict[str, Any]:
         """Run slow-wave replay gradient updates with optional SimPO personalization and expert-only mode."""
         t0 = time.perf_counter()
@@ -609,21 +615,13 @@ class SleepConsolidator:
         # Optional expert-only sleep mode: freeze base backbone while active micro-experts learn
         saved_grad_flags: list[tuple[nn.Parameter, bool]] | None = None
         if train_experts_only:
-            has_trainable_experts = any(
-                p.requires_grad
-                for blk in self.model.blocks
-                for exp in blk.ffn.micro_experts
-                for p in exp.parameters()
-            )
-            if has_trainable_experts:
-                saved_grad_flags = [(p, p.requires_grad) for p in self.model.parameters()]
-                # Match the guard's snapshot exactly, including when trainable bus experts exist.
-                allowed = {
-                    id(p) for block in self.model.blocks for expert in block.ffn.micro_experts
-                    for p in expert.parameters() if p.requires_grad
-                }
-                for p, _ in saved_grad_flags:
-                    p.requires_grad_(id(p) in allowed)
+            saved_grad_flags = [(p, p.requires_grad) for p in self.model.parameters()]
+            allowed = {
+                id(p) for block in self.model.blocks for expert in block.ffn.micro_experts
+                for p in expert.parameters() if p.requires_grad
+            }
+            for p, _ in saved_grad_flags:
+                p.requires_grad_(id(p) in allowed)
 
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
         if not trainable_params:
@@ -652,8 +650,13 @@ class SleepConsolidator:
             }
 
         onsp_ratios: list[float] = []
+        # Keep Adam moments and small cumulative updates in FP32 for the selected tensors only.
+        masters = {
+            p: nn.Parameter(p.detach().float()) for p in trainable_params
+            if (incremental or train_experts_only) and p.dtype in (torch.float16, torch.bfloat16)
+        }
         optimizer = torch.optim.AdamW(
-            trainable_params,
+            [masters.get(p, p) for p in trainable_params],
             lr=self.lr,
             weight_decay=0.0 if orthogonal_projector is not None else self.weight_decay,
             betas=(0.9, 0.95),
@@ -683,6 +686,10 @@ class SleepConsolidator:
                         anchor_batch = rng.sample(anchors, k=n_anchor) if n_anchor > 0 else []
                         batch = live_batch + anchor_batch
                         x, y, aff = self._collate(batch, device)
+                        if response_only:
+                            # x and y are shifted by one. The AI marker predicts the first answer token.
+                            live_x = x[:len(live_batch)]
+                            y[:len(live_batch)].masked_fill_((live_x == AI_ID).cumsum(dim=1) == 0, PAD_ID)
                         if (y != PAD_ID).sum().item() > 0:
                             with autocast_context(device, sleep_amp_dtype):
                                 out = self.model(x, affect=aff, targets=y, use_live_memory=False)
@@ -727,6 +734,8 @@ class SleepConsolidator:
                     # No active expert received a token in this minibatch.
                     continue
                 optimizer.zero_grad(set_to_none=True)
+                for p in masters:
+                    p.grad = None
                 total_loss.backward()
                 if _guard_weights is not None and self.anchor_strength > 0.0:
                     self._add_anchor_gradients(_guard_weights)
@@ -740,9 +749,19 @@ class SleepConsolidator:
                     if orthogonal_projector is not None
                     else {}
                 )
+                for p, master in masters.items():
+                    if p.grad is not None:
+                        master.grad = p.grad.float()
                 optimizer.step()
+                with torch.no_grad():
+                    for p, master in masters.items():
+                        p.copy_(master)
                 if orthogonal_projector is not None and prev_fitted:
                     onsp_ratios.append(orthogonal_projector.project_parameter_deltas(self.model, prev_fitted))
+                    with torch.no_grad():
+                        for p, master in masters.items():
+                            if id(p) in prev_fitted:
+                                master.copy_(p)
 
                 for ep in live_batch:
                     ep.rehearsals += 1

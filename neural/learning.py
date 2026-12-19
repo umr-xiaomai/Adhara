@@ -238,6 +238,8 @@ class LearningLoop:
             self.request_gap(slot, key)
         s.tenant_pool.commit_active(s.homeostasis, latent_state=s._latent_state, persist_disk=slot.user_id != "default")
         if slot.user_id == "default":
+            if stats and s.online_update_every and source in {"human_correction", "positive_feedback"}:
+                s.replay_buffer.teaching_turns += 1
             s.replay_buffer.save(s.soul_dir / "replay_buffer.json")
         return {"ok": True, "learned": bool(stats), "status": result["status"], "question": key,
                 "source": source, "source_id": source_id, "memory": stats}
@@ -377,7 +379,7 @@ class LearningLoop:
                 result = self.learn(self._slot(uid), request.question, request.answer,
                                     source="human_correction", source_id=uuid4().hex)
                 if uid == "default" and self.session.online_update_every and result["learned"]:
-                    result["auto_sleep"] = self.session._adapt_unlocked()
+                    result["auto_sleep"] = self.session._adapt_unlocked(correction_key=result["question"])
                 return result
             if isinstance(request, PreferRequest):
                 return self.record_preference(

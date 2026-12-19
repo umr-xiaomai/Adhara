@@ -211,6 +211,7 @@ class NeuralSoulSession:
         auto_learn_every: int = 0,
         max_history_tokens: int | None = None,
         online_update_every: int = 0,
+        online_experts_only: bool = False,
     ) -> None:
         self.soul_dir = Path(soul_dir)
         self.soul_dir.mkdir(parents=True, exist_ok=True)
@@ -222,6 +223,7 @@ class NeuralSoulSession:
         self.learning_enabled = learning_enabled
         self.auto_learn_every = max(0, int(auto_learn_every)) if learning_enabled else 0
         self.online_update_every = max(0, int(online_update_every)) if learning_enabled else 0
+        self.online_experts_only = bool(online_experts_only)
         self.max_history_tokens: int | None = (
             int(max_history_tokens) if (max_history_tokens is not None and int(max_history_tokens) > 0) else None
         )
@@ -249,6 +251,10 @@ class NeuralSoulSession:
 
         self.model.eval()
         self.replay_buffer = SurpriseReplayBuffer.load(self.soul_dir / "replay_buffer.json")
+        # A portable checkpoint may lack replay, while rejected teaching may only be in replay.
+        self.replay_buffer.teaching_turns = max(
+            self.replay_buffer.teaching_turns, int(self.meta.get("teaching_turns", 0)),
+        )
         self._sleep_anchors: list[ReplayEpisode] = self._load_sleep_anchors()
         self._sleep_probes = self._load_sleep_probes()
         self.consolidator = SleepConsolidator(
@@ -434,6 +440,8 @@ class NeuralSoulSession:
                 "last_sleep": self.meta.get("last_sleep"),
                 "auto_learn_every": self.auto_learn_every,
                 "online_update_every": self.online_update_every,
+                "online_experts_only": self.online_experts_only,
+                "teaching_turns": self.replay_buffer.teaching_turns,
                 "created_from_scratch": bool(self.meta.get("created_from_scratch", True)),
                 "pretrained_base": self.meta.get("pretrained_base"),
                 "train_steps": int(self.meta.get("train_steps", 0)),
@@ -1021,7 +1029,9 @@ class NeuralSoulSession:
             }
 
             if self.online_update_every and slot.user_id == "default" and result["learned"]:
-                result["auto_sleep"] = self._adapt_unlocked()
+                result["auto_sleep"] = self._adapt_unlocked(
+                    correction_key=outcome["question"] if corrected_target else None,
+                )
             record.update(feedback=request, result=result)
             return result
 
@@ -1071,12 +1081,14 @@ class NeuralSoulSession:
                 "consolidated": sleep_report,
             }
 
-    def _adapt_unlocked(self) -> dict[str, Any]:
-        owner_turns = self.tenant_pool._warm["default"].live_turns
-        last_growth = int(self.meta.get("last_growth_turn", -3))
+    def _growth_clock(self) -> int:
+        return self.tenant_pool._warm["default"].live_turns + self.replay_buffer.teaching_turns
+
+    def _adapt_unlocked(self, *, correction_key: str | None = None) -> dict[str, Any]:
+        last_growth = int(self.meta.get("last_growth_event", self.meta.get("last_growth_turn", -3)))
         return self._sleep_unlocked(
             steps=6, batch_size=4, relax_blend=0.0, train_experts_only=True,
-            turns_since_growth=owner_turns - last_growth,
+            turns_since_growth=self._growth_clock() - last_growth, correction_key=correction_key,
         )
 
     def _sleep_unlocked(
@@ -1087,6 +1099,7 @@ class NeuralSoulSession:
         relax_blend: float,
         train_experts_only: bool = False,
         turns_since_growth: int | None = None,
+        correction_key: str | None = None,
     ) -> dict[str, Any]:
         if not self.learning_enabled:
             raise PermissionError("learning_disabled")
@@ -1096,13 +1109,16 @@ class NeuralSoulSession:
         retained = [ep for ep in self.replay_buffer.episodes if ep.consolidated and ep.evidence_key
                     and ep.source in {"human_correction", "positive_feedback", "verified_lab"}]
         probes = [*self._sleep_probes, *retained[-8:]] if self._sleep_probes else []
+        baselines = self.meta.get("probe_baselines", {})
         if turns_since_growth is not None:
             report = adapt_owner(
                 self.consolidator, probes=probes, tokenizer=self.tokenizer,
                 cycle=self.sleep_count, turns_since_growth=turns_since_growth,
+                correction_key=correction_key, allow_backbone=not self.online_experts_only,
+                probe_baselines=baselines,
             )
             if report["experts_added"]:
-                self.meta["last_growth_turn"] = self.tenant_pool._warm["default"].live_turns
+                self.meta["last_growth_event"] = self._growth_clock()
         else:
             report = guarded_sleep(
                 self.consolidator,
@@ -1112,11 +1128,13 @@ class NeuralSoulSession:
                 relax_blend=relax_blend,
                 tokenizer=self.tokenizer,
                 train_experts_only=train_experts_only,
+                probe_baselines=baselines,
             )
         report["stale_removed"] = removed
         report["total_live_params"] = self.model.parameter_summary()["total_live_params"]
         self.learning.last_sleep = report
         if report["accepted"]:
+            self.meta["probe_baselines"] = baselines
             self._embed_cache.clear()
             self.homeostasis.energy = min(1.0, self.homeostasis.energy + 0.5)
             self.sleep_count += 1
@@ -1191,6 +1209,7 @@ class NeuralSoulSession:
                 {
                     "live_turns": self.turn_count,
                     "owner_turns": self.tenant_pool._warm["default"].live_turns,
+                    "teaching_turns": self.replay_buffer.teaching_turns,
                     "last_sleep": self.learning.last_sleep,
                     "sleep_cycles": self.sleep_count,
                     "saved_at": time.time(),
@@ -1231,9 +1250,11 @@ class NeuralSoulSession:
             if uid == "default":
                 self.replay_buffer.episodes.clear()
                 self.replay_buffer.preference_pairs.clear()
+                self.replay_buffer.teaching_turns = 0
                 self._embed_cache.clear()
                 self.learning.last_sleep = None
                 self.meta.pop("last_growth_turn", None)
+                self.meta.pop("last_growth_event", None)
                 self._save_unlocked()
             return result
 
@@ -1726,7 +1747,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--online-memory-steps", type=int, default=3, help="VRAM memory descent steps per turn.")
     p.add_argument("--auto-sleep-every", type=int, default=64, help="Auto sleep consolidation interval (0 disables).")
     p.add_argument("--online-update-every", type=int, default=0,
-                   help="Single-owner mode: train guarded micro-experts every N admitted turns and on feedback.")
+                   help="Adapt every N owner turns and on feedback. Explicit corrections can update one FFN matrix.")
+    p.add_argument("--online-experts-only", action="store_true",
+                   help="Keep all original backbone weights frozen during automatic dialogue updates.")
     p.add_argument("--auto-save-every", type=int, default=16, help="Auto checkpoint save interval (0 disables).")
     p.add_argument("--auto-learn-every", type=int, default=0, help="Ask or advance one lab step every N admitted turns.")
     p.add_argument("--openwebui-upstream", default="http://127.0.0.1:8080", help="Local Open WebUI upstream URL (empty disables).")
@@ -1743,6 +1766,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         online_memory_steps=args.online_memory_steps,
         auto_sleep_every=args.auto_sleep_every,
         online_update_every=args.online_update_every,
+        online_experts_only=args.online_experts_only,
         auto_save_every=args.auto_save_every,
         auto_learn_every=args.auto_learn_every,
     )

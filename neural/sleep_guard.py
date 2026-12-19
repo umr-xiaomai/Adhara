@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import random
 import time
@@ -43,6 +44,7 @@ class _SleepSnapshot:
         *,
         trainable_only: bool = False,
         include_live_buffers: bool = True,
+        ffn_layer: int | None = None,
     ) -> None:
         self.model = model
         self.trainable_only = bool(trainable_only)
@@ -59,6 +61,9 @@ class _SleepSnapshot:
                 for p in exp.parameters()
                 if p.requires_grad
             }
+            if ffn_layer is not None:
+                expert_param_ids.add(id(model.blocks[ffn_layer].ffn.w2.weight))
+                self.mode = "incremental_ffn"
             self.parameters = {
                 name: param
                 for name, param in self.all_parameters.items()
@@ -290,6 +295,8 @@ def guarded_sleep(
     nullspace_strength: float = 0.90,
     consolidate_graph: bool = False,
     online_example: ReplayEpisode | None = None,
+    ffn_layer: int | None = None,
+    probe_baselines: dict[str, float] | None = None,
 ) -> dict:
     """Try training and pruning under exclusive access to the model and replay buffer.
 
@@ -341,6 +348,14 @@ def guarded_sleep(
 
     model = consolidator.model
     buffer = consolidator.buffer
+    correction = online_example is not None and online_example.source == "human_correction"
+    if ffn_layer is not None and not (
+        correction and train_experts_only and max(0, len(model.blocks) - 2) <= ffn_layer < len(model.blocks)
+        and model.blocks[ffn_layer].ffn.w2.weight.requires_grad
+    ):
+        raise ValueError("a backbone update requires an explicit correction and an eligible output projection")
+    if correction and AI_ID not in online_example.token_ids[-model.config.max_seq_len:]:
+        return dict(report, reason="missing_correction_target")
     probe_items = tuple(probes)
     context_len = max(2, model.config.max_seq_len)
     vocab_size = model.tok_emb.num_embeddings
@@ -369,6 +384,11 @@ def guarded_sleep(
 
     sources = ONLINE_SOURCES if online_example is not None and train_experts_only else _TRUSTED_SOURCES
     pending = [ep for ep in buffer.episodes if not ep.consolidated and eligible(ep, sources)]
+    if correction:
+        # Unrelated prompts and preference pairs must never contribute to a supervised backbone write.
+        pending = [ep for ep in pending if ep is online_example]
+        pending_prefs_raw = [p for p in pending_prefs_raw if p.source == "human_correction"
+                             and p.evidence_key and p.evidence_key == online_example.evidence_key]
     if online_example is not None and not any(ep is online_example for ep in pending):
         return dict(report, reason="ineligible_target")
     if not pending and not pending_prefs_raw:
@@ -403,17 +423,16 @@ def guarded_sleep(
     eval_prefs = [cand for _, cand in pref_pairs_map[: min(8, len(pref_pairs_map))]]
     report["new_eval_count"] = len(new_examples)
 
-    has_trainable_experts = bool(train_experts_only) and any(
-        p.requires_grad
-        for blk in model.blocks
-        for exp in getattr(blk.ffn, "micro_experts", ())
-        for p in exp.parameters()
-    )
     snapshot = _SleepSnapshot(
         model,
-        trainable_only=has_trainable_experts,
+        trainable_only=train_experts_only,
         include_live_buffers=float(relax_blend) > 0.0,
+        ffn_layer=ffn_layer,
     )
+    if not snapshot.parameters:
+        return dict(report, reason="no_trainable_expert")
+    report["ffn_layer"] = ffn_layer
+    report["backbone_updated"] = False
     report["snapshot_mode"] = snapshot.mode
     report["snapshot_bytes"] = int(snapshot.snapshot_bytes)
     updated_replay: list[tuple[ReplayEpisode, int, bool]] = []
@@ -424,33 +443,20 @@ def guarded_sleep(
         )
         if online_example is not None:
             report["before"]["target_loss"] = _target_loss(consolidator, online_example)
-        for param in snapshot.all_parameters.values():
+        for name, param in snapshot.all_parameters.items():
             param.grad = None
+            if train_experts_only:
+                param.requires_grad_(name in snapshot.parameters)
 
         onsp_projector: OrthogonalNullSpaceProjector | None = None
         if orthogonal_nullspace:
-            # Temporarily mirror train_experts_only grad flags so ONSP only fits active trainable layers
-            temp_saved_flags = None
-            if has_trainable_experts:
-                temp_saved_flags = [(p, p.requires_grad) for p in model.parameters()]
-                model.set_backbone_trainable(False, include_experts=False)
-            try:
-                onsp_projector = OrthogonalNullSpaceProjector(
-                    max_rank=nullspace_rank,
-                    ridge=nullspace_ridge,
-                    strength=nullspace_strength,
-                )
-                fit_info = onsp_projector.fit_from_episodes(
-                    model,
-                    probe_items,
-                    consolidator._collate,
-                    model.tok_emb.weight.device,
-                )
-                report["onsp_layers_fitted"] = int(fit_info["layers_fitted"])
-            finally:
-                if temp_saved_flags is not None:
-                    for p, flag in temp_saved_flags:
-                        p.requires_grad = flag
+            onsp_projector = OrthogonalNullSpaceProjector(
+                max_rank=nullspace_rank, ridge=nullspace_ridge, strength=nullspace_strength,
+            )
+            fit_info = onsp_projector.fit_from_episodes(
+                model, probe_items, consolidator._collate, model.tok_emb.weight.device,
+            )
+            report["onsp_layers_fitted"] = int(fit_info["layers_fitted"])
 
         consolidator.buffer = staged
         try:
@@ -460,7 +466,8 @@ def guarded_sleep(
                     anchor_episodes=anchors, purge_expired=False, now=now, _guard_weights=snapshot.weights,
                     tokenizer=tokenizer, preference_pairs=staged.preference_pairs,
                     simpo_beta=simpo_beta, simpo_gamma=simpo_gamma, simpo_weight=simpo_weight,
-                    train_experts_only=train_experts_only,
+                    # Snapshot membership already defines the exact trainable set for this attempt.
+                    response_only=correction, incremental=train_experts_only,
                     orthogonal_projector=onsp_projector,
                 )
         finally:
@@ -490,6 +497,21 @@ def guarded_sleep(
         report["max_probe_loss_increase"] = increase
         if increase > max_loss_increase:
             return dict(report, reason="probe_regression")
+        baseline_updates = {}
+        if probe_baselines is not None:
+            drift = []
+            for ep, start, end in zip(probe_items, before["probe_losses"], after["probe_losses"]):
+                if ep.source != "probe":
+                    continue
+                key = hashlib.sha256(str(ep.token_ids).encode("ascii")).hexdigest()
+                reference = probe_baselines.get(key, start)
+                if not math.isfinite(reference):
+                    return dict(report, reason="invalid_probe_baseline")
+                baseline_updates[key] = reference
+                drift.append(end - reference)
+            report["max_baseline_loss_increase"] = max(drift, default=0.0)
+            if report["max_baseline_loss_increase"] > max_loss_increase:
+                return dict(report, reason="cumulative_regression")
         if online_example is not None:
             after["target_loss"] = _target_loss(consolidator, online_example)
             if before["target_loss"] - after["target_loss"] <= _MIN_NEW_LOSS_DROP:
@@ -513,6 +535,13 @@ def guarded_sleep(
             updated_prefs.append((original_p, original_p.rehearsals, original_p.consolidated))
             original_p.rehearsals = candidate_p.rehearsals
             original_p.consolidated = candidate_p.consolidated
+        if ffn_layer is not None:
+            name = f"blocks.{ffn_layer}.ffn.w2.weight"
+            report["backbone_updated"] = not torch.equal(
+                snapshot.parameters[name].detach().cpu(), snapshot.weights[name],
+            )
+        if probe_baselines is not None:
+            probe_baselines.update(baseline_updates)
         report.update(accepted=True, reason="accepted", pruned_memory_banks=pruned_count)
         if consolidate_graph:
             g_rep = consolidate_micro_expert_graph(model)

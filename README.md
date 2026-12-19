@@ -118,9 +118,11 @@ python -B -m neural.serve \
   --openwebui-upstream "" --online-update-every 4
 ```
 
-For a personal instance, `--online-update-every 4` trains micro-experts every four admitted owner turns and immediately on accepted corrections, confirmations or teaching. Ordinary turns use only the user's input as a next-token target. Novel, hard-to-predict inputs can trigger growth, up to 32 experts per layer with a three-turn cooldown. The default is 0. Enabling this mode replaces scheduled sleep.
+For a personal instance, `--online-update-every 4` trains micro-experts every four admitted owner turns and immediately on accepted corrections, confirmations or teaching. Ordinary turns use only the user's input as a next-token target. The three-event growth cooldown counts owner turns and new teaching or feedback events. Novel, hard-to-predict inputs can trigger growth up to 32 experts per layer. The default is 0. Enabling this mode replaces scheduled sleep.
 
-Updates run synchronously. Inspect `auto_sleep` for the decision, added parameters and before/after losses. Accepted updates must improve the target and new replay sample while keeping each old probe within 0.05 nats of baseline. They are saved immediately. Only `default` supplies training data, but the resulting weights are shared. Use a separate model directory for private conversations.
+Explicit corrections and teaching can also update one existing shared FFN output matrix. The model compares answer gradients in the last two blocks to select a layer. Add `--online-experts-only` to freeze the backbone during automatic updates. Only `default` supplies training data, but the resulting weights are shared. Use a separate model directory for private conversations.
+
+Updates run synchronously. Inspect `auto_sleep` for `ffn_layer`, `backbone_updated`, `added_params` and before/after losses. Accepted updates must improve the target and new replay sample. Each probe must stay within 0.05 nats of its pre-update loss. Fixed probes also retain their original slow-weight baseline across restarts. Accepted changes are saved immediately. Run `python -m neural.eval_continual` to test held-out rules after reloading. Add `--experts-only` for the control or `--soul-dir PATH` to evaluate a temporary copy of a trained checkpoint.
 
 ### 3. Run with the Released `Adhara2-0.3B` Checkpoint
 
