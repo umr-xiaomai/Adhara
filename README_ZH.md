@@ -17,7 +17,7 @@
 > **训练结束，生长开始（When Training Ends, Growth Begins）。**
 > **Adhara（弧矢七）** 是 **HoiLai（[`hoilai-ltd`](https://huggingface.co/hoilai-ltd)）** 推出的**零预训练基座、显存动态权重可生长、可在持续交互中自主修改参数并按需长出新脑区**的开源活体神经大脑（当前发布代际：**`Adhara 2.5` / `v2.5`**）。
 >
-> **版本与兼容性**：`main` 分支现已完整升级至 **`Adhara 2.5`（[`v2.5`](https://github.com/umr-xiaomai/Adhara/releases/tag/v2.5)）**，同时对已发布的 [`hoilai-ltd/Adhara2-0.3B`](https://huggingface.co/hoilai-ltd/Adhara2-0.3B) 权重保持 **100% `strict=True` 向下兼容**；经典 **`Adhara 2`（[`v2`](https://github.com/umr-xiaomai/Adhara/releases/tag/v2)）**（含论文归档标签 `v1.0.1`）永久保留在 [`release/adhara2`](https://github.com/umr-xiaomai/Adhara/tree/release/adhara2) 分支中。
+> **版本与兼容性**：`main` 分支现已完整升级至 **`Adhara 2.5`（[`v2.5`](https://github.com/umr-xiaomai/Adhara/releases/tag/v2.5)）**，同时对已发布的 [`hoilai-ltd/Adhara2-0.3B`](https://huggingface.co/hoilai-ltd/Adhara2-0.3B) 权重保持 **100% `strict=True` 向下兼容**；经典 **`Adhara 2`（[`v2`](https://github.com/umr-xiaomai/Adhara/releases/tag/v2)）** 永久保留在 [`release/adhara2`](https://github.com/umr-xiaomai/Adhara/tree/release/adhara2) 分支中。
 
 > **在 HoiLai Adhara2 家族中的定位**
 > - **`Adhara2-WSV`（已开源）**：[`Adhara2-WSV-Pulsar-12B`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Pulsar-12B)、[`Adhara2-WSV-Horizon-27B-Preview`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Horizon-27B-Preview) —— 面向物理世界状态视觉与具身感知支线；
