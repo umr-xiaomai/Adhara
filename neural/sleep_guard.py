@@ -14,7 +14,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .config import PAD_ID, default_latent_state
+from .config import AI_ID, PAD_ID, default_latent_state
 from .model import AdharaNeuralBrain
 from .neurogenic import OrthogonalNullSpaceProjector, consolidate_micro_expert_graph
 from .sleep_replay import PreferenceReplayPair, ReplayEpisode, SleepConsolidator, _NonFiniteSleepUpdate
@@ -24,6 +24,7 @@ _TRUSTED_SOURCES = frozenset({
     "verified_lab", "human_correction", "positive_feedback", "live_feed",
     "memory_inject", "forced_memory", "human_teaching",
 })
+ONLINE_SOURCES = _TRUSTED_SOURCES | {"owner_input"}
 _TRUSTED_PREF_SOURCES = frozenset({
     "human_correction", "explicit_preference", "implicit_correction",
 })
@@ -252,6 +253,21 @@ def _finite_model(model: AdharaNeuralBrain) -> bool:
     return True
 
 
+@torch.no_grad()
+def _target_loss(consolidator: SleepConsolidator, episode: ReplayEpisode) -> float:
+    """Score the actual response with no live memory, dialogue history or evidence lookup."""
+    model = consolidator.model
+    model.eval()
+    ids = episode.token_ids[-model.config.max_seq_len:]
+    prefix = ids.index(AI_ID) + 1 if AI_ID in ids else 1
+    device = model.tok_emb.weight.device
+    affect = torch.tensor([default_latent_state(model.config.affect_dim)], device=device, dtype=torch.float32)
+    loss = -float(consolidator._response_avg_logp(ids, prefix, device=device, amp_dtype=None, affect=affect))
+    if not math.isfinite(loss):
+        raise _NonFiniteSleepUpdate("non-finite dialogue target")
+    return loss
+
+
 def guarded_sleep(
     consolidator: SleepConsolidator,
     *,
@@ -273,6 +289,7 @@ def guarded_sleep(
     nullspace_ridge: float = 1e-2,
     nullspace_strength: float = 0.90,
     consolidate_graph: bool = False,
+    online_example: ReplayEpisode | None = None,
 ) -> dict:
     """Try training and pruning under exclusive access to the model and replay buffer.
 
@@ -350,7 +367,10 @@ def guarded_sleep(
             and tokens not in probe_tokens and _valid_episode(episode, tokens, vocab_size)
         )
 
-    pending = [ep for ep in buffer.episodes if not ep.consolidated and eligible(ep, _TRUSTED_SOURCES)]
+    sources = ONLINE_SOURCES if online_example is not None and train_experts_only else _TRUSTED_SOURCES
+    pending = [ep for ep in buffer.episodes if not ep.consolidated and eligible(ep, sources)]
+    if online_example is not None and not any(ep is online_example for ep in pending):
+        return dict(report, reason="ineligible_target")
     if not pending and not pending_prefs_raw:
         return dict(report, reason="no_new_replay")
     anchors = [ep for ep in consolidator.anchor_episodes if eligible(ep, _TRUSTED_ANCHOR_SOURCES)]
@@ -402,6 +422,8 @@ def guarded_sleep(
         report["before"] = _evaluate(
             consolidator, all_probes, new_examples, tokenizer=tokenizer, pref_examples=eval_prefs,
         )
+        if online_example is not None:
+            report["before"]["target_loss"] = _target_loss(consolidator, online_example)
         for param in snapshot.all_parameters.values():
             param.grad = None
 
@@ -468,6 +490,10 @@ def guarded_sleep(
         report["max_probe_loss_increase"] = increase
         if increase > max_loss_increase:
             return dict(report, reason="probe_regression")
+        if online_example is not None:
+            after["target_loss"] = _target_loss(consolidator, online_example)
+            if before["target_loss"] - after["target_loss"] <= _MIN_NEW_LOSS_DROP:
+                return dict(report, reason="no_target_gain")
         if new_examples:
             if before["new_loss"] - after["new_loss"] <= _MIN_NEW_LOSS_DROP:
                 return dict(report, reason="no_new_gain")

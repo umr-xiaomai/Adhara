@@ -39,7 +39,8 @@ from typing import Annotated
 
 from .homeostasis import ConsciousnessState, Homeostasis
 
-from .config import AI_ID, EOS_ID, MEM_ID, PRESETS, SEP_ID, USER_ID, NeuralBrainConfig, default_latent_state
+from .config import AI_ID, BOS_ID, EOS_ID, MEM_ID, PRESETS, SEP_ID, USER_ID, NeuralBrainConfig, default_latent_state
+from .continual import adapt_owner
 from .corpus import normalize_record, parse_raw_text
 from .evidence import EvidenceCorruptionError, normalize_question
 from .learning import LearningLoop, create_learning_router, detect_implicit_dissatisfaction
@@ -108,6 +109,10 @@ class ChatPayload(BaseModel):
     think: Literal["auto", "always", "never"] | bool = "auto"
     user_id: str = Field(default="default", max_length=128)
     recent_turns: list[tuple[str, str]] | None = None
+    latent_steps: int | None = Field(default=None, ge=1, le=128)
+    continuous_thought_steps: int = Field(default=0, ge=0, le=128)
+    search_candidates: int = Field(default=0, ge=0, le=32)
+    max_history_tokens: int | None = Field(default=None, ge=1)
 
 
 class MemoryCompilePayload(BaseModel):
@@ -205,6 +210,7 @@ class NeuralSoulSession:
         learning_enabled: bool = True,
         auto_learn_every: int = 0,
         max_history_tokens: int | None = None,
+        online_update_every: int = 0,
     ) -> None:
         self.soul_dir = Path(soul_dir)
         self.soul_dir.mkdir(parents=True, exist_ok=True)
@@ -215,6 +221,7 @@ class NeuralSoulSession:
         self.auto_save_every = max(0, int(auto_save_every))
         self.learning_enabled = learning_enabled
         self.auto_learn_every = max(0, int(auto_learn_every)) if learning_enabled else 0
+        self.online_update_every = max(0, int(online_update_every)) if learning_enabled else 0
         self.max_history_tokens: int | None = (
             int(max_history_tokens) if (max_history_tokens is not None and int(max_history_tokens) > 0) else None
         )
@@ -426,6 +433,7 @@ class NeuralSoulSession:
                 "sleep_probes_loaded": len(self._sleep_probes),
                 "last_sleep": self.meta.get("last_sleep"),
                 "auto_learn_every": self.auto_learn_every,
+                "online_update_every": self.online_update_every,
                 "created_from_scratch": bool(self.meta.get("created_from_scratch", True)),
                 "pretrained_base": self.meta.get("pretrained_base"),
                 "train_steps": int(self.meta.get("train_steps", 0)),
@@ -786,12 +794,18 @@ class NeuralSoulSession:
                     )
                     ep.evidence_key = text.strip() if len(text) <= 512 else ""
                     if slot.user_id == "default":
+                        # Only user-authored text is a self-supervised target. Feedback
+                        # replaces this entry with the verified question and answer.
+                        owner_ids = (
+                            [BOS_ID, USER_ID, *self.tokenizer.encode(text, allow_special=False)]
+                            if self.online_update_every else turn_ids
+                        )
                         owner_ep = self.replay_buffer.add(
-                            turn_ids,
+                            owner_ids,
                             affect,
                             surprise=float(mem_telemetry["surprise_before"]),
                             reward=0.0,
-                            source="live_chat",
+                            source="owner_input" if self.online_update_every else "live_chat",
                             now=now,
                         )
                         owner_ep.evidence_key = ep.evidence_key
@@ -850,16 +864,14 @@ class NeuralSoulSession:
                     learning["next"] = {"action": "paused", "reason": str(exc)}
 
             sleep_report = None
-            # Only single-owner "default" mode auto-consolidates shared slow weights; multi-user chats never mutate shared W_slow!
-            if (
-                write_allowed
-                and slot.user_id == "default"
-                and self.auto_sleep_every > 0
-                and slot.live_turns % self.auto_sleep_every == 0
-                and len(self.replay_buffer) >= 4
-            ):
-                sleep_report = self._sleep_unlocked(steps=6, batch_size=4, relax_blend=0.12)
-            elif write_allowed and self.auto_save_every > 0 and self.turn_count % self.auto_save_every == 0:
+            if write_allowed and slot.user_id == "default":
+                if self.online_update_every:
+                    if slot.live_turns % self.online_update_every == 0:
+                        sleep_report = self._adapt_unlocked()
+                elif self.auto_sleep_every and slot.live_turns % self.auto_sleep_every == 0 and len(self.replay_buffer) >= 4:
+                    sleep_report = self._sleep_unlocked(steps=6, batch_size=4, relax_blend=0.12)
+            if (write_allowed and not (sleep_report or {}).get("accepted")
+                    and self.auto_save_every > 0 and self.turn_count % self.auto_save_every == 0):
                 self._save_unlocked()
 
             return {
@@ -1008,6 +1020,8 @@ class NeuralSoulSession:
                 "homeostasis": self.homeostasis_dict(),
             }
 
+            if self.online_update_every and slot.user_id == "default" and result["learned"]:
+                result["auto_sleep"] = self._adapt_unlocked()
             record.update(feedback=request, result=result)
             return result
 
@@ -1057,6 +1071,14 @@ class NeuralSoulSession:
                 "consolidated": sleep_report,
             }
 
+    def _adapt_unlocked(self) -> dict[str, Any]:
+        owner_turns = self.tenant_pool._warm["default"].live_turns
+        last_growth = int(self.meta.get("last_growth_turn", -3))
+        return self._sleep_unlocked(
+            steps=6, batch_size=4, relax_blend=0.0, train_experts_only=True,
+            turns_since_growth=owner_turns - last_growth,
+        )
+
     def _sleep_unlocked(
         self,
         *,
@@ -1064,6 +1086,7 @@ class NeuralSoulSession:
         batch_size: int,
         relax_blend: float,
         train_experts_only: bool = False,
+        turns_since_growth: int | None = None,
     ) -> dict[str, Any]:
         if not self.learning_enabled:
             raise PermissionError("learning_disabled")
@@ -1073,15 +1096,23 @@ class NeuralSoulSession:
         retained = [ep for ep in self.replay_buffer.episodes if ep.consolidated and ep.evidence_key
                     and ep.source in {"human_correction", "positive_feedback", "verified_lab"}]
         probes = [*self._sleep_probes, *retained[-8:]] if self._sleep_probes else []
-        report = guarded_sleep(
-            self.consolidator,
-            probes=probes,
-            steps=steps,
-            batch_size=batch_size,
-            relax_blend=relax_blend,
-            tokenizer=self.tokenizer,
-            train_experts_only=train_experts_only,
-        )
+        if turns_since_growth is not None:
+            report = adapt_owner(
+                self.consolidator, probes=probes, tokenizer=self.tokenizer,
+                cycle=self.sleep_count, turns_since_growth=turns_since_growth,
+            )
+            if report["experts_added"]:
+                self.meta["last_growth_turn"] = self.tenant_pool._warm["default"].live_turns
+        else:
+            report = guarded_sleep(
+                self.consolidator,
+                probes=probes,
+                steps=steps,
+                batch_size=batch_size,
+                relax_blend=relax_blend,
+                tokenizer=self.tokenizer,
+                train_experts_only=train_experts_only,
+            )
         report["stale_removed"] = removed
         report["total_live_params"] = self.model.parameter_summary()["total_live_params"]
         self.learning.last_sleep = report
@@ -1202,6 +1233,7 @@ class NeuralSoulSession:
                 self.replay_buffer.preference_pairs.clear()
                 self._embed_cache.clear()
                 self.learning.last_sleep = None
+                self.meta.pop("last_growth_turn", None)
                 self._save_unlocked()
             return result
 
@@ -1521,18 +1553,7 @@ def create_app(session: NeuralSoulSession, *, openwebui_upstream: str | None = N
     async def api_chat(payload: ChatPayload) -> dict[str, Any]:
         return await asyncio.to_thread(
             session.chat,
-            payload.text,
-            max_new_tokens=payload.max_new_tokens,
-            max_think_tokens=payload.max_think_tokens,
-            temperature=payload.temperature,
-            top_p=payload.top_p,
-            top_k=payload.top_k,
-            repetition_penalty=payload.repetition_penalty,
-            memorize=payload.memorize,
-            evidence_mode=payload.evidence_mode,
-            think=payload.think,
-            recent_turns=payload.recent_turns,
-            user_id=payload.user_id,
+            **payload.model_dump(),
         )
 
     @app.post("/api/chat/stream")
@@ -1547,19 +1568,8 @@ def create_app(session: NeuralSoulSession, *, openwebui_upstream: str | None = N
             try:
                 res = await asyncio.to_thread(
                     session.chat,
-                    payload.text,
-                    max_new_tokens=payload.max_new_tokens,
-                    max_think_tokens=payload.max_think_tokens,
-                    temperature=payload.temperature,
-                    top_p=payload.top_p,
-                    top_k=payload.top_k,
-                    repetition_penalty=payload.repetition_penalty,
-                    memorize=payload.memorize,
-                    evidence_mode=payload.evidence_mode,
-                    think=payload.think,
-                    recent_turns=payload.recent_turns,
                     on_stream_event=_emit,
-                    user_id=payload.user_id,
+                    **payload.model_dump(),
                 )
                 loop.call_soon_threadsafe(queue.put_nowait, {"type": "done", "result": res})
             except Exception as exc:
@@ -1675,18 +1685,7 @@ def create_app(session: NeuralSoulSession, *, openwebui_upstream: str | None = N
                     req = ChatPayload.model_validate({k: v for k, v in raw.items() if k != "type"})
                     res = await asyncio.to_thread(
                         session.chat,
-                        req.text,
-                        max_new_tokens=req.max_new_tokens,
-                        max_think_tokens=req.max_think_tokens,
-                        temperature=req.temperature,
-                        top_p=req.top_p,
-                        top_k=req.top_k,
-                        repetition_penalty=req.repetition_penalty,
-                        memorize=req.memorize,
-                        evidence_mode=req.evidence_mode,
-                        recent_turns=req.recent_turns,
-                        user_id=req.user_id,
-                        think=req.think,
+                        **req.model_dump(),
                     )
                     await websocket.send_json({"type": "reply", "data": res})
                 elif kind == "feedback":
@@ -1726,6 +1725,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dtype", default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="Serving precision.")
     p.add_argument("--online-memory-steps", type=int, default=3, help="VRAM memory descent steps per turn.")
     p.add_argument("--auto-sleep-every", type=int, default=64, help="Auto sleep consolidation interval (0 disables).")
+    p.add_argument("--online-update-every", type=int, default=0,
+                   help="Single-owner mode: train guarded micro-experts every N admitted turns and on feedback.")
     p.add_argument("--auto-save-every", type=int, default=16, help="Auto checkpoint save interval (0 disables).")
     p.add_argument("--auto-learn-every", type=int, default=0, help="Ask or advance one lab step every N admitted turns.")
     p.add_argument("--openwebui-upstream", default="http://127.0.0.1:8080", help="Local Open WebUI upstream URL (empty disables).")
@@ -1741,6 +1742,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         dtype=args.dtype,
         online_memory_steps=args.online_memory_steps,
         auto_sleep_every=args.auto_sleep_every,
+        online_update_every=args.online_update_every,
         auto_save_every=args.auto_save_every,
         auto_learn_every=args.auto_learn_every,
     )

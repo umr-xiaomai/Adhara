@@ -92,8 +92,12 @@ pip install -r requirements-dev.txt
 python -B -m neural.serve \
   --soul-dir runs/adhara2-demo --preset tiny \
   --device cpu --host 127.0.0.1 --port 8766 \
-  --openwebui-upstream "" --auto-sleep-every 0 --auto-save-every 0
+  --openwebui-upstream "" --online-update-every 4
 ```
+
+`--online-update-every 4` 适合个人实例。每 4 轮允许记忆的 `default` 对话触发一次微专家训练，机主确认回答、纠错或通过 `/api/learning/teach` 教授新答案时立即尝试。普通对话只用用户输入做下一词预测。未确认的模型回答不作为训练目标。新内容难以预测且与已有专家差异较大时，模型会尝试扩容。每层最多自动增长到 32 个微专家，两次增长至少间隔 3 轮。
+
+训练在当前会话内同步执行。响应中的 `auto_sleep` 会报告是否接受、净增参数和训练前后的目标损失。目标损失和新样本平均损失都要下降，旧样本中任何一项损失增幅超过 0.05 就撤销本次微专家更新。接受后立即保存到当前模型目录。实例内所有用户共享这些权重，请为私人对话使用独立的 `--soul-dir`。默认值为 0，启用时替代定时自动睡眠。
 
 ### 3. 直接运行已发布的 `Adhara2-0.3B` 权重
 
@@ -279,6 +283,8 @@ MODEL_PRESET=mid BUDGET_TIER=1400 bash scripts/train_ascend.sh
 ```
 
 ### 2. 手动分阶段 CLI 命令
+
+分段预训练时，`--steps` 指本次新增步数，`--schedule-steps` 指学习率计划的全程步数。首次启动时指定总长度，续训时保持相同的学习率配置和进程数。训练器按保存的全局步数继续，分别恢复每个进程的随机数状态。请将对话服务和预训练断点放在不同的目录，服务更新过的权重会开启新的优化器状态。
 
 ```bash
 # Stage 1：从零训练（多卡请替换为 torchrun --standalone --nproc_per_node=2 -m neural.trainer）

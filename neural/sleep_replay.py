@@ -617,7 +617,13 @@ class SleepConsolidator:
             )
             if has_trainable_experts:
                 saved_grad_flags = [(p, p.requires_grad) for p in self.model.parameters()]
-                self.model.set_backbone_trainable(False, include_experts=False)
+                # Match the guard's snapshot exactly, including when trainable bus experts exist.
+                allowed = {
+                    id(p) for block in self.model.blocks for expert in block.ffn.micro_experts
+                    for p in expert.parameters() if p.requires_grad
+                }
+                for p, _ in saved_grad_flags:
+                    p.requires_grad_(id(p) in allowed)
 
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
         if not trainable_params:
@@ -717,6 +723,9 @@ class SleepConsolidator:
                     loss_before = step_val
                 loss_after = step_val
 
+                if not total_loss.requires_grad:
+                    # No active expert received a token in this minibatch.
+                    continue
                 optimizer.zero_grad(set_to_none=True)
                 total_loss.backward()
                 if _guard_weights is not None and self.anchor_strength > 0.0:

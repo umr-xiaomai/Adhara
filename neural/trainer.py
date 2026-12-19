@@ -29,6 +29,8 @@ import hashlib
 import json
 import math
 import os
+import shutil
+import uuid
 import random
 import time
 from collections.abc import Sequence
@@ -58,6 +60,7 @@ from .device_utils import (
     seed_accelerator,
 )
 from .model import AdharaNeuralBrain
+from .sparse_modules import update_router_bias
 from .tokenizer import ByteBPETokenizer
 
 _WORKER_TOKENIZER: ByteBPETokenizer | None = None
@@ -480,16 +483,30 @@ def _save_offline_soul(
     train_model: nn.Module | None = None,
     is_fsdp: bool = False,
     is_master: bool = True,
+    trainer_state_id: str | None = None,
 ) -> Path:
     if is_fsdp and train_model is not None:
         from torch.distributed.fsdp import FullStateDictConfig, FullyShardedDataParallel as FSDP, StateDictType
 
-        cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        offload = next(train_model.parameters()).device.type != "cpu"
+        cfg = FullStateDictConfig(offload_to_cpu=offload, rank0_only=True)
         with FSDP.state_dict_type(train_model, StateDictType.FULL_STATE_DICT, cfg):
             full_sd = train_model.state_dict()
         if not is_master:
             return soul_dir / "soul.pt"
-        return model.save_soul(soul_dir, tokenizer=tokenizer, extra_meta=extra_meta, state_dict_override=full_sd)
+        # A state dict gathered on rank zero contains full priors, unlike the local parameters.
+        for idx, block in enumerate(model.blocks):
+            mem = block.memory
+            if mem is None or getattr(mem, "grown_banks", ()) or int(mem.live_updates.item()):
+                continue
+            prefix = f"blocks.{idx}.memory."
+            for key in ("S", "W1", "W2"):
+                if prefix + key + "_init" in full_sd:
+                    full_sd[prefix + "live_" + key] = full_sd[prefix + key + "_init"].detach().clone()
+        return model.save_soul(
+            soul_dir, tokenizer=tokenizer, extra_meta=extra_meta,
+            state_dict_override=full_sd, trainer_state_id=trainer_state_id,
+        )
 
     if all(
         (not getattr(block.memory, "grown_banks", ())) and int(block.memory.live_updates.item()) == 0
@@ -497,7 +514,26 @@ def _save_offline_soul(
         if block.memory is not None
     ):
         model.sync_live_memory_from_init()
-    return model.save_soul(soul_dir, tokenizer=tokenizer, extra_meta=extra_meta)
+    return model.save_soul(soul_dir, tokenizer=tokenizer, extra_meta=extra_meta, trainer_state_id=trainer_state_id)
+
+
+def _adamw_groups(model: nn.Module) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+    # use_orig_params preserves the objects, but FSDP exposes flat shards after wrapping.
+    params = [p for p in model.parameters() if p.requires_grad]
+    return [p for p in params if p.ndim >= 2], [p for p in params if p.ndim < 2]
+
+
+def _contrastive_views(x: torch.Tensor, span: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+    valid = (x[:, 1 : 2 * span] != BOS_ID).all(dim=1)
+    count = valid.sum()
+    if dist.is_initialized():
+        # Every rank must take the same branch with equal all_gather shapes.
+        dist.all_reduce(count, op=dist.ReduceOp.MIN)
+    n = int(count)
+    if n < 2:
+        return None
+    subset = x[valid][:n]
+    return subset[:, :span], subset[:, span : 2 * span]
 
 
 def _save_trainer_state(
@@ -510,34 +546,38 @@ def _save_trainer_state(
     fsdp_root: nn.Module | None = None,
     is_fsdp: bool = False,
     is_master: bool = True,
+    state_id: str | None = None,
+    device: torch.device | None = None,
 ) -> None:
-    """Save optimizer, GradScaler, and RNG state to sidecar trainer_state.pt for lossless resume."""
-    opt_state: Any
-    if is_fsdp and fsdp_root is not None:
-        try:
-            from torch.distributed.fsdp import FullOptimStateDictConfig, FullyShardedDataParallel as FSDP, StateDictType
+    """Stage paired states before publishing the model. All ranks participate."""
+    local = {"numpy": rng.bit_generator.state, "torch": torch.get_rng_state(), "python": random.getstate()}
+    if device is not None and is_accelerator(device):
+        local["accelerator"] = getattr(torch, device.type).get_rng_state(device)
+    states = [local]
+    if dist.is_initialized():
+        states = [None] * dist.get_world_size()
+        dist.all_gather_object(states, local)
 
-            with FSDP.state_dict_type(
-                fsdp_root,
-                StateDictType.FULL_STATE_DICT,
-                optim_state_dict_config=FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=True),
-            ):
-                opt_state = FSDP.optim_state_dict(fsdp_root, optimizer)
-        except Exception:
-            return
+    if is_fsdp and fsdp_root is not None:
+        from torch.distributed.fsdp import FullOptimStateDictConfig, FullyShardedDataParallel as FSDP, StateDictType
+
+        cfg = FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        with FSDP.state_dict_type(fsdp_root, StateDictType.FULL_STATE_DICT, optim_state_dict_config=cfg):
+            opt_state = FSDP.optim_state_dict(fsdp_root, optimizer)
     else:
         opt_state = optimizer.state_dict()
-
     if not is_master:
         return
+    soul_root.mkdir(parents=True, exist_ok=True)
     payload = {
-        "version": 1,
+        "version": 2,
+        "state_id": state_id,
         "absolute_step": int(absolute_step),
         "optimizer": opt_state,
-        "scaler": scaler.state_dict() if (scaler is not None and getattr(scaler, "is_enabled", lambda: False)()) else None,
-        "rng_state": rng.bit_generator.state,
+        "scaler": scaler.state_dict() if getattr(scaler, "is_enabled", lambda: False)() else None,
+        "rank_rng": states,
     }
-    target = soul_root / "trainer_state.pt"
+    target = soul_root / ("trainer_state.pt.pending" if state_id else "trainer_state.pt")
     tmp = soul_root / "trainer_state.pt.tmp"
     torch.save(payload, tmp)
     os.replace(tmp, target)
@@ -553,46 +593,63 @@ def _load_trainer_state(
     is_fsdp: bool = False,
     verbose: bool = True,
     is_master: bool = True,
+    expected_step: int | None = None,
+    expected_id: str | None = None,
+    device: torch.device | None = None,
 ) -> bool:
-    """Restore sidecar optimizer/scaler/RNG state on resume when compatible."""
+    """Resume only the optimizer generation that produced the current weights."""
+    if expected_id == "":  # model saved by serving, growth or another training stage
+        return False
     path = soul_root / "trainer_state.pt"
-    if not path.is_file():
+    pending = soul_root / "trainer_state.pt.pending"
+    payload = None
+    for candidate in (pending, path):
+        if not candidate.is_file():
+            continue
+        state = torch.load(candidate, map_location="cpu", weights_only=True, mmap=device is not None and device.type != "cpu")
+        if state.get("state_id") == expected_id:
+            payload = state
+            break
+        del state
+    if payload is None:
+        if expected_id:
+            raise ValueError("missing matching trainer_state.pt for the saved model")
         return False
-    try:
-        payload = torch.load(path, map_location="cpu", weights_only=True)
-    except Exception:
-        try:
-            payload = torch.load(path, map_location="cpu")
-        except Exception as exc:
-            if verbose and is_master:
-                print(f"[Adhara] warning: failed to read trainer_state.pt ({exc}); starting fresh optimizer.", flush=True)
-            return False
-    try:
-        opt_state = payload.get("optimizer")
-        if opt_state is not None:
-            if is_fsdp and fsdp_root is not None:
-                from torch.distributed.fsdp import FullOptimStateDictConfig, FullyShardedDataParallel as FSDP, StateDictType
+    if expected_step is not None and int(payload["absolute_step"]) != expected_step:
+        raise ValueError("trainer_state.pt absolute_step does not match the saved weights")
 
-                with FSDP.state_dict_type(
-                    fsdp_root,
-                    StateDictType.FULL_STATE_DICT,
-                    optim_state_dict_config=FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=False),
-                ):
-                    sharded_opt = FSDP.optim_state_dict_to_load(fsdp_root, optimizer, opt_state)
-                    optimizer.load_state_dict(sharded_opt)
-            else:
-                optimizer.load_state_dict(opt_state)
-        scaler_state = payload.get("scaler")
-        if scaler_state is not None and scaler is not None and getattr(scaler, "is_enabled", lambda: False)():
-            scaler.load_state_dict(scaler_state)
-        rng_state = payload.get("rng_state")
-        if rng_state is not None and not is_fsdp:
-            rng.bit_generator.state = rng_state
-        return True
-    except Exception as exc:
-        if verbose and is_master:
-            print(f"[Adhara] warning: trainer_state.pt incompatible ({exc}); continuing with fresh optimizer.", flush=True)
-        return False
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    world = dist.get_world_size() if dist.is_initialized() else 1
+    states = payload.get("rank_rng")
+    if states is not None and len(states) != world:
+        raise ValueError("resume requires the saved world size to restore per-rank RNG")
+    opt_state = payload["optimizer"]
+    if is_fsdp and fsdp_root is not None:
+        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+        opt_state = FSDP.optim_state_dict_to_load(fsdp_root, optimizer, opt_state)
+    optimizer.load_state_dict(opt_state)
+    if payload.get("scaler") is not None and getattr(scaler, "is_enabled", lambda: False)():
+        scaler.load_state_dict(payload["scaler"])
+    if states is not None:
+        local = states[rank]
+        rng.bit_generator.state = local["numpy"]
+        torch.set_rng_state(local["torch"])
+        random.setstate(local["python"])
+        if device is not None and is_accelerator(device) and "accelerator" in local:
+            getattr(torch, device.type).set_rng_state(local["accelerator"], device)
+    elif rank == 0 and "rng_state" in payload:
+        rng.bit_generator.state = payload["rng_state"]
+        if world > 1 and verbose and is_master:
+            print("[Adhara] legacy checkpoint only contains rank 0 RNG. Other streams use rank seeds.", flush=True)
+    if candidate == pending:
+        # Recover a crash between model publication and the final rename. Preserve
+        # the matching pair even if the next checkpoint is also interrupted.
+        if dist.is_initialized():
+            dist.barrier()
+        if is_master:
+            os.replace(pending, path)
+    return True
 
 
 def _wrap_fsdp_model(
@@ -603,32 +660,29 @@ def _wrap_fsdp_model(
     local_rank: int,
 ) -> tuple[nn.Module, bool]:
     """Wrap model with PyTorch native FSDP (per-AdharaBlock sharding) keeping FP32 buffers intact."""
-    try:
-        import functools
-        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, MixedPrecision, ShardingStrategy
-        from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
+    import functools
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, MixedPrecision, ShardingStrategy
+    from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 
-        from .model import AdharaBlock
+    from .model import AdharaBlock
 
-        # Keep buffers in FP32 so RoPE cos/sin, router_bias, and DeltaNet live_S never lose precision!
-        mp = (
-            MixedPrecision(param_dtype=amp_dtype, reduce_dtype=amp_dtype, buffer_dtype=torch.float32)
-            if amp_dtype in (torch.bfloat16, torch.float16)
-            else None
-        )
-        wrap_policy = functools.partial(transformer_auto_wrap_policy, transformer_layer_cls={AdharaBlock})
-        dev_id = local_rank if device.type == "cuda" else None
-        wrapped = FSDP(
-            model,
-            auto_wrap_policy=wrap_policy,
-            sharding_strategy=ShardingStrategy.FULL_SHARD,
-            mixed_precision=mp,
-            device_id=dev_id,
-            use_orig_params=True,
-        )
-        return wrapped, True
-    except Exception:
-        return model, False
+    # Keep buffers in FP32 so RoPE cos/sin, router_bias, and DeltaNet live_S never lose precision!
+    mp = (
+        MixedPrecision(param_dtype=amp_dtype, reduce_dtype=amp_dtype, buffer_dtype=torch.float32)
+        if amp_dtype in (torch.bfloat16, torch.float16)
+        else None
+    )
+    wrap_policy = functools.partial(transformer_auto_wrap_policy, transformer_layer_cls={AdharaBlock})
+    dev_id = local_rank if device.type == "cuda" else device
+    wrapped = FSDP(
+        model,
+        auto_wrap_policy=wrap_policy,
+        sharding_strategy=ShardingStrategy.FULL_SHARD,
+        mixed_precision=mp,
+        device_id=dev_id,
+        use_orig_params=True,
+    )
+    return wrapped, True
 
 
 def train_from_scratch(
@@ -639,6 +693,7 @@ def train_from_scratch(
     vocab_size: int | None = None,
     memory_chunk_size: int | None = None,
     steps: int = 2000,
+    schedule_steps: int | None = None,
     batch_size: int = 8,
     grad_accum: int = 4,
     seq_len: int | None = None,
@@ -699,7 +754,7 @@ def train_from_scratch(
         resuming = ckpt_path.is_file()
 
         if resuming:
-            model, tokenizer, meta = AdharaNeuralBrain.load_soul(soul_root, device=dev)
+            model, tokenizer, meta = AdharaNeuralBrain.load_soul(soul_root, device="cpu" if is_ddp and use_fsdp else dev)
             config = model.config
             prior_steps = int(meta.get("train_steps", 0))
         else:
@@ -713,6 +768,13 @@ def train_from_scratch(
             model = None
             prior_steps = 0
             meta = {"created_from_scratch": True, "pretrained_base": None}
+
+        horizon = max(prior_steps + int(steps), int(meta.get("schedule_steps", 0)))
+        if schedule_steps is not None:
+            if schedule_steps < prior_steps + int(steps):
+                raise ValueError("schedule_steps must cover previous and requested steps")
+            horizon = int(schedule_steps)
+        meta["schedule_steps"] = horizon
 
         # 2. Rank 0 builds/validates scratch tokenizer and binary token stream cache; other ranks wait and mmap
         cache_bin = soul_root / "token_stream.bin"
@@ -813,7 +875,7 @@ def train_from_scratch(
             # Guarantee identical scratch random initialization across all DDP ranks
             torch.manual_seed(int(seed))
             seed_accelerator(int(seed), dev)
-            model = AdharaNeuralBrain(config).to(dev)
+            model = AdharaNeuralBrain(config).to("cpu" if is_ddp and use_fsdp else dev)
             torch.manual_seed(rank_seed)
             seed_accelerator(rank_seed, dev)
 
@@ -849,6 +911,8 @@ def train_from_scratch(
             if _blk.memory is not None:
                 _blk.memory.clamp_prior_norms()
 
+        decay_params, no_decay_params = _adamw_groups(model)
+        param_summary = model.parameter_summary()
         train_model: nn.Module = model
         fsdp_root: nn.Module | None = None
         is_fsdp = False
@@ -892,8 +956,6 @@ def train_from_scratch(
         # AdamW with decoupled weight decay (no decay on 1D norms/biases)
         opt_root = fsdp_root if (is_fsdp and fsdp_root is not None) else model
         no_sync_mod = fsdp_root if (is_fsdp and fsdp_root is not None) else train_model
-        decay_params = [p for _, p in opt_root.named_parameters() if p.requires_grad and p.ndim >= 2]
-        no_decay_params = [p for _, p in opt_root.named_parameters() if p.requires_grad and p.ndim < 2]
         optimizer = make_adamw_optimizer(
             [
                 {"params": decay_params, "weight_decay": weight_decay},
@@ -924,6 +986,9 @@ def train_from_scratch(
                 fsdp_root=fsdp_root,
                 is_fsdp=is_fsdp,
                 verbose=verbose,
+                expected_step=prior_steps,
+                expected_id=getattr(model, "_trainer_state_id", None),
+                device=dev,
                 is_master=is_master,
             )
             if restored_opt and verbose and is_master:
@@ -950,10 +1015,25 @@ def train_from_scratch(
         status_path = soul_root / "train_status.json"
         grad_accum_n = max(1, int(grad_accum))
 
+        def save_pair(directory: Path, metadata: dict[str, Any], saved_step: int) -> None:
+            # Keep the last complete pair until soul.pt commits the next generation.
+            state_id = uuid.uuid4().hex if is_master else None
+            _save_trainer_state(
+                directory, optimizer, scaler, rng, saved_step, fsdp_root=fsdp_root,
+                is_fsdp=is_fsdp, is_master=is_master, state_id=state_id, device=dev,
+            )
+            if is_master or is_fsdp:
+                _save_offline_soul(
+                    model, directory, tokenizer=tokenizer, extra_meta=metadata,
+                    train_model=fsdp_root, is_fsdp=is_fsdp, is_master=is_master, trainer_state_id=state_id,
+                )
+            if is_master:
+                os.replace(directory / "trainer_state.pt.pending", directory / "trainer_state.pt")
+
         for step in range(1, int(steps) + 1):
             actual_steps = step
             absolute_step = prior_steps + step
-            cur_lr = _cosine_lr(step - 1, int(steps), warmup_steps, lr, min_lr)
+            cur_lr = _cosine_lr(absolute_step - 1, horizon, warmup_steps, lr, min_lr)
             for group in optimizer.param_groups:
                 group["lr"] = cur_lr
 
@@ -1012,17 +1092,13 @@ def train_from_scratch(
                         and eff_contrastive > 0.0
                         and batch_size >= 2
                         and micro_idx == 0
-                        and (step % 4 == 0 or step == 1)
+                        and (absolute_step % 4 == 0 or absolute_step == 1)
                         and block_len >= 16
                     ):
                         span = min(64, max(8, block_len // 2))
                         if 2 * span <= block_len:
-                            seg = x[:, : 2 * span]
-                            single_doc = (seg[:, 1:] != BOS_ID).all(dim=1)
-                            if int(single_doc.sum().item()) >= 2:
-                                view_a = x[single_doc, :span]
-                                view_b = x[single_doc, span : 2 * span]
-                                c_views = (view_a, view_b)
+                            c_views = _contrastive_views(x, span)
+                            if c_views is not None:
                                 c_weight = eff_contrastive
                     with autocast_context(dev, amp_dtype):
                         out = train_model(
@@ -1077,6 +1153,7 @@ def train_from_scratch(
                 else:
                     nn.utils.clip_grad_norm_(opt_root.parameters(), grad_clip)
                 optimizer.step()
+            update_router_bias(model, skipped=use_scaler and scale_after < scale_before)
 
             if not is_fsdp:
                 for _blk in model.blocks:
@@ -1138,24 +1215,15 @@ def train_from_scratch(
                                     }
                                 )
                                 should_save_best = True
-                        elif step > max(warmup_steps, 1):
+                        elif absolute_step > max(warmup_steps, 1):
                             stale_evals += 1
 
-                if is_fsdp and val_stream.shape[0] > 0:
-                    sb_t = torch.tensor([1 if should_save_best else 0], dtype=torch.int32, device=dev)
-                    dist.broadcast(sb_t, src=0)
-                    should_save_best = bool(int(sb_t.item()))
-
-                if should_save_best and (is_master or is_fsdp):
-                    _save_offline_soul(
-                        model,
-                        best_dir,
-                        tokenizer=tokenizer,
-                        extra_meta=best_meta if is_master else meta,
-                        train_model=fsdp_root if is_fsdp else train_model,
-                        is_fsdp=is_fsdp,
-                        is_master=is_master,
-                    )
+                if is_ddp and val_stream.shape[0] > 0:
+                    flag = torch.tensor(int(should_save_best), dtype=torch.int32, device=dev)
+                    dist.broadcast(flag, src=0)
+                    should_save_best = bool(flag.item())
+                if should_save_best:
+                    save_pair(best_dir, best_meta, absolute_step)
                     if is_master:
                         best_saved = True
 
@@ -1244,7 +1312,7 @@ def train_from_scratch(
                 if is_ddp:
                     dist.barrier()
 
-            if save_every > 0 and step % save_every == 0 and step < steps and (is_master or is_fsdp):
+            if save_every > 0 and step % save_every == 0 and step < steps:
                 ckpt_meta = dict(meta)
                 if is_master:
                     ckpt_meta.update(
@@ -1256,25 +1324,7 @@ def train_from_scratch(
                             **recall_metrics,
                         }
                     )
-                _save_offline_soul(
-                    model,
-                    soul_root,
-                    tokenizer=tokenizer,
-                    extra_meta=ckpt_meta,
-                    train_model=fsdp_root if is_fsdp else train_model,
-                    is_fsdp=is_fsdp,
-                    is_master=is_master,
-                )
-                _save_trainer_state(
-                    soul_root,
-                    optimizer,
-                    scaler,
-                    rng,
-                    prior_steps + step,
-                    fsdp_root=fsdp_root,
-                    is_fsdp=is_fsdp,
-                    is_master=is_master,
-                )
+                save_pair(soul_root, ckpt_meta, absolute_step)
 
             stop_flag = 0
             if is_master and patience > 0 and val_stream.shape[0] > 0 and stale_evals >= int(patience):
@@ -1298,52 +1348,12 @@ def train_from_scratch(
 
         saved_path = soul_root / "soul.pt"
         do_restore_best = bool(is_master and early_stopped and restore_best and best_saved)
-        if is_fsdp:
+        if is_ddp:
             rb_t = torch.tensor([1 if do_restore_best else 0], dtype=torch.int32, device=dev)
             dist.broadcast(rb_t, src=0)
             do_restore_best = bool(int(rb_t.item()))
 
-        if do_restore_best and is_fsdp:
-            if is_master:
-                best_model, _, best_meta = AdharaNeuralBrain.load_soul(best_dir, device="cpu")
-                last_val_loss = float(best_meta.get("last_val_loss", best_val_loss))
-                if verbose:
-                    print(
-                        f"[Adhara v4.3] restored best checkpoint (val_loss={last_val_loss:.4f} @ step {best_val_step})",
-                        flush=True,
-                    )
-                meta.update(
-                    {
-                        "train_steps": prior_steps + int(actual_steps),
-                        "first_loss": float(first_loss or 0.0),
-                        "last_loss": float(last_loss),
-                        "last_val_loss": float(last_val_loss),
-                        **recall_metrics,
-                        "best_val_loss": float(best_val_loss) if best_val_loss < float("inf") else float(last_val_loss),
-                        "best_val_step": int(best_val_step),
-                        "early_stopped": bool(early_stopped),
-                        "last_memory_surprise": float(last_surprise),
-                        "corpus_tokens": total_tokens,
-                        "corpus_samples": sample_count,
-                        "tokens_seen": int(meta.get("tokens_seen", 0)) + int(actual_steps) * tokens_per_step,
-                        "world_size": world_size,
-                        "backend": dev.type,
-                        "created_from_scratch": True,
-                        "pretrained_base": None,
-                    }
-                )
-                saved_path = best_model.save_soul(soul_root, tokenizer=tokenizer, extra_meta=meta)
-        elif is_master:
-            if do_restore_best:
-                best_model, _, best_meta = AdharaNeuralBrain.load_soul(best_dir, device=dev)
-                model.load_state_dict(best_model.state_dict(), strict=True)
-                last_val_loss = float(best_meta.get("last_val_loss", best_val_loss))
-                if verbose:
-                    print(
-                        f"[Adhara v4.3] restored best checkpoint (val_loss={last_val_loss:.4f} @ step {best_val_step})",
-                        flush=True,
-                    )
-
+        if is_master:
             meta.update(
                 {
                     "train_steps": prior_steps + int(actual_steps),
@@ -1364,45 +1374,19 @@ def train_from_scratch(
                     "pretrained_base": None,
                 }
             )
-            saved_path = _save_offline_soul(
-                model,
-                soul_root,
-                tokenizer=tokenizer,
-                extra_meta=meta,
-                train_model=fsdp_root if is_fsdp else train_model,
-                is_fsdp=is_fsdp,
-                is_master=is_master,
-            )
-            _save_trainer_state(
-                soul_root,
-                optimizer,
-                scaler,
-                rng,
-                prior_steps + int(actual_steps),
-                fsdp_root=fsdp_root,
-                is_fsdp=is_fsdp,
-                is_master=is_master,
-            )
-        elif is_fsdp:
-            _save_offline_soul(
-                model,
-                soul_root,
-                tokenizer=tokenizer,
-                extra_meta=meta,
-                train_model=fsdp_root if fsdp_root is not None else train_model,
-                is_fsdp=True,
-                is_master=False,
-            )
-            _save_trainer_state(
-                soul_root,
-                optimizer,
-                scaler,
-                rng,
-                prior_steps + int(actual_steps),
-                fsdp_root=fsdp_root,
-                is_fsdp=True,
-                is_master=False,
-            )
+        if do_restore_best:
+            if is_master:
+                best_model, _, best_meta = AdharaNeuralBrain.load_soul(best_dir, device="cpu")
+                last_val_loss = float(best_meta["last_val_loss"])
+                meta.update(train_steps=best_val_step, last_val_loss=last_val_loss, last_loss=best_meta["last_loss"])
+                pending = soul_root / "trainer_state.pt.pending"
+                shutil.copyfile(best_dir / "trainer_state.pt", pending)
+                saved_path = best_model.save_soul(
+                    soul_root, tokenizer=tokenizer, extra_meta=meta, trainer_state_id=best_model._trainer_state_id,
+                )
+                os.replace(pending, soul_root / "trainer_state.pt")
+        else:
+            save_pair(soul_root, meta, prior_steps + actual_steps)
 
         if is_ddp:
             dist.barrier()
@@ -1424,7 +1408,7 @@ def train_from_scratch(
             "early_stopped": bool(early_stopped),
             "last_memory_surprise": float(last_surprise),
             "elapsed_s": round(time.perf_counter() - t_train, 3),
-            "params": model.parameter_summary(),
+            "params": param_summary,
         }
     finally:
         cleanup_distributed(is_ddp)
@@ -1483,13 +1467,13 @@ def train_coconut_stage(
 
     try:
         if (soul_root / "soul.pt").is_file():
-            model, tokenizer, meta = AdharaNeuralBrain.load_soul(soul_root, device=dev)
+            model, tokenizer, meta = AdharaNeuralBrain.load_soul(soul_root, device="cpu" if is_ddp and use_fsdp else dev)
         else:
             cfg = NeuralBrainConfig.from_preset(preset)
             tokenizer = ByteBPETokenizer()
             torch.manual_seed(int(seed))
             seed_accelerator(int(seed), dev)
-            model = AdharaNeuralBrain(cfg).to(dev)
+            model = AdharaNeuralBrain(cfg).to("cpu" if is_ddp and use_fsdp else dev)
             torch.manual_seed(rank_seed)
             seed_accelerator(rank_seed, dev)
             meta = {"created_from_scratch": True, "preset": cfg.preset}
@@ -1542,6 +1526,7 @@ def train_coconut_stage(
         if grad_checkpoint:
             model.gradient_checkpointing = True
 
+        decay_params, no_decay_params = _adamw_groups(model)
         train_model: nn.Module = model
         fsdp_root: nn.Module | None = None
         is_fsdp = False
@@ -1562,8 +1547,6 @@ def train_coconut_stage(
 
         opt_root = fsdp_root if (is_fsdp and fsdp_root is not None) else model
         no_sync_mod = fsdp_root if (is_fsdp and fsdp_root is not None) else train_model
-        decay_params = [p for _, p in opt_root.named_parameters() if p.requires_grad and p.ndim >= 2]
-        no_decay_params = [p for _, p in opt_root.named_parameters() if p.requires_grad and p.ndim < 2]
         opt = make_adamw_optimizer(
             [
                 {"params": decay_params, "weight_decay": float(weight_decay)},
@@ -1636,6 +1619,7 @@ def train_coconut_stage(
                         loss.backward()
                 accum_loss += float(loss.detach().float().item())
 
+            scale_before = scaler.get_scale() if use_scaler else 1.0
             if use_scaler:
                 scaler.unscale_(opt)
                 if is_fsdp and fsdp_root is not None and hasattr(fsdp_root, "clip_grad_norm_"):
@@ -1650,6 +1634,7 @@ def train_coconut_stage(
                 else:
                     nn.utils.clip_grad_norm_(opt_root.parameters(), grad_clip)
                 opt.step()
+            update_router_bias(model, skipped=use_scaler and scaler.get_scale() < scale_before)
 
             if is_ddp:
                 lv_t = torch.tensor([accum_loss], dtype=torch.float32, device=dev)
@@ -1785,13 +1770,13 @@ def train_grpo_stage(
 
     try:
         if (soul_root / "soul.pt").is_file():
-            model, tokenizer, meta = AdharaNeuralBrain.load_soul(soul_root, device=dev)
+            model, tokenizer, meta = AdharaNeuralBrain.load_soul(soul_root, device="cpu" if is_ddp and use_fsdp else dev)
         else:
             cfg = NeuralBrainConfig.from_preset(preset)
             tokenizer = ByteBPETokenizer()
             torch.manual_seed(int(seed))
             seed_accelerator(int(seed), dev)
-            model = AdharaNeuralBrain(cfg).to(dev)
+            model = AdharaNeuralBrain(cfg).to("cpu" if is_ddp and use_fsdp else dev)
             torch.manual_seed(rank_seed)
             seed_accelerator(rank_seed, dev)
             meta = {"created_from_scratch": True, "preset": cfg.preset}
@@ -1817,8 +1802,8 @@ def train_grpo_stage(
                     onsp.fit_from_episodes(model, eps, cons._collate, dev)
 
         ref_raw: AdharaNeuralBrain | None = None
-        if float(kl_beta) > 0.0 and not bool(ref_cpu_swap):
-            ref_raw = copy.deepcopy(model).to(dev)
+        if float(kl_beta) > 0.0 and (not ref_cpu_swap or (use_fsdp and is_ddp)):
+            ref_raw = copy.deepcopy(model)
             ref_raw.eval()
             for p_ref in ref_raw.parameters():
                 p_ref.requires_grad_(False)
@@ -1978,6 +1963,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vocab-size", type=int, default=None, help="Override scratch ByteBPE vocabulary size.")
     p.add_argument("--memory-chunk-size", type=int, default=None, help="Override Titans memory chunk size during training.")
     p.add_argument("--steps", type=int, default=5000, help="Optimizer steps to run.")
+    p.add_argument("--schedule-steps", type=int, help="Global pretraining schedule length across runs.")
     p.add_argument("--batch-size", type=int, default=8, help="Micro-batch size.")
     p.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps.")
     p.add_argument("--seq-len", type=int, default=None, help="Sequence block length.")
@@ -2097,6 +2083,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         vocab_size=args.vocab_size,
         memory_chunk_size=args.memory_chunk_size,
         steps=args.steps,
+        schedule_steps=args.schedule_steps,
         batch_size=args.batch_size,
         grad_accum=args.grad_accum,
         seq_len=args.seq_len,

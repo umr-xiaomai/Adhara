@@ -176,7 +176,7 @@ def block_sparse_gqa_attention(
     # Short-sequence fast path: when full length already fits within local + sparse budget, run exact SDPA
     sparse_budget = w_loc + (k_top + 2) * b_blk
     if t_k <= sparse_budget:
-        if doc_ids is not None and t_q > 1:
+        if doc_ids is not None:
             q_doc = doc_ids[:, q_offset : q_offset + t_q]
             same_doc = q_doc.unsqueeze(2) == doc_ids.unsqueeze(1)
             q_pos = torch.arange(q_offset, q_offset + t_q, device=q.device).unsqueeze(1)
@@ -209,56 +209,9 @@ def block_sparse_gqa_attention(
         k_summary = k_blks_full.mean(dim=3)  # (B, H, N_blks, Dh)
         v_summary = None
 
-    # Single-token decode fast path (T_q == 1): O(1) bounded attention regardless of T_k
-    if t_q == 1:
-        local_start = max(0, q_offset - w_loc + 1)
-        n_hist_blks = local_start // b_blk
-        k_local = k[:, :, local_start : q_offset + 1, :]
-        v_local = v[:, :, local_start : q_offset + 1, :]
-        if n_hist_blks <= 0:
-            return F.scaled_dot_product_attention(q, k_local, v_local, dropout_p=0.0, is_causal=False)
-
-        if n_hist_blks <= k_top + 1:
-            sel_len = n_hist_blks * b_blk
-            k_sel = torch.cat([k[:, :, :sel_len, :], k_local], dim=2)
-            v_sel = torch.cat([v[:, :, :sel_len, :], v_local], dim=2)
-            return F.scaled_dot_product_attention(q, k_sel, v_sel, dropout_p=0.0, is_causal=False)
-
-        # Always keep sink block 0 + top-K scoring historical blocks from [1 .. n_hist_blks-1]
-        scores = torch.matmul(q, k_summary[:, :, 1:n_hist_blks, :].transpose(-1, -2)).squeeze(2) * scale  # (B, H, n-1)
-        _, top_idx = torch.topk(scores, k=k_top, dim=-1, sorted=False)
-        top_idx = top_idx + 1  # shift back after excluding block 0
-        sink_idx = torch.zeros((bsz, n_h, 1), device=q.device, dtype=torch.long)
-        blk_idx = torch.cat([sink_idx, top_idx], dim=-1)  # (B, H, 1 + K)
-        gather_idx = blk_idx.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, -1, b_blk, d_h)
-        k_hist = torch.gather(k_blks_full, 2, gather_idx).reshape(bsz, n_h, (1 + k_top) * b_blk, d_h)
-        v_hist = torch.gather(v_blks_full, 2, gather_idx).reshape(bsz, n_h, (1 + k_top) * b_blk, d_h)
-        k_sel = torch.cat([k_hist, k_local], dim=2)
-        v_sel = torch.cat([v_hist, v_local], dim=2)
-        fine_out = F.scaled_dot_product_attention(q, k_sel, v_sel, dropout_p=0.0, is_causal=False)
-        if v_summary is not None:
-            comp_out = F.scaled_dot_product_attention(
-                q,
-                k_summary[:, :, :n_hist_blks, :],
-                v_summary[:, :, :n_hist_blks, :],
-                dropout_p=0.0,
-                is_causal=False,
-            )
-            alpha_t = (
-                branch_alpha[:, :, :1, :].to(dtype=fine_out.dtype)
-                if branch_alpha is not None
-                else 0.15
-            )
-            return (1.0 - alpha_t) * fine_out + alpha_t * comp_out
-        return fine_out
-
-    # Multi-token prefill/training: iterate over fine-grained causal query tiles
-    # Default tile aligns with block_size (e.g. 64 instead of coarse 256) so mid-sequence topic shifts
-    # dynamically select their own Top-K blocks while keeping strict 0.0 future leakage via q_anchor = q_cur[:, :, :1].
-    if int(sub_tile) > 0:
-        q_tile = max(8, min(w_loc, int(sub_tile)))
-    else:
-        q_tile = max(b_blk, min(w_loc, b_blk))
+    # Align tiles in absolute coordinates, including chunks starting halfway through a tile.
+    # A cached key is available in both prefill and decoding, even without an earlier query.
+    q_tile = max(8, min(w_loc, int(sub_tile))) if sub_tile > 0 else b_blk
     doc_blks_all: torch.Tensor | None = None
     blk_doc_first: torch.Tensor | None = None
     blk_doc_pure: torch.Tensor | None = None
@@ -268,14 +221,15 @@ def block_sparse_gqa_attention(
         # A block summary is pure iff every token in the block belongs to the same document
         blk_doc_pure = (doc_blks_all == blk_doc_first.unsqueeze(-1)).all(dim=-1)  # (B, N_blks)
     out_chunks: list[torch.Tensor] = []
-    for qs in range(0, t_q, q_tile):
-        qe = min(t_q, qs + q_tile)
+    for tile_start in range(q_offset - q_offset % q_tile, q_offset + t_q, q_tile):
+        qs = max(0, tile_start - q_offset)
+        qe = min(t_q, tile_start + q_tile - q_offset)
         q_cur = q[:, :, qs:qe, :]  # (B, H, q_len, Dh)
         q_len = qe - qs
         pos_start = q_offset + qs
         pos_end = q_offset + qe
-        local_start = max(0, pos_start - w_loc)
-        n_hist_blks = local_start // b_blk
+        n_hist_blks = max(0, tile_start - w_loc) // b_blk
+        local_start = n_hist_blks * b_blk
 
         k_local = k[:, :, local_start:pos_end, :]
         v_local = v[:, :, local_start:pos_end, :]
@@ -323,27 +277,15 @@ def block_sparse_gqa_attention(
             )
             continue
 
-        # Strictly causal 4-token anchor ending at tile start (pos_start): zero future leakage & doc-isolated
-        a_start = max(0, qs - 3)
-        q_hist = q[:, :, a_start : qs + 1, :]  # (B, H, a_len, Dh)
-        if doc_ids is not None and q_hist.shape[2] > 1:
-            a_doc = doc_ids[:, q_offset + a_start : pos_start + 1]  # (B, a_len)
-            same_a = (a_doc == doc_ids[:, pos_start : pos_start + 1]).to(dtype=q_hist.dtype)
-            w_a = same_a.view(bsz, 1, -1, 1)
-            q_anchor = (q_hist * w_a).sum(dim=2, keepdim=True) / w_a.sum(dim=2, keepdim=True).clamp(min=1.0)
-        elif q_hist.shape[2] > 1:
-            q_anchor = q_hist.mean(dim=2, keepdim=True)
-        else:
-            q_anchor = q_hist
+        # Use the same strictly causal retrieval anchor for every subdivision of this tile.
+        anchor = k[:, :, tile_start : tile_start + 1, :]
         scores = (
-            torch.matmul(q_anchor, k_summary[:, :, 1:n_hist_blks, :].transpose(-1, -2)).squeeze(2) * scale
+            torch.matmul(anchor, k_summary[:, :, 1:n_hist_blks, :].transpose(-1, -2)).squeeze(2) * scale
         )  # (B, H, n_hist_blks - 1)
-        if doc_ids is not None and doc_blks_all is not None:
-            # Strictly exclude cross-document historical blocks BEFORE Top-K selection so a prior
-            # document's activations can never evict the current document's own Top-K blocks!
-            anchor_doc = doc_ids[:, pos_start].view(bsz, 1, 1)  # (B, 1, 1)
-            cand_has_doc = (doc_blks_all[:, 1:n_hist_blks, :] == anchor_doc).any(dim=-1)  # (B, n_hist_blks - 1)
-            scores = scores.masked_fill(~cand_has_doc.unsqueeze(1), -1e9)
+        if doc_ids is not None and blk_doc_first is not None and blk_doc_pure is not None:
+            anchor_doc = doc_ids[:, tile_start : tile_start + 1]
+            valid = blk_doc_pure[:, 1:n_hist_blks] & (blk_doc_first[:, 1:n_hist_blks] == anchor_doc)
+            scores = scores.masked_fill(~valid.unsqueeze(1), float("-inf"))
         _, top_idx = torch.topk(scores, k=k_top, dim=-1, sorted=False)
         top_idx = top_idx + 1
         sink_idx = torch.zeros((bsz, n_h, 1), device=q.device, dtype=torch.long)
@@ -391,8 +333,7 @@ def block_sparse_gqa_attention(
                 has_any = comp_valid.any(dim=-1, keepdim=True)  # (B, q_len, 1)
                 # Guard rows with zero valid pure historical blocks to prevent all-(-inf) NaN in SDPA
                 safe_valid = comp_valid.clone()
-                if not bool(has_any.all()):
-                    safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~has_any.squeeze(-1))
+                safe_valid[:, :, 0] |= ~has_any.squeeze(-1)
                 comp_mask = safe_valid.unsqueeze(1)  # (B, 1, q_len, n_hist_blks)
                 comp_eff = (
                     torch.zeros(comp_mask.shape, device=q.device, dtype=q.dtype).masked_fill(~comp_mask, -1e4)
@@ -922,6 +863,7 @@ class SparseMoESwiGLU(nn.Module):
             self.register_buffer("router_bias", torch.zeros(self.num_experts, dtype=torch.float32))
         else:
             self.router_bias = None
+        self._router_load: torch.Tensor | None = None
 
         # Birth-invariant additive MoE growth banks (empty by default -> 0 legacy state_dict change)
         self.extra_moe_banks = nn.ModuleList()
@@ -1035,13 +977,20 @@ class SparseMoESwiGLU(nn.Module):
 
         aux_terms: list[torch.Tensor] = []
         if self.training:
-            one_hot = F.one_hot(topk_idx, num_classes=self.num_experts).float().sum(dim=1) / float(self.top_k)
-            frac_tokens = one_hot.mean(dim=0)
-            if self.aux_free_balance and self.router_bias is not None:
-                with torch.no_grad():
-                    target_load = 1.0 / float(self.num_experts)
-                    load_err = target_load - frac_tokens
-                    self.router_bias.add_(self.aux_free_bias_lr * torch.sign(load_err)).clamp_(-3.0, 3.0)
+            counts = router_probs.new_zeros(self.num_experts).scatter_add_(
+                0, topk_idx.flatten(), torch.ones_like(topk_idx, dtype=torch.float32).flatten()
+            )
+            frac_tokens = counts / max(1, topk_idx.numel())
+            if self.aux_free_balance and self.router.weight.requires_grad and router_logits.requires_grad:
+                # Only the original graph runs its backward hooks. A checkpoint replay
+                # must see the same routing bias and must not double-count assignments.
+                def record_load(grad: torch.Tensor) -> None:
+                    if self._router_load is None:
+                        self._router_load = counts
+                    else:
+                        self._router_load.add_(counts)
+
+                router_logits.register_hook(record_load)
             if self.aux_loss_weight > 0.0:
                 mean_probs = router_probs.mean(dim=0)
                 aux_terms.append(float(self.num_experts) * (frac_tokens * mean_probs).sum() * self.aux_loss_weight)
@@ -1074,3 +1023,21 @@ class SparseMoESwiGLU(nn.Module):
         delta = _fused_micro_experts_forward(x, self.micro_experts, gates)
         out = base + delta
         return (out, new_prefix) if return_prefix else out
+
+
+@torch.no_grad()
+def update_router_bias(model: nn.Module, *, skipped: bool = False) -> None:
+    """Commit load balancing once per successful optimizer step, across all microbatches."""
+    layers = [m for m in model.modules() if isinstance(m, SparseMoESwiGLU) and m.router_bias is not None]
+    if not layers:
+        return
+    loads = [m._router_load if m._router_load is not None else torch.zeros_like(m.router_bias) for m in layers]
+    for layer in layers:
+        layer._router_load = None
+    if skipped:
+        return
+    counts = torch.cat(loads)
+    if torch.distributed.is_initialized():
+        torch.distributed.all_reduce(counts)
+    for layer, load in zip(layers, counts.split([m.num_experts for m in layers])):
+        layer.router_bias.add_(layer.aux_free_bias_lr * (load.mean() - load).sign()).clamp_(-3.0, 3.0)

@@ -244,7 +244,8 @@ class OrthogonalNullSpaceProjector:
         if not episodes or self.strength <= 0.0:
             return {"layers_fitted": 0, "sketched_layers": 0, "exact_layers": 0, "max_rank": self.max_rank}
 
-        # Identify nn.Linear layers whose weights are currently trainable (skip embedding / lm_head)
+        # A tied language head is also an input embedding. Projecting it as a
+        # standalone output matrix distorts inputs on subsequent updates.
         target_linears: list[tuple[str, nn.Linear]] = []
         lm_head = getattr(model, "lm_head", None)
         for name, mod in model.named_modules():
@@ -308,8 +309,10 @@ class OrthogonalNullSpaceProjector:
         try:
             chosen = list(episodes[: max(1, int(max_episodes))])
             for ep in chosen:
-                x_ids, _, aff = collate_fn((ep,), device)
-                _ = model(x_ids, affect=aff, use_live_memory=False)
+                x_ids, y_ids, aff = collate_fn((ep,), device)
+                # The collator shifts targets. Include the final token's activation too.
+                full_ids = torch.cat((x_ids, y_ids[:, -1:]), dim=1)
+                _ = model(full_ids, affect=aff, use_live_memory=False)
         finally:
             for h in hooks:
                 h.remove()

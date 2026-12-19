@@ -229,8 +229,13 @@ def test_zero_sync_moe_dispatch_equivalence_and_aux_free_balancing() -> None:
         load_before = torch.bincount(top_before.reshape(-1), minlength=6).float()
         imbalance_before = float((load_before.max() - load_before.min()).item())
 
+    from neural.sparse_modules import update_router_bias
+
     for _ in range(60):
         out_m = moe_bal(torch.randn(4, 32, d_model))
+        out_m.sum().backward()
+        update_router_bias(moe_bal)
+        moe_bal.zero_grad(set_to_none=True)
         assert moe_bal.last_aux_loss is None
         assert out_m.shape == (4, 32, d_model)
 

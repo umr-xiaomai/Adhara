@@ -244,6 +244,10 @@ class CausalSelfAttention(nn.Module):
             out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
             return self.o_proj(out), present_kv
 
+        # Context dropout and auxiliary forwards can supply document IDs without a dense mask.
+        if attn_mask is None and doc_ids is not None and kv_cache is None:
+            same = doc_ids[:, :, None] == doc_ids[:, None, :]
+            attn_mask = same.tril().unsqueeze(1)
         eff_mask = attn_mask
         use_causal = kv_cache is None and seq_len > 1 and attn_mask is None
 
@@ -859,6 +863,7 @@ class AdharaBlock(nn.Module):
         semantic_head: SemanticHead | None = None,
         ffn_input_capture: dict[int, torch.Tensor] | None = None,
         capture_layer_idx: int = -1,
+        carry_same_doc: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[Any, ...]]:
         if self.is_linear:
             assert isinstance(self.memory, GatedDeltaNetLayer)
@@ -868,6 +873,10 @@ class AdharaBlock(nn.Module):
                 shift1 = scale1 = shift3 = scale3 = None
             if kv_cache is not None and len(kv_cache) >= 4 and kv_cache[0] == "delta":
                 delta_state: tuple[torch.Tensor, torch.Tensor | None] | None = (kv_cache[1], kv_cache[2])
+                if carry_same_doc is not None:
+                    # The prior is only unsharded while this block is running under FSDP.
+                    prior = self.memory.S_init.to(kv_cache[1]).unsqueeze(0)
+                    delta_state = (torch.where(carry_same_doc, kv_cache[1], prior), kv_cache[2])
                 prev_seen = int(kv_cache[3])
                 ffn_prefix = kv_cache[4] if len(kv_cache) > 4 else None
                 bus_prefix = kv_cache[5] if len(kv_cache) > 5 else None
@@ -1322,6 +1331,7 @@ class AdharaNeuralBrain(nn.Module):
         coconut_suffix_targets: torch.Tensor | None = None,
         continuous_thought_steps: int = 0,
         capture_ffn_layers: Sequence[int] | None = None,
+        require_kv: bool = False,
     ) -> dict[str, Any]:
         """Run the model (discrete ``input_ids`` or continuous ``inputs_embeds``) or a recall episode.
 
@@ -1518,8 +1528,8 @@ class AdharaNeuralBrain(nn.Module):
                     aff_in: torch.Tensor | None,
                     aff_emb_in: torch.Tensor | None,
                     blk: AdharaBlock = block,
-                ) -> tuple[torch.Tensor, torch.Tensor]:
-                    h_out, surp_out, _ = blk(
+                ) -> tuple[torch.Tensor, torch.Tensor, tuple[Any, ...]]:
+                    return blk(
                         h_in,
                         aff_in,
                         aff_emb_in,
@@ -1532,9 +1542,10 @@ class AdharaNeuralBrain(nn.Module):
                         use_bus_memory=eff_bus_mem,
                         semantic_head=routing_sem_head,
                     )
-                    return h_out, surp_out
 
-                x, surp = grad_checkpoint_fn(_run_block, x, affect_t, affect_emb, use_reentrant=False)
+                x, surp, kv = grad_checkpoint_fn(_run_block, x, affect_t, affect_emb, use_reentrant=False)
+                if require_kv:
+                    present_kv.append(kv)
                 surprises.append(surp)
             else:
                 x, surp, kv = block(
@@ -1558,7 +1569,7 @@ class AdharaNeuralBrain(nn.Module):
                 surprises.append(surp)
 
             if self.latent_core is not None and idx == mid_layer_idx:
-                want_latent_kv = self.latent_core.use_mixer and (not use_ckpt)
+                want_latent_kv = self.latent_core.use_mixer and (not use_ckpt or require_kv)
                 if want_latent_kv:
                     x, latent_ponder_loss, latent_stats, latent_present_kv = self.latent_core(
                         x,
@@ -1708,6 +1719,7 @@ class AdharaNeuralBrain(nn.Module):
             use_live_memory=use_live_memory,
             isolate_documents=False,
             return_hidden=True,
+            require_kv=True,
             return_values=return_values,
             latent_steps=latent_steps,
             latent_min_steps=latent_min_steps,
@@ -1845,12 +1857,6 @@ class AdharaNeuralBrain(nn.Module):
                         semantic_head=routing_sem_head,
                     )
                     s_state = kv_out[1]
-                if bridge_same is not None and isinstance(block.memory, GatedDeltaNetLayer):
-                    mask_b = bridge_same.to(device=s_state.device, dtype=s_state.dtype)
-                    s_init_b = block.memory.S_init.to(device=s_state.device, dtype=s_state.dtype).unsqueeze(0).expand(
-                        bsz, -1, -1, -1
-                    )
-                    s_state = mask_b * s_state + (1.0 - mask_b) * s_init_b
                 saved_states.append(s_state)
             else:
                 if use_ckpt:
@@ -1918,6 +1924,7 @@ class AdharaNeuralBrain(nn.Module):
                             sin2,
                             use_live_memory=False,
                             kv_cache=("delta", s_in, None, 0, None),
+                            carry_same_doc=bridge_same,
                             doc_ids=doc_ids_suf,
                             semantic_head=routing_sem_head,
                         )
@@ -1935,6 +1942,7 @@ class AdharaNeuralBrain(nn.Module):
                         sin2,
                         use_live_memory=False,
                         kv_cache=("delta", s_prev, None, 0, None),
+                        carry_same_doc=bridge_same,
                         doc_ids=doc_ids_suf,
                         semantic_head=routing_sem_head,
                     )
@@ -3620,6 +3628,7 @@ class AdharaNeuralBrain(nn.Module):
         tokenizer: ByteBPETokenizer | None = None,
         extra_meta: dict[str, Any] | None = None,
         state_dict_override: dict[str, Any] | None = None,
+        trainer_state_id: str | None = None,
     ) -> Path:
         """Atomically persist config, slow weights, live fast memory, AND dynamically grown structures."""
         root = Path(soul_dir)
@@ -3666,6 +3675,7 @@ class AdharaNeuralBrain(nn.Module):
             "config": self.config.to_dict(),
             "state_dict": state_dict_override if state_dict_override is not None else self.state_dict(),
             "meta": extra_meta or {},
+            "trainer_state_id": trainer_state_id or "",
         }
         if has_grown:
             payload["grown_banks"] = grown_banks
@@ -3768,4 +3778,5 @@ class AdharaNeuralBrain(nn.Module):
         tok_path = root / "tokenizer.json"
         tokenizer = ByteBPETokenizer.load(tok_path) if tok_path.is_file() else ByteBPETokenizer()
         meta = dict(payload.get("meta") or {})
+        model._trainer_state_id = payload.get("trainer_state_id")
         return model, tokenizer, meta

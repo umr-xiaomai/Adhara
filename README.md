@@ -115,8 +115,12 @@ pip install -r requirements-dev.txt
 python -B -m neural.serve \
   --soul-dir runs/adhara2-demo --preset tiny \
   --device cpu --host 127.0.0.1 --port 8766 \
-  --openwebui-upstream "" --auto-sleep-every 0 --auto-save-every 0
+  --openwebui-upstream "" --online-update-every 4
 ```
+
+For a personal instance, `--online-update-every 4` trains micro-experts every four admitted owner turns and immediately on accepted corrections, confirmations or teaching. Ordinary turns use only the user's input as a next-token target. Novel, hard-to-predict inputs can trigger growth, up to 32 experts per layer with a three-turn cooldown. The default is 0. Enabling this mode replaces scheduled sleep.
+
+Updates run synchronously. Inspect `auto_sleep` for the decision, added parameters and before/after losses. Accepted updates must improve the target and new replay sample while keeping each old probe within 0.05 nats of baseline. They are saved immediately. Only `default` supplies training data, but the resulting weights are shared. Use a separate model directory for private conversations.
 
 ### 3. Run with the Released `Adhara2-0.3B` Checkpoint
 
@@ -182,6 +186,8 @@ python scripts/eval_adhara25_longctx.py --soul-dir souls/adhara25_sandbox --devi
 ---
 
 ## Corpus Recipe, Training & Pure-Neural Evaluation
+
+For split pretraining runs, `--steps` counts additional steps and `--schedule-steps` specifies the global learning rate horizon. Set the horizon on the first run and resume with the same rate settings and world size. Use a separate directory for serving, since updated inference weights start a fresh optimizer.
 
 Large third-party corpora are **not** bundled in Git. All original seed sets, 459 SimPO preference pairs, 18 bilingual counterfactual recall scenarios, 64 sleep probes, and the reproducible corpus builder live under `config/` and `scripts/`:
 

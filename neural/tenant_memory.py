@@ -676,7 +676,7 @@ class PerUserMemoryPool:
             "live_turns": slot.live_turns,
             "trust_score": round(slot.trust_score, 4),
             "blocked_writes": slot.blocked_writes,
-            "total_layer_updates": sum(l[4] for l in slot.layers),
+            "total_layer_updates": sum(int(layer[-1]) for layer in slot.layers if len(layer) in (3, 5)),
             "grown_banks": sum(len(b) for b in slot.grown_banks),
             "short_term_turns": len(slot.short_term_stream),
             "short_term_tokens": slot.short_term_token_total(),

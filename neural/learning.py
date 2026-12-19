@@ -374,8 +374,11 @@ class LearningLoop:
                     )
                 return self.ledger(uid).lookup(request.question, as_of=request.as_of)
             if isinstance(request, TeachRequest):
-                return self.learn(self._slot(uid), request.question, request.answer,
-                                  source="human_correction", source_id=uuid4().hex)
+                result = self.learn(self._slot(uid), request.question, request.answer,
+                                    source="human_correction", source_id=uuid4().hex)
+                if uid == "default" and self.session.online_update_every and result["learned"]:
+                    result["auto_sleep"] = self.session._adapt_unlocked()
+                return result
             if isinstance(request, PreferRequest):
                 return self.record_preference(
                     self._slot(uid), request.prompt, request.chosen, request.rejected,

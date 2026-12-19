@@ -42,6 +42,7 @@ import torch.nn.functional as F
 from .config import EOS_ID
 from .device_utils import autocast_context
 from .neurogenic import OrthogonalNullSpaceProjector
+from .sparse_modules import update_router_bias
 
 
 @dataclass
@@ -426,6 +427,26 @@ def _model_device(mod: Any) -> torch.device:
     return next(mod.parameters()).device
 
 
+def _sharded(model: nn.Module) -> bool:
+    return hasattr(model, "_fsdp_wrapped_module") and dist.is_initialized()
+
+
+def _rank_max(value: int, device: torch.device, sync: bool) -> int:
+    if not sync or not dist.is_initialized():
+        return value
+    count = torch.tensor(value, device=device, dtype=torch.int32)
+    dist.all_reduce(count, op=dist.ReduceOp.MAX)
+    return int(count.item())
+
+
+def _check_task_count(count: int, device: torch.device) -> None:
+    if dist.is_initialized():
+        bounds = torch.tensor([count, -count], device=device)
+        dist.all_reduce(bounds, op=dist.ReduceOp.MAX)
+        if int(bounds.sum()) != 0:
+            raise ValueError("FSDP requires an equal number of tasks per rank")
+
+
 def _has_value_head(mod: Any) -> bool:
     raw = getattr(mod, "module", mod)
     return getattr(raw, "value_head", None) is not None
@@ -532,6 +553,8 @@ def _sample_single_trace(
     if has_val and "process_values" in pref:
         val_scores.append(float(pref["process_values"][0, -1].item()))
     pruned = False
+    finished = False
+    sync = _sharded(model)
 
     for step in range(max(1, int(max_new_tokens))):
         if temperature <= 1e-5:
@@ -552,12 +575,11 @@ def _sample_single_trace(
             raw_logp = F.log_softmax(logits, dim=-1)
             tok_logp = float(raw_logp[0, next_id].item())
 
-        gen_ids.append(next_id)
-        gen_logps.append(tok_logp)
-        if next_id in stop_token_ids:
-            break
-
-        if step + 1 >= max_new_tokens:
+        if not finished:
+            gen_ids.append(next_id)
+            gen_logps.append(tok_logp)
+            finished = next_id in stop_token_ids
+        if step + 1 >= max_new_tokens or not _rank_max(int(not finished), prompt_ids.device, sync):
             break
 
         next_inp = torch.tensor([[next_id]], device=prompt_ids.device, dtype=torch.long)
@@ -572,7 +594,7 @@ def _sample_single_trace(
         )
         kv = st["present_kv"]
         logits = st["logits"][:, -1, :].float()
-        if has_val and "process_values" in st:
+        if not finished and has_val and "process_values" in st:
             v_now = float(st["process_values"][0, -1].item())
             val_scores.append(v_now)
             if (step + 1) in check_set and v_now < float(backtrack_threshold):
@@ -907,6 +929,7 @@ def _sample_group_traces_batched(
     gen_lps: list[list[float]] = [[] for _ in range(g_n)]
     finished = [False] * g_n
     max_steps = max(1, int(max_new_tokens))
+    sync = _sharded(model)
 
     for step in range(max_steps):
         raw_logp = F.log_softmax(logits, dim=-1)
@@ -929,7 +952,7 @@ def _sample_group_traces_batched(
             if tid in stop_token_ids:
                 finished[g_i] = True
 
-        if all(finished) or (step + 1) >= max_steps:
+        if (step + 1) >= max_steps or not _rank_max(int(not all(finished)), device, sync):
             break
 
         next_inp = next_toks.unsqueeze(1)  # (G, 1)
@@ -1061,6 +1084,7 @@ class DreamingGRPOTrainer:
             else:
                 nn.utils.clip_grad_norm_(self._opt_params, self.grad_clip)
             self.optimizer.step()
+            update_router_bias(self.model)
             return True
         use_dist = self.sync_ddp and dist.is_available() and dist.is_initialized()
         if not use_dist:
@@ -1070,6 +1094,7 @@ class DreamingGRPOTrainer:
                 self.onsp.project_gradients(self.model)
             nn.utils.clip_grad_norm_(self._opt_params, self.grad_clip)
             self.optimizer.step()
+            update_router_bias(self.model)
             return True
 
         active_t = torch.tensor([1 if local_has_grad else 0], device=device, dtype=torch.int32)
@@ -1087,6 +1112,7 @@ class DreamingGRPOTrainer:
             self.onsp.project_gradients(self.model)
         nn.utils.clip_grad_norm_(self._opt_params, self.grad_clip)
         self.optimizer.step()
+        update_router_bias(self.model)
         return True
 
     def _score_group_with_shared_prefill(
@@ -1118,10 +1144,13 @@ class DreamingGRPOTrainer:
         for gen_ids in group_toks:
             gen_t = torch.tensor([gen_ids], device=device, dtype=torch.long)  # (1, K)
             v_logits_list: list[torch.Tensor] = [first_v] if first_v is not None else []
-            if len(gen_ids) > 1:
+            if len(gen_ids) > 1 or self.is_fsdp:
+                # Keep the same FSDP forward/backward graph for one-token and longer responses.
+                # Slicing to zero length below keeps the dummy call connected with zero gradient.
+                tail = max(0, len(gen_ids) - 1)
                 with autocast_context(device, self.amp_dtype):
                     rest_out = mod(
-                        gen_t[:, :-1],
+                        gen_t[:, :max(1, tail)],
                         use_live_memory=False,
                         past_kv=pref["present_kv"],
                         isolate_documents=False,
@@ -1129,9 +1158,9 @@ class DreamingGRPOTrainer:
                         latent_steps=self.latent_steps,
                         latent_min_steps=self.latent_min_steps,
                     )
-                all_logits = torch.cat([first_logit, rest_out["logits"].float()], dim=1)
+                all_logits = torch.cat([first_logit, rest_out["logits"][:, :tail].float()], dim=1)
                 if has_val and "process_value_logits" in rest_out:
-                    v_logits_list.append(rest_out["process_value_logits"])
+                    v_logits_list.append(rest_out["process_value_logits"][:, :tail])
             else:
                 all_logits = first_logit
 
@@ -1150,6 +1179,8 @@ class DreamingGRPOTrainer:
         seed: int = 42,
     ) -> dict[str, Any]:
         """Run one full Dreaming GRPO step over a batch of verifiable tasks with frozen ref KL."""
+        if self.is_fsdp:
+            _check_task_count(len(tasks), _model_device(self.model))
         if not tasks:
             return {"tasks": 0, "rollouts": 0, "mean_reward": 0.0, "pass_rate": 0.0, "updated": False}
 
@@ -1236,11 +1267,12 @@ class DreamingGRPOTrainer:
                 r_mean = r_t.mean()
                 r_std = r_t.std(unbiased=False)
                 has_adv = bool(float(r_std.item()) > 1e-6)
+                global_adv = bool(_rank_max(int(has_adv), device, self.is_fsdp))
                 if has_adv:
                     advs = (r_t - r_mean) / (r_std + 1e-6)
                     ep_active += 1
                 else:
-                    if (not _has_value_head(self.model)) or self.value_loss_weight <= 0.0:
+                    if not global_adv and (not _has_value_head(self.model) or self.value_loss_weight <= 0.0):
                         continue
                     advs = torch.zeros_like(r_t)
 
@@ -1248,7 +1280,7 @@ class DreamingGRPOTrainer:
                 for idx_g, ((new_lp, ent, v_logits), old_lp, ref_lp, rew_val) in enumerate(
                     zip(scored, g_old_lps, g_ref_lps, g_rews)
                 ):
-                    if has_adv:
+                    if global_adv:
                         log_ratio = (new_lp - old_lp.detach()).clamp(-10.0, 10.0)
                         ratio = torch.exp(log_ratio)
                         adv_i = advs[idx_g]
@@ -1256,8 +1288,8 @@ class DreamingGRPOTrainer:
                         surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * adv_i
                         policy_losses.append(-torch.minimum(surr1, surr2).mean())
                         ref_lr = (ref_lp.detach() - new_lp).clamp(-10.0, 10.0)
-                        kl_terms.append((torch.exp(ref_lr) - ref_lr - 1.0).mean())
-                        ent_terms.append(ent)
+                        kl_terms.append((torch.exp(ref_lr) - ref_lr - 1.0).mean() * float(has_adv))
+                        ent_terms.append(ent * float(has_adv))
                     if v_logits is not None and self.value_loss_weight > 0.0:
                         tgt = _compute_step_value_targets(
                             v_logits,
@@ -1336,9 +1368,12 @@ class DreamingGRPOTrainer:
             lp_parts: list[torch.Tensor] = []
             ent_parts: list[torch.Tensor] = []
             val_parts: list[torch.Tensor] = []
-            for start_p, end_p in turn_spans:
+            n_turns = _rank_max(len(turn_spans), device, self.is_fsdp)
+            for turn in range(n_turns):
+                present = turn < len(turn_spans)
+                start_p, end_p = turn_spans[turn] if present else turn_spans[-1]
                 if end_p <= start_p or start_p < 1:
-                    continue
+                    raise ValueError("empty or invalid turn span")
                 pref_t = torch.tensor([full_ids[:start_p]], device=device, dtype=torch.long)
                 act_ids = full_ids[start_p:end_p]
                 act_t = torch.tensor([act_ids], device=device, dtype=torch.long)
@@ -1358,10 +1393,11 @@ class DreamingGRPOTrainer:
                     if (has_val and "process_value_logits" in pref)
                     else []
                 )
-                if len(act_ids) > 1:
+                if len(act_ids) > 1 or self.is_fsdp:
+                    tail = len(act_ids) - 1
                     with autocast_context(device, self.amp_dtype):
                         rest = mod(
-                            act_t[:, :-1],
+                            act_t[:, :max(1, tail)],
                             use_live_memory=False,
                             past_kv=pref["present_kv"],
                             isolate_documents=False,
@@ -1369,20 +1405,22 @@ class DreamingGRPOTrainer:
                             latent_steps=self.latent_steps,
                             latent_min_steps=self.latent_min_steps,
                         )
-                    logits_t = torch.cat([first_logit, rest["logits"].float()], dim=1)
+                    logits_t = torch.cat([first_logit, rest["logits"][:, :tail].float()], dim=1)
                     if has_val and "process_value_logits" in rest:
-                        v_list.append(rest["process_value_logits"])
+                        v_list.append(rest["process_value_logits"][:, :tail])
                 else:
                     logits_t = first_logit
                 log_probs = F.log_softmax(logits_t, dim=-1)
                 probs = log_probs.exp()
-                ent_parts.append(-(probs * log_probs).sum(dim=-1).mean())
-                lp_parts.append(log_probs.gather(dim=-1, index=act_t.unsqueeze(-1)).squeeze(-1).squeeze(0))
+                real_len = len(act_ids) if present else 0
+                ent_parts.append(-(probs * log_probs).sum(dim=-1).mean() * float(present))
+                lp = log_probs.gather(dim=-1, index=act_t.unsqueeze(-1)).squeeze(-1).squeeze(0)
+                lp_parts.append(lp[:real_len])
                 if v_list:
-                    val_parts.append(torch.cat(v_list, dim=1).squeeze(0))
+                    val_parts.append(torch.cat(v_list, dim=1).squeeze(0)[:real_len])
             if lp_parts:
                 tok_logps = torch.cat(lp_parts, dim=0)
-                entropy = torch.stack(ent_parts).mean()
+                entropy = torch.stack(ent_parts).sum() / len(turn_spans)
                 v_logits = torch.cat(val_parts, dim=0) if val_parts else None
                 return tok_logps, entropy, v_logits
 
@@ -1420,6 +1458,8 @@ class DreamingGRPOTrainer:
         seed: int = 42,
     ) -> dict[str, Any]:
         """Multi-turn tool-interactive Agentic GRPO: strictly masks environment observation tokens."""
+        if self.is_fsdp:
+            _check_task_count(len(tasks), _model_device(self.model))
         if not tasks:
             return {"tasks": 0, "rollouts": 0, "mean_reward": 0.0, "pass_rate": 0.0, "updated": False}
 
@@ -1539,11 +1579,12 @@ class DreamingGRPOTrainer:
                 r_mean = r_t.mean()
                 r_std = r_t.std(unbiased=False)
                 has_adv = bool(float(r_std.item()) > 1e-6)
+                global_adv = bool(_rank_max(int(has_adv), device, self.is_fsdp))
                 if has_adv:
                     advs = (r_t - r_mean) / (r_std + 1e-6)
                     ep_active += 1
                 else:
-                    if (not _has_value_head(self.model)) or self.value_loss_weight <= 0.0:
+                    if not global_adv and (not _has_value_head(self.model) or self.value_loss_weight <= 0.0):
                         continue
                     advs = torch.zeros_like(r_t)
 
@@ -1556,7 +1597,7 @@ class DreamingGRPOTrainer:
                     n_cmp = min(int(new_lp.numel()), int(old_lp.numel()), int(ref_lp.numel()))
                     if n_cmp == 0:
                         continue
-                    if has_adv:
+                    if global_adv:
                         log_ratio = (new_lp[:n_cmp] - old_lp[:n_cmp].detach()).clamp(-10.0, 10.0)
                         ratio = torch.exp(log_ratio)
                         adv_i = advs[idx_g]
@@ -1564,8 +1605,8 @@ class DreamingGRPOTrainer:
                         surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * adv_i
                         policy_losses.append(-torch.minimum(surr1, surr2).mean())
                         ref_lr = (ref_lp[:n_cmp].detach() - new_lp[:n_cmp]).clamp(-10.0, 10.0)
-                        kl_terms.append((torch.exp(ref_lr) - ref_lr - 1.0).mean())
-                        ent_terms.append(ent)
+                        kl_terms.append((torch.exp(ref_lr) - ref_lr - 1.0).mean() * float(has_adv))
+                        ent_terms.append(ent * float(has_adv))
                     if v_logits is not None and self.value_loss_weight > 0.0:
                         tgt = _compute_step_value_targets(
                             v_logits,
@@ -1789,14 +1830,17 @@ def agentic_reason_loop(
     meta = dict(task_meta or {})
 
     try:
-        use_inc_kv = int(n_thought_steps) == 0
+        sync = _sharded(model)
+        done = False
+        use_inc_kv = int(n_thought_steps) == 0 and not sync
         inc_kv: Any = None
         inc_logits: torch.Tensor | None = None
         pending_tokens: list[int] = []
         has_val = _has_value_head(model)
 
         for turn_i in range(1, max(1, int(max_turns)) + 1):
-            turns_used = turn_i
+            if not done:
+                turns_used = turn_i
             if use_inc_kv:
                 if inc_kv is None:
                     p_t = torch.tensor([context_ids], device=device, dtype=torch.long)
@@ -1881,6 +1925,11 @@ def agentic_reason_loop(
                     stop_token_ids=stops,
                     generator=gen,
                 )
+            if done:
+                # Keep participating in collective forwards without re-running the environment.
+                if not _rank_max(0, device, sync):
+                    break
+                continue
             start_pos = len(context_ids)
             for offset_i, (tid, lp) in enumerate(zip(toks, logps)):
                 context_ids.append(int(tid))
@@ -1905,9 +1954,13 @@ def agentic_reason_loop(
                     "epistemic": round(epis, 4),
                 }
             )
-            if obs.done or obs.passed:
+            done = bool(obs.done or obs.passed)
+            if done:
                 passed = bool(obs.passed)
+            if not _rank_max(int(not done), device, sync):
                 break
+            if done:
+                continue
             if turn_i < max_turns and obs.observation:
                 obs_ids = [int(t) for t in encode_fn(obs.observation)]
                 context_ids.extend(obs_ids)
