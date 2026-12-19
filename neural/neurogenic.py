@@ -537,6 +537,7 @@ def consolidate_micro_expert_graph(
                 label=merged_label,
                 created_at=min(ei.created_at, ej.created_at),
                 frozen=True,
+                routing_dim=ei.routing_dim,
             ).to(device=dev, dtype=dt)
             merged_exp.down.weight.copy_(comb_down)
             merged_exp.gate.weight.copy_(comb_gate)

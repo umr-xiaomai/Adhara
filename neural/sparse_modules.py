@@ -76,6 +76,7 @@ def block_sparse_gqa_attention(
     doc_ids: torch.Tensor | None = None,
     q_offset: int = 0,
     block_scorer: torch.Tensor | None = None,
+    sub_tile: int = 0,
 ) -> torch.Tensor:
     """Sub-quadratic O(T * (W + K * B)) causal block-sparse GQA attention without O(T^2) masks.
 
@@ -173,9 +174,21 @@ def block_sparse_gqa_attention(
             return 0.85 * fine_out + 0.15 * comp_out
         return fine_out
 
-    # Multi-token prefill/training: iterate over query tiles of size Q_tile = max(b_blk, min(w_loc, 256))
-    # Each tile attends ONLY to (sink + top-K historical blocks + local window) => O(T * (W + K*B))!
-    q_tile = max(b_blk, min(w_loc, 256))
+    # Multi-token prefill/training: iterate over fine-grained causal query tiles
+    # Default tile aligns with block_size (e.g. 64 instead of coarse 256) so mid-sequence topic shifts
+    # dynamically select their own Top-K blocks while keeping strict 0.0 future leakage via q_anchor = q_cur[:, :, :1].
+    if int(sub_tile) > 0:
+        q_tile = max(8, min(w_loc, int(sub_tile)))
+    else:
+        q_tile = max(b_blk, min(w_loc, b_blk))
+    doc_blks_all: torch.Tensor | None = None
+    blk_doc_first: torch.Tensor | None = None
+    blk_doc_pure: torch.Tensor | None = None
+    if doc_ids is not None and n_total_blks > 0:
+        doc_blks_all = doc_ids[:, : n_total_blks * b_blk].view(bsz, n_total_blks, b_blk)
+        blk_doc_first = doc_blks_all[:, :, 0]  # (B, N_blks)
+        # A block summary is pure iff every token in the block belongs to the same document
+        blk_doc_pure = (doc_blks_all == blk_doc_first.unsqueeze(-1)).all(dim=-1)  # (B, N_blks)
     out_chunks: list[torch.Tensor] = []
     for qs in range(0, t_q, q_tile):
         qe = min(t_q, qs + q_tile)
@@ -237,6 +250,12 @@ def block_sparse_gqa_attention(
         scores = (
             torch.matmul(q_anchor, k_summary[:, :, 1:n_hist_blks, :].transpose(-1, -2)).squeeze(2) * scale
         )  # (B, H, n_hist_blks - 1)
+        if doc_ids is not None and doc_blks_all is not None:
+            # Strictly exclude cross-document historical blocks BEFORE Top-K selection so a prior
+            # document's activations can never evict the current document's own Top-K blocks!
+            anchor_doc = doc_ids[:, pos_start].view(bsz, 1, 1)  # (B, 1, 1)
+            cand_has_doc = (doc_blks_all[:, 1:n_hist_blks, :] == anchor_doc).any(dim=-1)  # (B, n_hist_blks - 1)
+            scores = scores.masked_fill(~cand_has_doc.unsqueeze(1), -1e9)
         _, top_idx = torch.topk(scores, k=k_top, dim=-1, sorted=False)
         top_idx = top_idx + 1
         sink_idx = torch.zeros((bsz, n_h, 1), device=q.device, dtype=torch.long)
@@ -268,15 +287,44 @@ def block_sparse_gqa_attention(
         )
         fine_out = F.scaled_dot_product_attention(q_cur, k_sel, v_sel, attn_mask=eff_mask, dropout_p=dropout_p)
         if v_summary is not None:
-            # Dual-branch NSA++ compressed global summary attention provides smooth exact gradients to block_scorer
-            comp_out = F.scaled_dot_product_attention(
-                q_cur,
-                k_summary[:, :, :n_hist_blks, :],
-                v_summary[:, :, :n_hist_blks, :],
-                dropout_p=dropout_p,
-                is_causal=False,
-            )
-            fine_out = 0.85 * fine_out + 0.15 * comp_out
+            # Dual-branch NSA++ compressed global summary attention provides smooth exact gradients to block_scorer.
+            # When packed <BOS> doc_ids are present, strictly mask out cross-document and mixed-boundary blocks
+            # so summary attention guarantees exact 0.0 cross-document leakage!
+            if doc_ids is not None and blk_doc_first is not None and blk_doc_pure is not None:
+                q_doc = doc_ids[:, pos_start:pos_end].unsqueeze(2)  # (B, q_len, 1)
+                c_doc = blk_doc_first[:, :n_hist_blks].unsqueeze(1)  # (B, 1, n_hist_blks)
+                c_pure = blk_doc_pure[:, :n_hist_blks].unsqueeze(1)  # (B, 1, n_hist_blks)
+                comp_valid = (q_doc == c_doc) & c_pure  # (B, q_len, n_hist_blks)
+                has_any = comp_valid.any(dim=-1, keepdim=True)  # (B, q_len, 1)
+                # Guard rows with zero valid pure historical blocks to prevent all-(-inf) NaN in SDPA
+                safe_valid = comp_valid.clone()
+                if not bool(has_any.all()):
+                    safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~has_any.squeeze(-1))
+                comp_mask = safe_valid.unsqueeze(1)  # (B, 1, q_len, n_hist_blks)
+                comp_eff = (
+                    torch.zeros(comp_mask.shape, device=q.device, dtype=q.dtype).masked_fill(~comp_mask, -1e4)
+                    if q.device.type == "npu"
+                    else comp_mask
+                )
+                comp_out = F.scaled_dot_product_attention(
+                    q_cur,
+                    k_summary[:, :, :n_hist_blks, :],
+                    v_summary[:, :, :n_hist_blks, :],
+                    attn_mask=comp_eff,
+                    dropout_p=dropout_p,
+                    is_causal=False,
+                )
+                blend = has_any.unsqueeze(1).to(dtype=fine_out.dtype) * 0.15  # (B, 1, q_len, 1)
+                fine_out = (1.0 - blend) * fine_out + blend * comp_out
+            else:
+                comp_out = F.scaled_dot_product_attention(
+                    q_cur,
+                    k_summary[:, :, :n_hist_blks, :],
+                    v_summary[:, :, :n_hist_blks, :],
+                    dropout_p=dropout_p,
+                    is_causal=False,
+                )
+                fine_out = 0.85 * fine_out + 0.15 * comp_out
         out_chunks.append(fine_out)
 
     return torch.cat(out_chunks, dim=2)
@@ -595,6 +643,53 @@ class SemanticHead(nn.Module):
         return F.normalize(z, p=2.0, dim=-1, eps=1e-6)
 
 
+def _dispatch_moe_experts(
+    x_flat: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    routed_w1: torch.Tensor,
+    routed_w3: torch.Tensor,
+    routed_w2: torch.Tensor,
+) -> torch.Tensor:
+    """Sorted-token single-sync MoE dispatch eliminating per-expert GPU-CPU stream stalls.
+
+    Groups all ``(N_tok * top_k)`` assignments contiguously by expert ID via one ``argsort`` +
+    one ``bincount`` instead of ``E`` separate ``bool(hit_mask.any())`` / ``nonzero()`` scans.
+    Mathematically identical to summing weighted SwiGLU expert outputs per token.
+    """
+    n_tok = int(x_flat.shape[0])
+    num_experts = int(routed_w1.shape[0])
+    top_k = int(topk_idx.shape[1])
+    if n_tok == 0 or num_experts == 0:
+        return torch.zeros_like(x_flat)
+
+    flat_e = topk_idx.reshape(-1)  # (N_tok * K,)
+    flat_w = topk_weights.reshape(-1, 1)  # (N_tok * K, 1)
+    flat_tok = torch.arange(n_tok, device=x_flat.device, dtype=torch.long).repeat_interleave(top_k)
+
+    # Single sort groups every token routed to expert e into one contiguous memory slice
+    order = torch.argsort(flat_e, stable=False)
+    sorted_tok = flat_tok.index_select(0, order)
+    sorted_w = flat_w.index_select(0, order)
+    x_sorted = x_flat.index_select(0, sorted_tok)  # (N_tok * K, D)
+    counts = torch.bincount(flat_e, minlength=num_experts).tolist()
+
+    y_sorted = torch.empty_like(x_sorted)
+    offset = 0
+    for e_id, cnt in enumerate(counts):
+        if cnt == 0:
+            continue
+        end = offset + cnt
+        x_e = x_sorted[offset:end]
+        h_e = F.silu(F.linear(x_e, routed_w1[e_id])) * F.linear(x_e, routed_w3[e_id])
+        y_sorted[offset:end] = F.linear(h_e, routed_w2[e_id]) * sorted_w[offset:end]
+        offset = end
+
+    out_flat = torch.zeros_like(x_flat)
+    out_flat.index_add_(0, sorted_tok, y_sorted)
+    return out_flat
+
+
 class AdditiveMoEBank(nn.Module):
     """Birth-invariant additive Top-K Sparse MoE expert bank (exact 0.0 output at birth, live gradients)."""
 
@@ -647,18 +742,9 @@ class AdditiveMoEBank(nn.Module):
         else:
             self.last_aux_loss = None
 
-        out_flat = torch.zeros_like(x_flat)
-        for e_id in range(self.num_experts):
-            hit_mask = topk_idx == e_id
-            if not bool(hit_mask.any()):
-                continue
-            tok_idx, k_slot = hit_mask.nonzero(as_tuple=True)
-            x_e = x_flat.index_select(0, tok_idx)
-            h_e = F.silu(F.linear(x_e, self.routed_w1[e_id])) * F.linear(x_e, self.routed_w3[e_id])
-            y_e = F.linear(h_e, self.routed_w2[e_id])
-            w_e = topk_weights[tok_idx, k_slot].unsqueeze(-1)
-            out_flat.index_add_(0, tok_idx, y_e * w_e)
-        return out_flat
+        return _dispatch_moe_experts(
+            x_flat, topk_idx, topk_weights, self.routed_w1, self.routed_w3, self.routed_w2
+        )
 
 
 class SparseMoESwiGLU(nn.Module):
@@ -674,17 +760,24 @@ class SparseMoESwiGLU(nn.Module):
             int(config.ffn_hidden_override) if int(config.ffn_hidden_override) > 0 else self.expert_hidden
         )
         self.aux_loss_weight = float(config.moe_aux_loss_weight)
+        self.aux_free_balance = bool(getattr(config, "moe_aux_free_balance", False))
+        self.aux_free_bias_lr = 0.01
 
         # Always-on shared SwiGLU expert preserves core syntax/knowledge stability
         self.w1 = nn.Linear(self.d_model, self.shared_hidden, bias=False)
         self.w3 = nn.Linear(self.d_model, self.shared_hidden, bias=False)
         self.w2 = nn.Linear(self.shared_hidden, self.d_model, bias=False)
 
-        # Routed MoE experts stored as contiguous 3D tensors for fast indexed dispatch
+        # Routed MoE experts stored as contiguous 3D tensors for sorted-token dispatch
         self.router = nn.Linear(self.d_model, self.num_experts, bias=False)
         self.routed_w1 = nn.Parameter(torch.empty(self.num_experts, self.expert_hidden, self.d_model))
         self.routed_w3 = nn.Parameter(torch.empty(self.num_experts, self.expert_hidden, self.d_model))
         self.routed_w2 = nn.Parameter(torch.empty(self.num_experts, self.d_model, self.expert_hidden))
+        if self.aux_free_balance:
+            # DeepSeek-V3 style auxiliary-loss-free routing bias (only registered when enabled -> 100% legacy compat)
+            self.register_buffer("router_bias", torch.zeros(self.num_experts, dtype=torch.float32))
+        else:
+            self.router_bias = None
 
         # Birth-invariant additive MoE growth banks (empty by default -> 0 legacy state_dict change)
         self.extra_moe_banks = nn.ModuleList()
@@ -740,6 +833,7 @@ class SparseMoESwiGLU(nn.Module):
         freeze_existing: bool = True,
         created_at: float | None = None,
         frozen: bool = False,
+        routing_dim: int | None = None,
     ) -> Any:
         from .model import SwiGLUMicroExpert
 
@@ -755,6 +849,7 @@ class SparseMoESwiGLU(nn.Module):
             label=label,
             created_at=created_at,
             frozen=frozen,
+            routing_dim=routing_dim,
         ).to(device=dev, dtype=dt)
         expert.centroid = expert.centroid.to(device=dev, dtype=torch.float32)
         if centroid is not None:
@@ -772,37 +867,41 @@ class SparseMoESwiGLU(nn.Module):
         prefix_state: tuple[torch.Tensor, int] | None = None,
         doc_ids: torch.Tensor | None = None,
         return_prefix: bool = False,
+        semantic_head: SemanticHead | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, int] | None]:
         from .model import SwiGLU
 
         bsz, seq_len, dim = x.shape
         shared_out = self.w2(F.silu(self.w1(x)) * self.w3(x))
 
-        # Top-K token-level sparse MoE routing + Switch-style load balancing loss
+        # Top-K token-level sparse MoE routing + optional DeepSeek-V3 aux-loss-free bias balancing
         x_flat = x.reshape(-1, dim)  # (N_tok, D)
         router_logits = self.router(x_flat).float()  # (N_tok, E)
         router_probs = F.softmax(router_logits, dim=-1)
-        topk_vals, topk_idx = torch.topk(router_probs, k=self.top_k, dim=-1)
+        if self.aux_free_balance and self.router_bias is not None:
+            sel_scores = router_probs + self.router_bias.to(device=router_probs.device, dtype=router_probs.dtype)
+            _, topk_idx = torch.topk(sel_scores, k=self.top_k, dim=-1)
+            topk_vals = router_probs.gather(dim=-1, index=topk_idx)
+        else:
+            topk_vals, topk_idx = torch.topk(router_probs, k=self.top_k, dim=-1)
         topk_weights = (topk_vals / (topk_vals.sum(dim=-1, keepdim=True) + 1e-6)).to(x.dtype)
 
         aux_terms: list[torch.Tensor] = []
-        if self.training and self.aux_loss_weight > 0.0:
+        if self.training:
             one_hot = F.one_hot(topk_idx, num_classes=self.num_experts).float().sum(dim=1) / float(self.top_k)
             frac_tokens = one_hot.mean(dim=0)
-            mean_probs = router_probs.mean(dim=0)
-            aux_terms.append(float(self.num_experts) * (frac_tokens * mean_probs).sum() * self.aux_loss_weight)
+            if self.aux_free_balance and self.router_bias is not None:
+                with torch.no_grad():
+                    target_load = 1.0 / float(self.num_experts)
+                    load_err = target_load - frac_tokens
+                    self.router_bias.add_(self.aux_free_bias_lr * torch.sign(load_err)).clamp_(-3.0, 3.0)
+            if self.aux_loss_weight > 0.0:
+                mean_probs = router_probs.mean(dim=0)
+                aux_terms.append(float(self.num_experts) * (frac_tokens * mean_probs).sum() * self.aux_loss_weight)
 
-        routed_flat = torch.zeros_like(x_flat)
-        for e_id in range(self.num_experts):
-            hit_mask = topk_idx == e_id  # (N_tok, top_k)
-            if not bool(hit_mask.any()):
-                continue
-            tok_idx, k_slot = hit_mask.nonzero(as_tuple=True)
-            x_e = x_flat.index_select(0, tok_idx)
-            h_e = F.silu(F.linear(x_e, self.routed_w1[e_id])) * F.linear(x_e, self.routed_w3[e_id])
-            y_e = F.linear(h_e, self.routed_w2[e_id])
-            w_e = topk_weights[tok_idx, k_slot].unsqueeze(-1)
-            routed_flat.index_add_(0, tok_idx, y_e * w_e)
+        routed_flat = _dispatch_moe_experts(
+            x_flat, topk_idx, topk_weights, self.routed_w1, self.routed_w3, self.routed_w2
+        )
 
         for bank in self.extra_moe_banks:
             routed_flat = routed_flat + bank(x_flat)
@@ -816,17 +915,14 @@ class SparseMoESwiGLU(nn.Module):
         if n_exp == 0:
             return (base, None) if return_prefix else base
 
-        q_norm, new_prefix = SwiGLU._causal_prefix_query(x, prefix_state=prefix_state, doc_ids=doc_ids)
-        centroids = torch.stack([exp.centroid.float() for exp in self.micro_experts], dim=0)
-        c_norms = centroids.norm(dim=-1)
-        sims = torch.matmul(q_norm, centroids.transpose(0, 1))
-        uninit = c_norms <= 1e-6
-        gates = torch.sigmoid(6.0 * (sims - 0.25))
-        gates = torch.where(sims > 0.0, gates, torch.zeros_like(gates))
-        if bool(uninit.any()):
-            gates = torch.where(uninit.view(1, 1, -1), torch.full_like(gates, 0.5), gates)
-        gates = gates.to(dtype=base.dtype)
-
+        gates, new_prefix = SwiGLU._compute_expert_gates(
+            x,
+            self.micro_experts,
+            prefix_state=prefix_state,
+            doc_ids=doc_ids,
+            semantic_head=semantic_head,
+            out_dtype=base.dtype,
+        )
         delta = _fused_micro_experts_forward(x, self.micro_experts, gates)
         out = base + delta
         return (out, new_prefix) if return_prefix else out

@@ -241,6 +241,7 @@ def _migrate_micro_experts(
         ne.gate.weight[:, :d_old].copy_(exp.gate.weight)
         ne.up.weight[:d_old, :].copy_(exp.up.weight)
         ne.centroid[:d_old].copy_(exp.centroid)
+        ne.routing_dim = int(getattr(exp, "routing_dim", d_old))
         if exp.frozen:
             ne.set_frozen(True)
         migrated.append(ne)
@@ -270,6 +271,11 @@ def _migrate_ffn(
         new_ffn.routed_w3[:, :, :d_old].copy_(old_ffn.routed_w3)
         new_ffn.routed_w2.zero_()
         new_ffn.routed_w2[:, :d_old, :].copy_(old_ffn.routed_w2)
+        if (
+            getattr(old_ffn, "router_bias", None) is not None
+            and getattr(new_ffn, "router_bias", None) is not None
+        ):
+            new_ffn.router_bias.copy_(old_ffn.router_bias)
 
         for old_bank in old_ffn.extra_moe_banks:
             nb = AdditiveMoEBank(
@@ -430,14 +436,22 @@ def grow_d_model(
 
         if isinstance(blk.soul_bus, CanonicalSoulBusSlot):
             old_sb = blk.soul_bus
-            new_sb = CanonicalSoulBusSlot(old_sb.slot_id, d_new, old_sb.bus_dim, eps=old_sb.eps).to(
-                device=dev, dtype=dt
-            )
+            new_sb = CanonicalSoulBusSlot(
+                old_sb.slot_id,
+                d_new,
+                old_sb.bus_dim,
+                eps=old_sb.eps,
+                enable_bus_memory=old_sb.enable_bus_memory,
+            ).to(device=dev, dtype=dt)
             new_sb.p_in.weight[:, :d_old].copy_(old_sb.p_in.weight)
             new_sb.in_norm_weight.copy_(old_sb.in_norm_weight)
             new_sb.p_out.weight.zero_()
             new_sb.p_out.weight[:d_old, :].copy_(old_sb.p_out.weight)
             new_sb.bus_experts = old_sb.bus_experts
+            if old_sb.enable_bus_memory and new_sb.enable_bus_memory:
+                new_sb.bus_live_S.copy_(old_sb.bus_live_S)
+                new_sb.bus_live_updates.copy_(old_sb.bus_live_updates)
+                new_sb.bus_mem_src_heads = old_sb.bus_mem_src_heads
             blk.soul_bus = new_sb
 
     # 4. LatentRecurrentCore

@@ -19,17 +19,22 @@ Pure PyTorch + Python standard-library implementation (zero external LLM / RL fr
 from __future__ import annotations
 
 import ast
+import json
 import math
 import operator
+import os
 import random
 import re
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -162,10 +167,97 @@ class SymbolicRuleVerifier:
 
 
 _CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_SENSITIVE_ENV_FRAGMENTS = ("TOKEN", "KEY", "SECRET", "PASS", "AUTH", "CREDENTIAL", "HF_", "OPENAI", "ANTHROPIC")
+
+
+def _sanitized_sandbox_env(work_dir: str) -> dict[str, str]:
+    """Build a stripped subprocess environment removing host credentials/tokens."""
+    env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        ku = k.upper()
+        if any(frag in ku for frag in _SENSITIVE_ENV_FRAGMENTS):
+            continue
+        if ku in ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL"):
+            env[k] = v
+    env["TEMP"] = work_dir
+    env["TMP"] = work_dir
+    env["TMPDIR"] = work_dir
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
+    return env
+
+
+def _run_sandboxed_python(
+    script: str, *, timeout_s: float = 2.0, max_output_chars: int = 8192
+) -> tuple[int, str, str, bool]:
+    """Execute Python code in an isolated temp directory with stripped env and hard timeout."""
+    with tempfile.TemporaryDirectory(prefix="adhara_rlvr_") as tmpdir:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=max(0.2, float(timeout_s)),
+                cwd=tmpdir,
+                env=_sanitized_sandbox_env(tmpdir),
+            )
+            out = (proc.stdout or "")[:max_output_chars]
+            err = (proc.stderr or "")[:max_output_chars]
+            return int(proc.returncode), out, err, False
+        except subprocess.TimeoutExpired:
+            return -1, "", "TimeoutExpired", True
+
+
+class ExactStringVerifier:
+    """Objective verifier for exact, normalized, multi-answer, or regex-matched reasoning tasks."""
+
+    def __init__(self, *, case_sensitive: bool = False) -> None:
+        self.case_sensitive = bool(case_sensitive)
+
+    @staticmethod
+    def _extract_answer_tail(text: str) -> str:
+        raw = str(text or "").strip()
+        for marker in ("####", "Answer:", "ANSWER:"):
+            if marker in raw:
+                return raw.rsplit(marker, 1)[-1].strip()
+        return raw
+
+    def _norm(self, text: str) -> str:
+        s = re.sub(r"\s+", " ", str(text or "").strip())
+        return s if self.case_sensitive else s.lower()
+
+    def verify(self, response: str, meta: dict[str, Any]) -> VerificationResult:
+        tail = self._extract_answer_tail(response)
+        pattern = meta.get("pattern")
+        if pattern:
+            flags = 0 if self.case_sensitive else re.IGNORECASE
+            matched = (
+                re.search(str(pattern), tail, flags=flags) is not None
+                or re.search(str(pattern), str(response or ""), flags=flags) is not None
+            )
+            return VerificationResult(
+                passed=matched,
+                reward=1.0 if matched else 0.0,
+                detail="regex_match" if matched else "regex_mismatch",
+            )
+
+        expected = meta.get("expected")
+        if expected is None:
+            expected = meta.get("answers")
+        if expected is None:
+            raise ValueError("ExactStringVerifier requires 'expected', 'answers', or 'pattern' in task meta")
+        targets = [expected] if isinstance(expected, str) else [str(x) for x in expected]
+        norm_tail = self._norm(tail)
+        norm_full = self._norm(response)
+        for tgt in targets:
+            nt = self._norm(tgt)
+            if nt and (norm_tail == nt or norm_full == nt):
+                return VerificationResult(passed=True, reward=1.0, detail=f"exact_match:{tgt}")
+        return VerificationResult(passed=False, reward=0.0, detail=f"mismatch:got={norm_tail[:80]}")
 
 
 class PythonUnitTestVerifier:
-    """Isolated subprocess Python unit-test verifier with hard timeout for code reasoning RLVR."""
+    """Isolated subprocess Python unit-test verifier with stripped env & hard timeout for code RLVR."""
 
     def __init__(self, *, timeout_s: float = 2.0) -> None:
         self.timeout_s = max(0.2, float(timeout_s))
@@ -201,21 +293,16 @@ class PythonUnitTestVerifier:
         script = "\n".join(harness_lines)
 
         try:
-            proc = subprocess.run(
-                [sys.executable, "-I", "-c", script],
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_s,
-            )
-        except subprocess.TimeoutExpired:
-            return VerificationResult(passed=False, reward=0.0, detail="timeout")
+            rc, stdout, _stderr, timed_out = _run_sandboxed_python(script, timeout_s=self.timeout_s)
         except Exception as exc:
             return VerificationResult(passed=False, reward=0.0, detail=f"exec_error:{exc}")
 
-        if proc.returncode != 0:
+        if timed_out:
+            return VerificationResult(passed=False, reward=0.0, detail="timeout")
+        if rc != 0:
             return VerificationResult(passed=False, reward=0.0, detail="runtime_or_syntax_error")
 
-        for line in reversed(proc.stdout.splitlines()):
+        for line in reversed(stdout.splitlines()):
             if line.startswith("__ADHARA_PASS__:"):
                 frac = line.split(":", 1)[1].strip()
                 p_str, t_str = frac.split("/", 1)
@@ -477,6 +564,7 @@ class DreamingGRPOTrainer:
         stop_token_ids: Sequence[int] = (EOS_ID,),
         onsp: OrthogonalNullSpaceProjector | None = None,
         params: Sequence[nn.Parameter] | None = None,
+        sync_ddp: bool = False,
     ) -> None:
         self.model = model
         self.decode_fn = decode_fn
@@ -495,10 +583,40 @@ class DreamingGRPOTrainer:
         self.grad_clip = max(0.1, float(grad_clip))
         self.stop_token_ids = set(int(s) for s in stop_token_ids)
         self.onsp = onsp
+        self.sync_ddp = bool(sync_ddp)
 
         opt_params = list(params) if params is not None else [p for p in model.parameters() if p.requires_grad]
         self.optimizer = torch.optim.AdamW(opt_params, lr=float(lr), weight_decay=0.0)
         self._opt_params = opt_params
+
+    def _ddp_sync_and_step(self, local_has_grad: bool, device: torch.device) -> bool:
+        """Synchronize gradients across DDP ranks cleanly even when some ranks have zero active groups."""
+        use_dist = self.sync_ddp and dist.is_available() and dist.is_initialized()
+        if not use_dist:
+            if not local_has_grad:
+                return False
+            if self.onsp is not None and self.onsp.is_fitted:
+                self.onsp.project_gradients(self.model)
+            nn.utils.clip_grad_norm_(self._opt_params, self.grad_clip)
+            self.optimizer.step()
+            return True
+
+        active_t = torch.tensor([1 if local_has_grad else 0], device=device, dtype=torch.int32)
+        dist.all_reduce(active_t, op=dist.ReduceOp.SUM)
+        active_ranks = int(active_t.item())
+        if active_ranks == 0:
+            return False
+        inv_ranks = 1.0 / float(active_ranks)
+        for p in self._opt_params:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+            dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+            p.grad.mul_(inv_ranks)
+        if self.onsp is not None and self.onsp.is_fitted:
+            self.onsp.project_gradients(self.model)
+        nn.utils.clip_grad_norm_(self._opt_params, self.grad_clip)
+        self.optimizer.step()
+        return True
 
     def _score_group_with_shared_prefill(
         self,
@@ -669,13 +787,16 @@ class DreamingGRPOTrainer:
                 total_loss_val = float(total_loss.detach().item())
                 self.optimizer.zero_grad(set_to_none=True)
                 total_loss.backward()
-                if self.onsp is not None and self.onsp.is_fitted:
-                    self.onsp.project_gradients(self.model)
-                nn.utils.clip_grad_norm_(self._opt_params, self.grad_clip)
-                self.optimizer.step()
-                if self.onsp is not None and self.onsp.is_fitted and before_weights is not None:
-                    self.onsp.project_parameter_deltas(self.model, before_weights)
-                updated = True
+                if self._ddp_sync_and_step(True, device):
+                    if self.onsp is not None and self.onsp.is_fitted and before_weights is not None:
+                        self.onsp.project_parameter_deltas(self.model, before_weights)
+                    updated = True
+            elif self.sync_ddp and dist.is_available() and dist.is_initialized():
+                self.optimizer.zero_grad(set_to_none=True)
+                if self._ddp_sync_and_step(False, device):
+                    if self.onsp is not None and self.onsp.is_fitted and before_weights is not None:
+                        self.onsp.project_parameter_deltas(self.model, before_weights)
+                    updated = True
 
         if not was_train:
             self.model.eval()
@@ -698,10 +819,66 @@ class DreamingGRPOTrainer:
         self,
         full_ids: list[int],
         action_positions: list[int],
+        *,
+        turn_spans: Sequence[tuple[int, int]] = (),
+        n_thought_steps: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Score a multi-turn interactive trajectory strictly on model-generated action token positions."""
         device = self.model.tok_emb.weight.device
         has_val = getattr(self.model, "value_head", None) is not None
+        n_th = max(0, int(n_thought_steps))
+        if n_th > 0 and turn_spans:
+            # Exact per-turn replay with continuous latent <MEM> thought matching agentic_reason_loop
+            lp_parts: list[torch.Tensor] = []
+            ent_parts: list[torch.Tensor] = []
+            val_parts: list[torch.Tensor] = []
+            for start_p, end_p in turn_spans:
+                if end_p <= start_p or start_p < 1:
+                    continue
+                pref_t = torch.tensor([full_ids[:start_p]], device=device, dtype=torch.long)
+                act_ids = full_ids[start_p:end_p]
+                act_t = torch.tensor([act_ids], device=device, dtype=torch.long)
+                pref = self.model.forward_with_continuous_thought(
+                    pref_t,
+                    n_thought_steps=n_th,
+                    use_live_memory=False,
+                    latent_steps=self.latent_steps,
+                    latent_min_steps=self.latent_min_steps,
+                    return_values=has_val,
+                )
+                first_logit = pref["logits"][:, -1:, :].float()
+                v_list = (
+                    [pref["process_value_logits"][:, -1:]]
+                    if (has_val and "process_value_logits" in pref)
+                    else []
+                )
+                if len(act_ids) > 1:
+                    rest = self.model(
+                        act_t[:, :-1],
+                        use_live_memory=False,
+                        past_kv=pref["present_kv"],
+                        isolate_documents=False,
+                        return_values=has_val,
+                        latent_steps=self.latent_steps,
+                        latent_min_steps=self.latent_min_steps,
+                    )
+                    logits_t = torch.cat([first_logit, rest["logits"].float()], dim=1)
+                    if has_val and "process_value_logits" in rest:
+                        v_list.append(rest["process_value_logits"])
+                else:
+                    logits_t = first_logit
+                log_probs = F.log_softmax(logits_t, dim=-1)
+                probs = log_probs.exp()
+                ent_parts.append(-(probs * log_probs).sum(dim=-1).mean())
+                lp_parts.append(log_probs.gather(dim=-1, index=act_t.unsqueeze(-1)).squeeze(-1).squeeze(0))
+                if v_list:
+                    val_parts.append(torch.cat(v_list, dim=1).squeeze(0))
+            if lp_parts:
+                tok_logps = torch.cat(lp_parts, dim=0)
+                entropy = torch.stack(ent_parts).mean()
+                v_logits = torch.cat(val_parts, dim=0) if val_parts else None
+                return tok_logps, entropy, v_logits
+
         seq = torch.tensor([full_ids], device=device, dtype=torch.long)  # (1, L)
         out = self.model(
             seq[:, :-1],
@@ -727,29 +904,37 @@ class DreamingGRPOTrainer:
 
     def agentic_dreaming_step(
         self,
-        tasks: Sequence[tuple[list[int], InteractiveToolEnv, dict[str, Any]]],
+        tasks: Sequence[tuple[list[int], InteractiveToolEnv, dict[str, Any]] | RLVRTask],
         *,
         encode_fn: Callable[[str], list[int]],
         max_turns: int = 3,
+        use_continuous_thought: bool = False,
         seed: int = 42,
     ) -> dict[str, Any]:
         """Multi-turn tool-interactive Agentic GRPO: strictly masks environment observation tokens."""
         if not tasks:
             return {"tasks": 0, "rollouts": 0, "mean_reward": 0.0, "pass_rate": 0.0, "updated": False}
 
+        norm_tasks: list[tuple[list[int], InteractiveToolEnv, dict[str, Any]]] = [
+            task_to_agentic_tuple(item) if isinstance(item, RLVRTask) else item for item in tasks
+        ]
+        eff_thought = self.n_thought_steps if bool(use_continuous_thought) else 0
         device = self.model.tok_emb.weight.device
         was_train = self.model.training
         self.model.eval()
 
-        rollout_groups: list[tuple[list[list[int]], list[list[int]], list[torch.Tensor], list[float], list[bool]]] = []
+        rollout_groups: list[
+            tuple[list[list[int]], list[list[int]], list[list[tuple[int, int]]], list[torch.Tensor], list[float], list[bool]]
+        ] = []
         all_rewards: list[float] = []
         all_passes: list[bool] = []
         total_turns = 0
 
         with torch.no_grad():
-            for t_idx, (prompt_ids, env, meta) in enumerate(tasks):
+            for t_idx, (prompt_ids, env, meta) in enumerate(norm_tasks):
                 g_full: list[list[int]] = []
                 g_pos: list[list[int]] = []
+                g_spans: list[list[tuple[int, int]]] = []
                 g_old_lps: list[torch.Tensor] = []
                 g_rews: list[float] = []
                 g_pass: list[bool] = []
@@ -764,7 +949,7 @@ class DreamingGRPOTrainer:
                         task_meta=meta,
                         max_turns=max_turns,
                         max_new_tokens_per_turn=self.max_new_tokens,
-                        n_thought_steps=0,
+                        n_thought_steps=eff_thought,
                         latent_steps=self.latent_steps,
                         latent_min_steps=self.latent_min_steps,
                         temperature=eff_t,
@@ -779,6 +964,7 @@ class DreamingGRPOTrainer:
                         eff_rew = min(1.0, eff_rew + 0.05 * (1.0 - float(trace.turns_used - 1) / float(max_turns)))
                     g_full.append(trace.full_token_ids)
                     g_pos.append(trace.action_positions)
+                    g_spans.append(trace.turn_action_spans)
                     g_old_lps.append(torch.tensor(trace.action_old_logprobs, device=device, dtype=torch.float32))
                     g_rews.append(eff_rew)
                     g_pass.append(bool(trace.passed))
@@ -786,7 +972,7 @@ class DreamingGRPOTrainer:
                     all_passes.append(bool(trace.passed))
                     total_turns += int(trace.turns_used)
                 if g_full:
-                    rollout_groups.append((g_full, g_pos, g_old_lps, g_rews, g_pass))
+                    rollout_groups.append((g_full, g_pos, g_spans, g_old_lps, g_rews, g_pass))
 
         self.model.train()
         updated = False
@@ -804,7 +990,7 @@ class DreamingGRPOTrainer:
             val_losses: list[torch.Tensor] = []
             ep_active = 0
 
-            for g_full, g_pos, g_old_lps, g_rews, _g_pass in rollout_groups:
+            for g_full, g_pos, g_spans, g_old_lps, g_rews, _g_pass in rollout_groups:
                 r_t = torch.tensor(g_rews, device=device, dtype=torch.float32)
                 r_mean = r_t.mean()
                 r_std = r_t.std(unbiased=False)
@@ -817,8 +1003,12 @@ class DreamingGRPOTrainer:
                         continue
                     advs = torch.zeros_like(r_t)
 
-                for idx_g, (full_ids, act_pos, old_lp, rew_val) in enumerate(zip(g_full, g_pos, g_old_lps, g_rews)):
-                    new_lp, ent, v_logits = self._score_multiturn_trace(full_ids, act_pos)
+                for idx_g, (full_ids, act_pos, t_spans, old_lp, rew_val) in enumerate(
+                    zip(g_full, g_pos, g_spans, g_old_lps, g_rews)
+                ):
+                    new_lp, ent, v_logits = self._score_multiturn_trace(
+                        full_ids, act_pos, turn_spans=t_spans, n_thought_steps=eff_thought
+                    )
                     n_cmp = min(int(new_lp.numel()), int(old_lp.numel()))
                     if n_cmp == 0:
                         continue
@@ -854,13 +1044,16 @@ class DreamingGRPOTrainer:
 
                 self.optimizer.zero_grad(set_to_none=True)
                 total_loss.backward()
-                if self.onsp is not None and self.onsp.is_fitted:
-                    self.onsp.project_gradients(self.model)
-                nn.utils.clip_grad_norm_(self._opt_params, self.grad_clip)
-                self.optimizer.step()
-                if self.onsp is not None and self.onsp.is_fitted and before_weights is not None:
-                    self.onsp.project_parameter_deltas(self.model, before_weights)
-                updated = True
+                if self._ddp_sync_and_step(True, device):
+                    if self.onsp is not None and self.onsp.is_fitted and before_weights is not None:
+                        self.onsp.project_parameter_deltas(self.model, before_weights)
+                    updated = True
+            elif self.sync_ddp and dist.is_available() and dist.is_initialized():
+                self.optimizer.zero_grad(set_to_none=True)
+                if self._ddp_sync_and_step(False, device):
+                    if self.onsp is not None and self.onsp.is_fitted and before_weights is not None:
+                        self.onsp.project_parameter_deltas(self.model, before_weights)
+                    updated = True
 
         if not was_train:
             self.model.eval()
@@ -976,26 +1169,22 @@ class PythonREPLToolEnv:
         script = "\n".join(harness_lines)
 
         try:
-            proc = subprocess.run(
-                [sys.executable, "-I", "-c", script],
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_s,
+            rc, stdout, stderr, timed_out = _run_sandboxed_python(script, timeout_s=self.timeout_s)
+        except Exception as exc:
+            return ToolStepObservation(
+                done=False, passed=False, reward=0.0, observation=f"\n[OBS] ExecError: {exc}\n"
             )
-        except subprocess.TimeoutExpired:
+
+        if timed_out:
             return ToolStepObservation(
                 done=False,
                 passed=False,
                 reward=0.0,
                 observation="\n[OBS] TimeoutExpired: infinite loop or slow code. Optimize and retry.\n",
             )
-        except Exception as exc:
-            return ToolStepObservation(
-                done=False, passed=False, reward=0.0, observation=f"\n[OBS] ExecError: {exc}\n"
-            )
 
-        if proc.returncode != 0:
-            err_tail = (proc.stderr or "").strip().splitlines()
+        if rc != 0:
+            err_tail = (stderr or "").strip().splitlines()
             msg = err_tail[-1][:200] if err_tail else "syntax_or_runtime_error"
             return ToolStepObservation(
                 done=False,
@@ -1006,7 +1195,7 @@ class PythonREPLToolEnv:
 
         passed_n, total_n = 0, max(1, len(tests))
         err_summary = ""
-        for line in proc.stdout.splitlines():
+        for line in stdout.splitlines():
             if line.startswith("__PASS__:"):
                 p_s, t_s = line.split(":", 1)[1].strip().split("/", 1)
                 passed_n, total_n = int(p_s), max(1, int(t_s))
@@ -1038,6 +1227,7 @@ class AgenticTrace:
     passed: bool
     final_reward: float
     turn_logs: list[dict[str, Any]]
+    turn_action_spans: list[tuple[int, int]] = field(default_factory=list)
 
 
 @torch.no_grad()
@@ -1069,6 +1259,7 @@ def agentic_reason_loop(
     context_ids = list(int(t) for t in prompt_ids)
     action_positions: list[int] = []
     action_old_logps: list[float] = []
+    turn_action_spans: list[tuple[int, int]] = []
     turn_logs: list[dict[str, Any]] = []
     passed = False
     best_reward = 0.0
@@ -1096,6 +1287,8 @@ def agentic_reason_loop(
                 context_ids.append(int(tid))
                 action_positions.append(start_pos + offset_i)
                 action_old_logps.append(float(lp))
+            if toks:
+                turn_action_spans.append((start_pos, len(context_ids)))
 
             act_text = decode_fn(toks) if decode_fn is not None else " ".join(str(t) for t in toks)
             obs = env.step(act_text, meta, turn_i)
@@ -1129,6 +1322,7 @@ def agentic_reason_loop(
         passed=passed,
         final_reward=1.0 if passed else best_reward,
         turn_logs=turn_logs,
+        turn_action_spans=turn_action_spans,
     )
 
 
@@ -1273,3 +1467,178 @@ class AdaptiveCurriculumProposer:
                 lvl = self.level
             out.append(self._make_level_task(lvl, encode_fn))
         return out
+
+
+class VerifierToolEnv:
+    """Wrap any ObjectiveVerifier as a multi-turn self-correction interactive environment."""
+
+    def __init__(self, verifier: ObjectiveVerifier) -> None:
+        self.verifier = verifier
+
+    def step(self, action_text: str, meta: dict[str, Any], turn: int) -> ToolStepObservation:
+        _ = turn
+        res = self.verifier.verify(action_text, meta)
+        if res.passed:
+            return ToolStepObservation(done=True, passed=True, reward=1.0, observation="\n[OBS] VERIFIED_OK\n")
+        return ToolStepObservation(
+            done=False,
+            passed=False,
+            reward=float(res.reward),
+            observation=f"\n[OBS] VERIFY_FAIL ({res.detail}). Re-examine reasoning and retry.\n",
+        )
+
+
+def task_to_agentic_tuple(
+    task: RLVRTask,
+    *,
+    math_env: MathScratchpadToolEnv | None = None,
+    py_env: PythonREPLToolEnv | None = None,
+) -> tuple[list[int], InteractiveToolEnv, dict[str, Any]]:
+    """Map any RLVRTask to its matching multi-turn InteractiveToolEnv."""
+    t_type = str(task.meta.get("task_type", "")).lower()
+    if t_type == "python_tests" or "tests" in task.meta:
+        env: InteractiveToolEnv = py_env or PythonREPLToolEnv(timeout_s=2.0)
+    elif t_type == "math" or "expression" in task.meta or "answer" in task.meta:
+        env = math_env or MathScratchpadToolEnv()
+    else:
+        env = VerifierToolEnv(task.verifier)
+    return list(task.prompt_ids), env, dict(task.meta)
+
+
+class RLVRTaskDataset:
+    """Open-ended verifiable RLVR task dataset loaded from JSONL files or directories.
+
+    Breaks the 5-level synthetic template ceiling by supporting arbitrary math, competition
+    algebra, unit-tested Python engineering, exact-string, and regex verifiable tasks with
+    DDP rank sharding and optional level filtering.
+
+    Supported JSONL record schema:
+      - {"prompt": "...", "type": "math", "answer": 42}  (or "expression": "(7*8)-14")
+      - {"prompt": "...", "type": "python_tests", "tests": ["assert f(2)==4", ...]}
+      - {"prompt": "...", "type": "exact", "expected": "B"}  (or "answers": ["B", "(B)"])
+      - {"prompt": "...", "type": "regex", "pattern": "\\\\b42\\\\b"}
+      Optional keys: "level" (int >= 1), "mode" ("single"|"agentic"), "id" (str)
+    """
+
+    def __init__(self, records: Sequence[dict[str, Any]], *, timeout_s: float = 2.0) -> None:
+        self.records = list(records)
+        self._math_verifier = ExactMathVerifier(partial_step_reward=0.15)
+        self._py_verifier = PythonUnitTestVerifier(timeout_s=timeout_s)
+        self._str_verifier = ExactStringVerifier(case_sensitive=False)
+        self._math_env = MathScratchpadToolEnv()
+        self._py_env = PythonREPLToolEnv(timeout_s=timeout_s)
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    @property
+    def levels(self) -> list[int]:
+        return sorted({int(r.get("level", 1)) for r in self.records})
+
+    @classmethod
+    def from_paths(cls, paths: Sequence[str | Path], *, timeout_s: float = 2.0) -> RLVRTaskDataset:
+        files: list[Path] = []
+        for raw in paths:
+            p = Path(raw)
+            if p.is_dir():
+                files.extend(sorted(p.rglob("*.jsonl")))
+            elif p.is_file():
+                files.append(p)
+        records: list[dict[str, Any]] = []
+        for fp in files:
+            with fp.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    obj = json.loads(s)
+                    if isinstance(obj, dict) and str(obj.get("prompt", "")).strip():
+                        records.append(obj)
+        if not records:
+            raise ValueError(f"no valid RLVR JSONL records found in {[str(p) for p in paths]}")
+        return cls(records, timeout_s=timeout_s)
+
+    def _build_task(self, rec: dict[str, Any], encode_fn: Callable[[str], list[int]]) -> RLVRTask:
+        prompt = str(rec["prompt"])
+        raw_type = str(rec.get("type", "")).strip().lower()
+        if not raw_type:
+            if "tests" in rec:
+                raw_type = "python_tests"
+            elif "answer" in rec or "expression" in rec:
+                raw_type = "math"
+            elif "pattern" in rec:
+                raw_type = "regex"
+            else:
+                raw_type = "exact"
+
+        meta: dict[str, Any] = {
+            "task_type": raw_type,
+            "level": int(rec.get("level", 1)),
+            "mode": str(rec.get("mode", "")).strip().lower(),
+        }
+        if "id" in rec:
+            meta["id"] = str(rec["id"])
+
+        if raw_type == "math":
+            if "answer" in rec and rec["answer"] is not None:
+                meta["answer"] = float(rec["answer"])
+            if "expression" in rec:
+                meta["expression"] = str(rec["expression"])
+            verifier: ObjectiveVerifier = self._math_verifier
+        elif raw_type == "python_tests":
+            meta["tests"] = [str(t) for t in (rec.get("tests") or ())]
+            verifier = self._py_verifier
+        elif raw_type in ("exact", "regex"):
+            if "expected" in rec:
+                meta["expected"] = rec["expected"]
+            elif "answer" in rec and rec["answer"] is not None:
+                meta["expected"] = str(rec["answer"])
+            if "answers" in rec:
+                meta["answers"] = rec["answers"]
+            if "pattern" in rec:
+                meta["pattern"] = str(rec["pattern"])
+            verifier = self._str_verifier
+        else:
+            raise ValueError(f"unsupported RLVR task type {raw_type!r}")
+
+        return RLVRTask(
+            prompt_ids=encode_fn(prompt),
+            verifier=verifier,
+            meta=meta,
+            prompt_text=prompt,
+        )
+
+    def sample_batch(
+        self,
+        batch_size: int,
+        encode_fn: Callable[[str], list[int]],
+        *,
+        rng: random.Random | None = None,
+        seed: int | None = None,
+        rank: int = 0,
+        world_size: int = 1,
+        max_level: int | None = None,
+    ) -> list[RLVRTask]:
+        pool = (
+            [r for r in self.records if int(r.get("level", 1)) <= int(max_level)]
+            if max_level is not None
+            else self.records
+        )
+        if not pool:
+            pool = self.records
+        ws = max(1, int(world_size))
+        rk = max(0, int(rank)) % ws
+        shard = pool[rk::ws] if len(pool) >= ws else pool
+        rgen = rng if rng is not None else (random.Random(int(seed)) if seed is not None else random.Random())
+        chosen = [shard[rgen.randrange(len(shard))] for _ in range(max(1, int(batch_size)))]
+        return [self._build_task(rec, encode_fn) for rec in chosen]
+
+    def to_agentic_batch(
+        self, tasks: Sequence[RLVRTask]
+    ) -> list[tuple[list[int], InteractiveToolEnv, dict[str, Any]]]:
+        return [task_to_agentic_tuple(t, math_env=self._math_env, py_env=self._py_env) for t in tasks]
+
+
+def load_rlvr_tasks_from_jsonl(paths: Sequence[str | Path], *, timeout_s: float = 2.0) -> RLVRTaskDataset:
+    """Convenience loader returning an open-ended RLVRTaskDataset from JSONL files or folders."""
+    return RLVRTaskDataset.from_paths(paths, timeout_s=timeout_s)

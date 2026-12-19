@@ -151,8 +151,9 @@ class GatedDeltaNetLayer(nn.Module):
         self,
         qkv: torch.Tensor,
         conv_state: torch.Tensor | None,
+        doc_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Causal depthwise Conv1d with exact O(1) ring-buffer streaming state."""
+        """Causal depthwise Conv1d with exact O(1) ring-buffer streaming state and <BOS> doc isolation."""
         if self.qkv_conv is None:
             return qkv, None
         bsz, seq_len, channels = qkv.shape
@@ -163,13 +164,38 @@ class GatedDeltaNetLayer(nn.Module):
         else:
             pad = torch.zeros((bsz, channels, k - 1), device=u.device, dtype=u.dtype)
             u_cat = torch.cat([pad, u], dim=-1)
-        conv_out = F.conv1d(
-            u_cat,
-            self.qkv_conv.weight.to(u.dtype),
-            self.qkv_conv.bias.to(u.dtype) if self.qkv_conv.bias is not None else None,
-            groups=channels,
+        w = self.qkv_conv.weight.to(u.dtype)
+        b = self.qkv_conv.bias.to(u.dtype) if self.qkv_conv.bias is not None else None
+
+        has_doc_boundary = (
+            doc_ids is not None
+            and seq_len > 1
+            and k > 1
+            and bool((doc_ids[:, 1:] != doc_ids[:, :-1]).any())
         )
-        new_conv_state = u_cat[:, :, -(k - 1) :].detach()
+        if not has_doc_boundary:
+            conv_out = F.conv1d(u_cat, w, b, groups=channels)
+            new_conv_state = u_cat[:, :, -(k - 1) :].detach()
+            return conv_out.transpose(1, 2), new_conv_state
+
+        # Packed multi-document fast tap sum: strictly zero out taps crossing any <BOS> boundary!
+        assert doc_ids is not None
+        conv_out = u * w[:, 0, k - 1].view(1, channels, 1)
+        for d in range(1, k):
+            tap = u_cat[:, :, (k - 1 - d) : (k - 1 - d) + seq_len]
+            w_d = w[:, 0, k - 1 - d].view(1, channels, 1)
+            same = torch.zeros((bsz, seq_len), device=u.device, dtype=u.dtype)
+            if seq_len > d:
+                same[:, d:] = (doc_ids[:, d:] == doc_ids[:, :-d]).to(u.dtype)
+            if conv_state is not None:
+                lim = min(d, seq_len)
+                same[:, :lim] = (doc_ids[:, :lim] == doc_ids[:, :1]).to(u.dtype)
+            conv_out = conv_out + tap * same.unsqueeze(1) * w_d
+        if b is not None:
+            conv_out = conv_out + b.view(1, channels, 1)
+        doc_cat = torch.cat([doc_ids[:, :1].expand(bsz, k - 1), doc_ids], dim=1)
+        tail_same = (doc_cat[:, -(k - 1) :] == doc_ids[:, -1:]).to(u.dtype).unsqueeze(1)
+        new_conv_state = (u_cat[:, :, -(k - 1) :] * tail_same).detach()
         return conv_out.transpose(1, 2), new_conv_state
 
     def _project_qkv_gates(
@@ -177,10 +203,11 @@ class GatedDeltaNetLayer(nn.Module):
         x: torch.Tensor,
         affect: torch.Tensor | None,
         conv_state: torch.Tensor | None = None,
+        doc_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         bsz, seq_len, _ = x.shape
         qkv_raw = self.qkv_proj(x)
-        qkv_conv, new_conv_state = self._apply_short_conv(qkv_raw, conv_state)
+        qkv_conv, new_conv_state = self._apply_short_conv(qkv_raw, conv_state, doc_ids=doc_ids)
         q_raw, k_raw, v_raw = torch.split(qkv_conv, self.inner_dim, dim=-1)
 
         q = F.silu(q_raw).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
@@ -396,7 +423,7 @@ class GatedDeltaNetLayer(nn.Module):
 
         with autocast_disabled(x.device):
             q, k, v, log_alpha, beta, out_gate, new_conv_state = self._project_qkv_gates(
-                x, affect, conv_state=conv_in
+                x, affect, conv_state=conv_in, doc_ids=doc_ids
             )
             if seq_len <= 4:
                 o_f, s_next, surprise = self._recurrent_step(

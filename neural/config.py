@@ -89,6 +89,7 @@ class NeuralBrainConfig:
     sparse_attn_block_size: int = 0  # >0 (e.g. 64) => sub-quadratic Top-K block-sparse attention on global layers
     sparse_attn_top_k: int = 8  # Historical summary blocks attended alongside sink + local window
     sparse_attn_learned_compress: bool = False  # True => Learned NSA++ per-head salience block compression
+    sparse_attn_sub_tile: int = 0  # >0 => fine-grained causal query sub-tile size (0 defaults to block_size)
     latent_recur_steps: int = 0  # >0 (e.g. 4..8) => Universal adaptive-halting latent recurrent reasoning core
     latent_recur_mixer: bool = False  # True => Full-block input-injected causal attention + SwiGLU recurrence
     latent_core_layer_idx: int = -1  # <0 => auto (n_layers // 2) - 1; pinned automatically across depth growth
@@ -97,14 +98,17 @@ class NeuralBrainConfig:
     enable_value_head: bool = False  # True => Native PRM Process Value Head V(h_t) in (0, 1) for search & RLVR
     enable_thought_proj: bool = False  # True => Continuous latent <MEM> thought projector (Coconut-style superposition)
     semantic_head_dim: int = 0  # >0 (e.g. 256) => native isotropic contrastive semantic projection head
+    unified_semantic_routing: bool = False  # True => route micro-experts in isotropic SemanticHead space
     moe_num_experts: int = 0  # >0 (e.g. 8) => DeepSeek-style Shared + Top-K Routed Sparse MoE FFN
     moe_top_k: int = 2
     moe_expert_hidden: int = 0  # 0 => auto-derived from ffn_hidden
     moe_aux_loss_weight: float = 0.01
+    moe_aux_free_balance: bool = False  # True => DeepSeek-V3 style auxiliary-loss-free dynamic router bias balancing
     context_dropout_prob: float = 0.0  # >0 => hard-evict attention KV mid-sequence to wake up live fast weights
     soul_bus_dim: int = 0  # >0 => Generation-Invariant Canonical Soul Bus (GICSB v2) zero-text cross-gen ABI
     soul_bus_slots: int = 4  # Canonical relative-depth bus slots distributed across the network
     soul_bus_layer_indices: tuple[int, ...] | list[int] | None = None  # Pinned layer indices across depth growth
+    soul_bus_memory: bool = False  # True => portable Delta-Rule bus_live_S state inside CanonicalSoulBusSlot
 
     def __post_init__(self) -> None:
         if self.vocab_size < BASE_VOCAB_SIZE:
@@ -131,6 +135,8 @@ class NeuralBrainConfig:
             raise ValueError(f"delta_chunk_size must be a power of 2 >= 2, got {self.delta_chunk_size}")
         if self.sparse_attn_block_size < 0:
             raise ValueError("sparse_attn_block_size must be >= 0")
+        if self.sparse_attn_sub_tile < 0:
+            raise ValueError("sparse_attn_sub_tile must be >= 0")
         if self.latent_recur_steps < 0:
             raise ValueError("latent_recur_steps must be >= 0")
         if self.moe_num_experts < 0:
@@ -569,5 +575,126 @@ PRESETS: dict[str, dict[str, Any]] = {
         "memory_dim": 64,
         "memory_hidden": 128,
         "memory_chunk_size": 16,
+    },
+    # Adhara2.5-1B Dense Frontier (~1.1B params, 65K vocab, 24L 7:1 DeltaNet + NSA++, GICSB v2 bus + memory)
+    "adhara25_1b": {
+        "arch_version": "adhara2.5",
+        "vocab_size": 65536,
+        "d_model": 1792,
+        "n_heads": 14,
+        "n_kv_heads": 2,
+        "n_layers": 24,
+        "ffn_mult": 2.8,
+        "max_seq_len": 32768,
+        "rope_theta": 1000000.0,
+        "local_window_size": 1024,
+        "linear_attn_ratio": 7,
+        "delta_n_heads": 14,
+        "delta_head_dim": 128,
+        "delta_chunk_size": 64,
+        "delta_conv_kernel": 4,
+        "sparse_attn_block_size": 64,
+        "sparse_attn_top_k": 16,
+        "sparse_attn_learned_compress": True,
+        "sparse_attn_sub_tile": 64,
+        "latent_recur_steps": 4,
+        "latent_recur_mixer": True,
+        "latent_ponder_weight": 0.01,
+        "enable_value_head": True,
+        "enable_thought_proj": True,
+        "semantic_head_dim": 256,
+        "unified_semantic_routing": True,
+        "context_dropout_prob": 0.25,
+        "soul_bus_dim": 256,
+        "soul_bus_slots": 4,
+        "soul_bus_memory": True,
+        "affect_dim": 0,
+        "memory_dim": 512,
+        "memory_hidden": 1024,
+        "memory_chunk_size": 64,
+    },
+    # Adhara2.5-3B-A0.85B Sparse MoE (65K vocab, 28L 7:1, 16 routed experts Top-2, aux-loss-free balancing)
+    "adhara25_3b_moe": {
+        "arch_version": "adhara2.5",
+        "vocab_size": 65536,
+        "d_model": 1536,
+        "n_heads": 16,
+        "n_kv_heads": 4,
+        "n_layers": 28,
+        "ffn_mult": 2.667,
+        "max_seq_len": 65536,
+        "rope_theta": 2000000.0,
+        "local_window_size": 1024,
+        "linear_attn_ratio": 7,
+        "delta_n_heads": 16,
+        "delta_head_dim": 96,
+        "delta_chunk_size": 64,
+        "delta_conv_kernel": 4,
+        "sparse_attn_block_size": 64,
+        "sparse_attn_top_k": 16,
+        "sparse_attn_learned_compress": True,
+        "sparse_attn_sub_tile": 64,
+        "latent_recur_steps": 6,
+        "latent_recur_mixer": True,
+        "latent_ponder_weight": 0.01,
+        "enable_value_head": True,
+        "enable_thought_proj": True,
+        "semantic_head_dim": 256,
+        "unified_semantic_routing": True,
+        "moe_num_experts": 16,
+        "moe_top_k": 2,
+        "moe_expert_hidden": 1024,
+        "moe_aux_loss_weight": 0.001,
+        "moe_aux_free_balance": True,
+        "context_dropout_prob": 0.25,
+        "soul_bus_dim": 256,
+        "soul_bus_slots": 4,
+        "soul_bus_memory": True,
+        "affect_dim": 0,
+        "memory_dim": 512,
+        "memory_hidden": 1024,
+        "memory_chunk_size": 64,
+    },
+    # Adhara2.5-7B-A1.6B Frontier Sparse MoE (131K vocab, 32L 7:1, 32 routed experts Top-2, 512D Soul Bus)
+    "adhara25_7b_moe": {
+        "arch_version": "adhara2.5",
+        "vocab_size": 131072,
+        "d_model": 2048,
+        "n_heads": 16,
+        "n_kv_heads": 4,
+        "n_layers": 32,
+        "ffn_mult": 2.667,
+        "max_seq_len": 131072,
+        "rope_theta": 5000000.0,
+        "local_window_size": 2048,
+        "linear_attn_ratio": 7,
+        "delta_n_heads": 16,
+        "delta_head_dim": 128,
+        "delta_chunk_size": 64,
+        "delta_conv_kernel": 4,
+        "sparse_attn_block_size": 64,
+        "sparse_attn_top_k": 24,
+        "sparse_attn_learned_compress": True,
+        "sparse_attn_sub_tile": 64,
+        "latent_recur_steps": 8,
+        "latent_recur_mixer": True,
+        "latent_ponder_weight": 0.01,
+        "enable_value_head": True,
+        "enable_thought_proj": True,
+        "semantic_head_dim": 512,
+        "unified_semantic_routing": True,
+        "moe_num_experts": 32,
+        "moe_top_k": 2,
+        "moe_expert_hidden": 1024,
+        "moe_aux_loss_weight": 0.001,
+        "moe_aux_free_balance": True,
+        "context_dropout_prob": 0.25,
+        "soul_bus_dim": 512,
+        "soul_bus_slots": 4,
+        "soul_bus_memory": True,
+        "affect_dim": 0,
+        "memory_dim": 640,
+        "memory_hidden": 1280,
+        "memory_chunk_size": 64,
     },
 }

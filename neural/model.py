@@ -152,6 +152,7 @@ class CausalSelfAttention(nn.Module):
         self.sparse_block_size = int(config.sparse_attn_block_size) if self.is_global else 0
         self.sparse_top_k = int(config.sparse_attn_top_k)
         self.sparse_local_window = int(config.local_window_size) if int(config.local_window_size) > 0 else 512
+        self.sparse_sub_tile = int(getattr(config, "sparse_attn_sub_tile", 0))
         self.dropout = float(config.dropout)
 
         # Packed QKV projection: [Q (q_dim), K (kv_dim), V (kv_dim)].
@@ -213,6 +214,7 @@ class CausalSelfAttention(nn.Module):
                 doc_ids=doc_ids if kv_cache is None else None,
                 q_offset=q_offset,
                 block_scorer=self.block_scorer,
+                sub_tile=self.sparse_sub_tile,
             )
             out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
             return self.o_proj(out), present_kv
@@ -298,6 +300,7 @@ class SwiGLUMicroExpert(nn.Module):
         label: str = "",
         created_at: float | None = None,
         frozen: bool = False,
+        routing_dim: int | None = None,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -310,6 +313,9 @@ class SwiGLUMicroExpert(nn.Module):
         self.gate = nn.Linear(self.d_model, self.rank, bias=False)
         self.up = nn.Linear(self.rank, self.d_model, bias=False)
         self.register_buffer("centroid", torch.zeros(self.d_model, dtype=torch.float32))
+        self.routing_dim: int = (
+            max(1, min(self.d_model, int(routing_dim))) if routing_dim is not None else self.d_model
+        )
 
         nn.init.normal_(self.down.weight, std=0.02)
         nn.init.normal_(self.gate.weight, std=0.02)
@@ -325,21 +331,24 @@ class SwiGLUMicroExpert(nn.Module):
     @torch.no_grad()
     def set_centroid(self, vector: torch.Tensor) -> None:
         vec = vector.detach().to(device=self.centroid.device, dtype=torch.float32).reshape(-1)
-        if vec.numel() != self.d_model:
-            raise ValueError(f"centroid must have {self.d_model} elements, got {vec.numel()}")
+        if vec.numel() > self.d_model or vec.numel() == 0:
+            raise ValueError(f"centroid must have 1..{self.d_model} elements, got {vec.numel()}")
         norm = float(vec.norm().item())
+        self.centroid.zero_()
+        self.routing_dim = int(vec.numel())
         if norm > 1e-6:
-            self.centroid.copy_(vec / norm)
-        else:
-            self.centroid.zero_()
+            self.centroid[: self.routing_dim].copy_(vec / norm)
 
     def export_spec(self) -> dict[str, Any]:
-        return {
+        spec: dict[str, Any] = {
             "rank": self.rank,
             "label": self.label,
             "created_at": self.created_at,
             "frozen": self.frozen,
         }
+        if int(getattr(self, "routing_dim", self.d_model)) != self.d_model:
+            spec["routing_dim"] = int(self.routing_dim)
+        return spec
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.up(F.silu(self.down(x)) * self.gate(x))
@@ -372,6 +381,7 @@ class SwiGLU(nn.Module):
         freeze_existing: bool = True,
         created_at: float | None = None,
         frozen: bool = False,
+        routing_dim: int | None = None,
     ) -> SwiGLUMicroExpert:
         if freeze_existing:
             for existing in self.micro_experts:
@@ -385,6 +395,7 @@ class SwiGLU(nn.Module):
             label=label,
             created_at=created_at,
             frozen=frozen,
+            routing_dim=routing_dim,
         ).to(device=dev, dtype=dt)
         expert.centroid = expert.centroid.to(device=dev, dtype=torch.float32)
         if centroid is not None:
@@ -396,17 +407,16 @@ class SwiGLU(nn.Module):
         return sum(p.numel() for exp in self.micro_experts for p in exp.parameters())
 
     @staticmethod
-    def _causal_prefix_query(
+    def _causal_prefix_mean(
         x: torch.Tensor,
         *,
         prefix_state: tuple[torch.Tensor, int] | None = None,
         doc_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, int]]:
-        """Compute strictly causal unit-normalized prefix mean queries (B, T, D)."""
+        """Compute strictly causal prefix mean (B, T, D) in FP32 without normalizing."""
         bsz, seq_len, _ = x.shape
         x_f = x.float()
         if doc_ids is not None and prefix_state is None and seq_len > 1:
-            # Segment-wise causal cumulative mean inside each <BOS>-delimited document
             if bool((doc_ids[:, -1] != doc_ids[:, 0]).any()):
                 q_rows: list[torch.Tensor] = []
                 last_sums: list[torch.Tensor] = []
@@ -425,13 +435,12 @@ class SwiGLU(nn.Module):
                             1, end - start + 1, device=x.device, dtype=torch.float32
                         ).unsqueeze(-1)
                         seg_sum = seg.cumsum(dim=0)
-                        q_b[start:end] = F.normalize(seg_sum / seg_steps, p=2.0, dim=-1, eps=1e-6)
+                        q_b[start:end] = seg_sum / seg_steps
                         if end == seq_len:
                             last_sums.append(seg_sum[-1:])
                         start = end
                     q_rows.append(q_b)
-                q_norm = torch.stack(q_rows, dim=0)
-                return q_norm, (torch.stack(last_sums, dim=0).detach(), seq_len)
+                return torch.stack(q_rows, dim=0), (torch.stack(last_sums, dim=0).detach(), seq_len)
 
         if prefix_state is not None:
             prev_sum, prev_cnt = prefix_state
@@ -445,8 +454,59 @@ class SwiGLU(nn.Module):
             steps = torch.arange(1, seq_len + 1, device=x.device, dtype=torch.float32).view(1, seq_len, 1)
             new_cnt = seq_len
 
-        q_norm = F.normalize(running_sum / steps, p=2.0, dim=-1, eps=1e-6)
-        return q_norm, (running_sum[:, -1:, :].detach(), new_cnt)
+        return running_sum / steps, (running_sum[:, -1:, :].detach(), new_cnt)
+
+    @staticmethod
+    def _causal_prefix_query(
+        x: torch.Tensor,
+        *,
+        prefix_state: tuple[torch.Tensor, int] | None = None,
+        doc_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, int]]:
+        """Compute strictly causal unit-normalized prefix mean queries (B, T, D)."""
+        mean_h, new_prefix = SwiGLU._causal_prefix_mean(x, prefix_state=prefix_state, doc_ids=doc_ids)
+        return F.normalize(mean_h, p=2.0, dim=-1, eps=1e-6), new_prefix
+
+    @staticmethod
+    def _compute_expert_gates(
+        x: torch.Tensor,
+        experts: nn.ModuleList,
+        *,
+        prefix_state: tuple[torch.Tensor, int] | None = None,
+        doc_ids: torch.Tensor | None = None,
+        semantic_head: SemanticHead | None = None,
+        out_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, int]]:
+        """Compute strictly causal non-competing per-expert gates in hidden or isotropic SemanticHead space."""
+        mean_h, new_prefix = SwiGLU._causal_prefix_mean(x, prefix_state=prefix_state, doc_ids=doc_ids)
+        q_hid = F.normalize(mean_h, p=2.0, dim=-1, eps=1e-6)
+        r_dims = [int(getattr(exp, "routing_dim", exp.d_model)) for exp in experts]
+        sem_dim = int(semantic_head.out_dim) if semantic_head is not None else -1
+        use_sem = semantic_head is not None and any(rd == sem_dim for rd in r_dims)
+        q_sem = semantic_head(mean_h) if use_sem else None
+
+        centroids = torch.stack([exp.centroid.float() for exp in experts], dim=0)  # (E, d_model)
+        c_norms = centroids.norm(dim=-1)  # (E,)
+        if not use_sem and all(rd == int(x.shape[-1]) for rd in r_dims):
+            sims = torch.matmul(q_hid, centroids.transpose(0, 1))
+        else:
+            sim_cols: list[torch.Tensor] = []
+            for idx_e, rd in enumerate(r_dims):
+                if q_sem is not None and rd == sem_dim:
+                    sim_cols.append(torch.matmul(q_sem, centroids[idx_e, :sem_dim]))
+                elif rd == int(x.shape[-1]):
+                    sim_cols.append(torch.matmul(q_hid, centroids[idx_e]))
+                else:
+                    q_sub = F.normalize(mean_h[..., :rd], p=2.0, dim=-1, eps=1e-6)
+                    sim_cols.append(torch.matmul(q_sub, centroids[idx_e, :rd]))
+            sims = torch.stack(sim_cols, dim=-1)
+
+        uninit = c_norms <= 1e-6
+        gates = torch.sigmoid(6.0 * (sims - 0.25))
+        gates = torch.where(sims > 0.0, gates, torch.zeros_like(gates))
+        if bool(uninit.any()):
+            gates = torch.where(uninit.view(1, 1, -1), torch.full_like(gates, 0.5), gates)
+        return gates.to(dtype=out_dtype), new_prefix
 
     def forward(
         self,
@@ -455,27 +515,21 @@ class SwiGLU(nn.Module):
         prefix_state: tuple[torch.Tensor, int] | None = None,
         doc_ids: torch.Tensor | None = None,
         return_prefix: bool = False,
+        semantic_head: SemanticHead | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, int] | None]:
         base = self.w2(F.silu(self.w1(x)) * self.w3(x))
         n_exp = len(self.micro_experts)
         if n_exp == 0:
             return (base, None) if return_prefix else base
 
-        # Strictly causal prefix-mean query + independent non-competing per-expert residual gates:
-        # (1) zero future-token leakage and exact prefill/KV-cache decode equivalence;
-        # (2) no cross-expert softmax dilution or Top-K eviction -> exact 0.0 birth invariance
-        #     even when previously grown experts are already trained.
-        q_norm, new_prefix = self._causal_prefix_query(x, prefix_state=prefix_state, doc_ids=doc_ids)
-        centroids = torch.stack([exp.centroid.float() for exp in self.micro_experts], dim=0)  # (E, d_model)
-        c_norms = centroids.norm(dim=-1)  # (E,)
-        sims = torch.matmul(q_norm, centroids.transpose(0, 1))  # (B, T, E)
-        uninit = c_norms <= 1e-6
-        gates = torch.sigmoid(6.0 * (sims - 0.25))
-        gates = torch.where(sims > 0.0, gates, torch.zeros_like(gates))
-        if bool(uninit.any()):
-            gates = torch.where(uninit.view(1, 1, -1), torch.full_like(gates, 0.5), gates)
-        gates = gates.to(dtype=base.dtype)
-
+        gates, new_prefix = self._compute_expert_gates(
+            x,
+            self.micro_experts,
+            prefix_state=prefix_state,
+            doc_ids=doc_ids,
+            semantic_head=semantic_head,
+            out_dtype=base.dtype,
+        )
         delta = _fused_micro_experts_forward(x, self.micro_experts, gates)
         out = base + delta
         return (out, new_prefix) if return_prefix else out
@@ -544,7 +598,11 @@ class AdharaBlock(nn.Module):
         bus_slot_id = config.soul_bus_slot_map().get(self.layer_idx)
         if bus_slot_id is not None and int(config.soul_bus_dim) > 0:
             self.soul_bus: CanonicalSoulBusSlot | None = CanonicalSoulBusSlot(
-                bus_slot_id, config.d_model, int(config.soul_bus_dim), eps=config.norm_eps
+                bus_slot_id,
+                config.d_model,
+                int(config.soul_bus_dim),
+                eps=config.norm_eps,
+                enable_bus_memory=bool(getattr(config, "soul_bus_memory", False)),
             )
         else:
             self.soul_bus = None
@@ -596,13 +654,18 @@ class AdharaBlock(nn.Module):
         ffn_prefix: tuple[torch.Tensor, int] | None = None,
         doc_ids: torch.Tensor | None = None,
         return_prefix: bool = False,
+        semantic_head: SemanticHead | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, int] | None]:
         x = x + mem_out
         h3 = self._modulate(self.norm3(x), shift, scale)
         if return_prefix:
-            ffn_out, new_ffn_prefix = self.ffn(h3, prefix_state=ffn_prefix, doc_ids=doc_ids, return_prefix=True)
+            ffn_out, new_ffn_prefix = self.ffn(
+                h3, prefix_state=ffn_prefix, doc_ids=doc_ids, return_prefix=True, semantic_head=semantic_head
+            )
             return x + ffn_out, new_ffn_prefix
-        return x + self.ffn(h3, prefix_state=ffn_prefix, doc_ids=doc_ids, return_prefix=False)
+        return x + self.ffn(
+            h3, prefix_state=ffn_prefix, doc_ids=doc_ids, return_prefix=False, semantic_head=semantic_head
+        )
 
     def _apply_soul_bus(
         self,
@@ -612,6 +675,7 @@ class AdharaBlock(nn.Module):
         doc_ids: torch.Tensor | None = None,
         bus_perturbation: torch.Tensor | None = None,
         bus_capture_out: dict[int, torch.Tensor] | None = None,
+        use_bus_memory: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, int] | None]:
         if self.soul_bus is None:
             return x, None
@@ -622,6 +686,7 @@ class AdharaBlock(nn.Module):
             doc_ids=doc_ids,
             bus_perturbation=bus_perturbation,
             return_bus=want_bus,
+            use_bus_memory=use_bus_memory,
         )
         if want_bus and z is not None:
             bus_capture_out[self.soul_bus.slot_id] = z
@@ -643,6 +708,8 @@ class AdharaBlock(nn.Module):
         doc_ids: torch.Tensor | None = None,
         bus_perturbation: torch.Tensor | None = None,
         bus_capture_out: dict[int, torch.Tensor] | None = None,
+        use_bus_memory: bool = False,
+        semantic_head: SemanticHead | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[Any, ...]]:
         if self.is_linear:
             assert isinstance(self.memory, GatedDeltaNetLayer)
@@ -669,7 +736,14 @@ class AdharaBlock(nn.Module):
                 doc_ids=doc_ids,
             )
             x, new_ffn_prefix = self._memory_residual(
-                x, mem_out, shift3, scale3, ffn_prefix=ffn_prefix, doc_ids=doc_ids, return_prefix=True
+                x,
+                mem_out,
+                shift3,
+                scale3,
+                ffn_prefix=ffn_prefix,
+                doc_ids=doc_ids,
+                return_prefix=True,
+                semantic_head=semantic_head,
             )
             x, new_bus_prefix = self._apply_soul_bus(
                 x,
@@ -677,6 +751,7 @@ class AdharaBlock(nn.Module):
                 doc_ids=doc_ids,
                 bus_perturbation=bus_perturbation,
                 bus_capture_out=bus_capture_out,
+                use_bus_memory=use_bus_memory,
             )
             new_seen = prev_seen + int(x.shape[1])
             if new_bus_prefix is not None:
@@ -697,7 +772,14 @@ class AdharaBlock(nn.Module):
                 h1, cos, sin, kv_cache=attn_kv, attn_mask=attn_mask, doc_ids=doc_ids
             )
             x, new_ffn_prefix = self._memory_residual(
-                x, attn_out, shift3, scale3, ffn_prefix=ffn_prefix, doc_ids=doc_ids, return_prefix=True
+                x,
+                attn_out,
+                shift3,
+                scale3,
+                ffn_prefix=ffn_prefix,
+                doc_ids=doc_ids,
+                return_prefix=True,
+                semantic_head=semantic_head,
             )
             x, new_bus_prefix = self._apply_soul_bus(
                 x,
@@ -705,6 +787,7 @@ class AdharaBlock(nn.Module):
                 doc_ids=doc_ids,
                 bus_perturbation=bus_perturbation,
                 bus_capture_out=bus_capture_out,
+                use_bus_memory=use_bus_memory,
             )
             zero_surp = torch.zeros((), device=x.device, dtype=torch.float32)
             if new_bus_prefix is not None:
@@ -733,7 +816,14 @@ class AdharaBlock(nn.Module):
             return_prefix=True,
         )
         x, new_ffn_prefix = self._memory_residual(
-            x, mem_out, shift3, scale3, ffn_prefix=ffn_prefix, doc_ids=doc_ids, return_prefix=True
+            x,
+            mem_out,
+            shift3,
+            scale3,
+            ffn_prefix=ffn_prefix,
+            doc_ids=doc_ids,
+            return_prefix=True,
+            semantic_head=semantic_head,
         )
         x, new_bus_prefix = self._apply_soul_bus(
             x,
@@ -741,6 +831,7 @@ class AdharaBlock(nn.Module):
             doc_ids=doc_ids,
             bus_perturbation=bus_perturbation,
             bus_capture_out=bus_capture_out,
+            use_bus_memory=use_bus_memory,
         )
         if new_bus_prefix is not None:
             full_kv = (present_kv[0], present_kv[1], new_ffn_prefix, new_mem_prefix, new_bus_prefix)
@@ -1065,17 +1156,84 @@ class AdharaNeuralBrain(nn.Module):
         logits_tail: int = 0,
         capture_bus: bool = False,
         bus_perturbations: dict[int, torch.Tensor] | None = None,
+        use_bus_memory: bool = False,
         latent_steps: int | None = None,
         latent_min_steps: int = 1,
+        context_dropout_split: int | None = None,
+        contrastive_views: tuple[torch.Tensor, torch.Tensor] | None = None,
+        contrastive_weight: float = 0.0,
+        coconut_thought_steps: int = 0,
+        coconut_suffix_ids: torch.Tensor | None = None,
+        coconut_suffix_targets: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         """Run the model (discrete ``input_ids`` or continuous ``inputs_embeds``) or a recall episode.
 
-        Supports arbitrary test-time depth scaling via ``latent_steps`` / ``latent_min_steps``,
-        native process-value estimation via ``return_values``, and continuous latent thought steps
-        via ``inputs_embeds``.
+        Supports FSDP/DDP-safe unified dispatch for ``context_dropout_split``, ``contrastive_views``,
+        and Stage-2 Coconut ``coconut_suffix_ids``/``coconut_suffix_targets``, arbitrary test-time
+        depth scaling via ``latent_steps`` / ``latent_min_steps``, native process-value estimation
+        via ``return_values``, portable GICSB bus memory via ``use_bus_memory``, and continuous
+        latent thought steps via ``inputs_embeds``.
         """
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("specify exactly one of input_ids or inputs_embeds")
+        if coconut_suffix_ids is not None or coconut_suffix_targets is not None:
+            if input_ids is None:
+                raise ValueError("coconut suffix training requires discrete prompt input_ids")
+            pref = self.forward_with_continuous_thought(
+                input_ids,
+                n_thought_steps=int(coconut_thought_steps),
+                affect=affect,
+                use_live_memory=use_live_memory,
+                latent_steps=latent_steps,
+                latent_min_steps=latent_min_steps,
+            )
+            first_logit = pref["logits"][:, -1:, :]
+            if coconut_suffix_ids is not None and coconut_suffix_ids.shape[1] > 0:
+                rest = self.forward(
+                    coconut_suffix_ids,
+                    affect=affect,
+                    use_live_memory=use_live_memory,
+                    past_kv=pref["present_kv"],
+                    isolate_documents=False,
+                    latent_steps=latent_steps,
+                    latent_min_steps=latent_min_steps,
+                )
+                logits = torch.cat([first_logit, rest["logits"]], dim=1)
+                surp = rest["memory_surprise"]
+            else:
+                logits = first_logit
+                surp = pref["memory_surprise"]
+            loss = None
+            if coconut_suffix_targets is not None:
+                tgt = coconut_suffix_targets[:, : logits.shape[1]]
+                loss = F.cross_entropy(
+                    logits.float().reshape(-1, logits.shape[-1]),
+                    tgt.reshape(-1),
+                    ignore_index=PAD_ID,
+                )
+            return {
+                "logits": logits,
+                "loss": loss,
+                "memory_surprise": surp,
+                "thought_steps": int(coconut_thought_steps),
+            }
+        if context_dropout_split is not None and input_ids is not None and targets is not None:
+            out = self.forward_context_dropout(
+                input_ids,
+                affect=affect,
+                targets=targets,
+                split_idx=int(context_dropout_split),
+            )
+            if (
+                contrastive_views is not None
+                and float(contrastive_weight) > 0.0
+                and self.semantic_head is not None
+                and out.get("loss") is not None
+            ):
+                c_loss = self.contrastive_loss(contrastive_views[0], contrastive_views[1])
+                out["loss"] = out["loss"] + float(contrastive_weight) * c_loss
+                out["contrastive_loss"] = c_loss.detach()
+            return out
         if recall_writes is not None:
             if input_ids is None or use_live_memory or past_kv is not None or targets is not None:
                 raise ValueError(
@@ -1158,6 +1316,12 @@ class AdharaNeuralBrain(nn.Module):
             if isinstance(extra_kv, tuple) and len(extra_kv) == 2 and extra_kv[0] == "latent_core":
                 latent_past_kv = extra_kv[1]
         bus_states: dict[int, torch.Tensor] | None = {} if capture_bus else None
+        routing_sem_head = (
+            self.semantic_head
+            if (bool(getattr(self.config, "unified_semantic_routing", False)) and self.semantic_head is not None)
+            else None
+        )
+        eff_bus_mem = bool(use_bus_memory) or (bool(use_live_memory) and bool(getattr(self.config, "soul_bus_memory", False)))
 
         for idx, block in enumerate(self.blocks):
             layer_past = past_kv[idx] if (past_kv is not None and idx < len(past_kv)) else None
@@ -1183,6 +1347,8 @@ class AdharaNeuralBrain(nn.Module):
                         kv_cache=None,
                         attn_mask=attn_mask,
                         doc_ids=doc_ids,
+                        use_bus_memory=eff_bus_mem,
+                        semantic_head=routing_sem_head,
                     )
                     return h_out, surp_out
 
@@ -1201,6 +1367,8 @@ class AdharaNeuralBrain(nn.Module):
                     doc_ids=doc_ids,
                     bus_perturbation=b_pert,
                     bus_capture_out=bus_states,
+                    use_bus_memory=eff_bus_mem,
+                    semantic_head=routing_sem_head,
                 )
                 present_kv.append(kv)
                 surprises.append(surp)
@@ -1298,6 +1466,15 @@ class AdharaNeuralBrain(nn.Module):
             out["process_value_logits"] = v_logits
         if return_hidden:
             out["hidden"] = h_final
+        if (
+            contrastive_views is not None
+            and float(contrastive_weight) > 0.0
+            and self.semantic_head is not None
+            and out.get("loss") is not None
+        ):
+            c_loss = self.contrastive_loss(contrastive_views[0], contrastive_views[1])
+            out["loss"] = out["loss"] + float(contrastive_weight) * c_loss
+            out["contrastive_loss"] = c_loss.detach()
         return out
 
     def project_thought(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -2472,12 +2649,18 @@ class AdharaNeuralBrain(nn.Module):
 
         added = 0
         added_params = 0
+        routing_dim = (
+            int(self.semantic_head.out_dim)
+            if (bool(getattr(self.config, "unified_semantic_routing", False)) and self.semantic_head is not None)
+            else None
+        )
         for idx in target_layers:
             exp = self.blocks[idx].ffn.spawn_micro_expert(
                 rank=rank,
                 label=label,
                 centroid=centroid,
                 freeze_existing=freeze_existing,
+                routing_dim=routing_dim,
             )
             added += 1
             added_params += sum(p.numel() for p in exp.parameters())
@@ -2561,7 +2744,10 @@ class AdharaNeuralBrain(nn.Module):
             surp = float(surprise_override) if surprise_override is not None else nll
             hidden = out["hidden"][0].float()
             pooled = hidden[1:].mean(dim=0) if hidden.shape[0] > 1 else hidden.mean(dim=0)
-            q_vec = F.normalize(pooled, p=2.0, dim=0, eps=1e-6).detach().cpu()
+            if bool(getattr(self.config, "unified_semantic_routing", False)) and self.semantic_head is not None:
+                q_vec = self.semantic_head(pooled.unsqueeze(0)).squeeze(0).detach().cpu()
+            else:
+                q_vec = F.normalize(pooled, p=2.0, dim=0, eps=1e-6).detach().cpu()
 
             rep_experts = self.blocks[-1].ffn.micro_experts
             existing_centroids = [exp.centroid.detach().cpu() for exp in rep_experts]
@@ -2665,6 +2851,53 @@ class AdharaNeuralBrain(nn.Module):
             "soul_bus_experts_total": summary["soul_bus_experts_total"],
             "total_live_params": summary["total_live_params"],
         }
+
+    @torch.no_grad()
+    def memorize_bus_online(
+        self,
+        input_ids: Sequence[int] | torch.Tensor,
+        *,
+        target_delta_by_slot: dict[int, torch.Tensor] | None = None,
+        steps: int = 2,
+        decay: float = 0.98,
+        beta: float = 0.5,
+    ) -> dict[str, Any]:
+        """Write/overwrite portable Delta-Rule fast memory directly into Canonical Soul Bus slots."""
+        if int(self.config.soul_bus_dim) <= 0 or not bool(getattr(self.config, "soul_bus_memory", False)):
+            raise ValueError("memorize_bus_online requires config.soul_bus_dim > 0 and config.soul_bus_memory=True")
+        dev = self.tok_emb.weight.device
+        ids = (
+            input_ids.to(device=dev, dtype=torch.long)
+            if isinstance(input_ids, torch.Tensor)
+            else torch.tensor([list(input_ids)], device=dev, dtype=torch.long)
+        )
+        if ids.ndim == 1:
+            ids = ids.unsqueeze(0)
+        was_train = self.training
+        self.eval()
+        try:
+            cap = self.forward(ids, use_live_memory=False, isolate_documents=False, capture_bus=True)
+            bus_states = cap.get("bus_states") or {}
+            slot_reports: list[dict[str, Any]] = []
+            for blk in self.blocks:
+                slot = blk.soul_bus
+                if slot is None or not slot.enable_bus_memory:
+                    continue
+                z = bus_states.get(slot.slot_id)
+                if z is None:
+                    continue
+                tgt = (target_delta_by_slot or {}).get(slot.slot_id)
+                slot_reports.append(
+                    slot.memorize_bus_online(z, tgt, steps=steps, decay=decay, beta=beta)
+                )
+            return {
+                "slots_updated": len(slot_reports),
+                "bus_dim": int(self.config.soul_bus_dim),
+                "details": slot_reports,
+            }
+        finally:
+            if was_train:
+                self.train()
 
     def export_soul_cartridge(
         self,
@@ -2821,6 +3054,13 @@ class AdharaNeuralBrain(nn.Module):
             for block in self.blocks
         ]
         has_bus_experts = any(bool(layer_e) for layer_e in soul_bus_experts_spec)
+        soul_bus_mem_spec = [
+            int(block.soul_bus.bus_mem_src_heads)
+            if (block.soul_bus is not None and block.soul_bus.enable_bus_memory)
+            else 0
+            for block in self.blocks
+        ]
+        has_bus_mem_spec = any(v > 0 for v in soul_bus_mem_spec)
         payload: dict[str, Any] = {
             "format_version": 4,
             "config": self.config.to_dict(),
@@ -2835,6 +3075,8 @@ class AdharaNeuralBrain(nn.Module):
             payload["moe_extra_banks_spec"] = moe_extra_banks_spec
         if has_bus_experts:
             payload["soul_bus_experts_spec"] = soul_bus_experts_spec
+        if has_bus_mem_spec:
+            payload["soul_bus_mem_spec"] = soul_bus_mem_spec
         target = root / "soul.pt"
         tmp = root / "soul.pt.tmp"
         torch.save(payload, tmp)
@@ -2869,13 +3111,15 @@ class AdharaNeuralBrain(nn.Module):
                     continue
                 for spec in layer_specs:
                     if isinstance(spec, dict):
-                        block.ffn.spawn_micro_expert(
+                        exp = block.ffn.spawn_micro_expert(
                             rank=int(spec.get("rank", 8)),
                             label=str(spec.get("label", "")),
                             freeze_existing=False,
                             created_at=spec.get("created_at"),
                             frozen=bool(spec.get("frozen", False)),
                         )
+                        if "routing_dim" in spec:
+                            exp.routing_dim = min(exp.d_model, max(1, int(spec["routing_dim"])))
         saved_moe_extra = payload.get("moe_extra_banks_spec")
         if isinstance(saved_moe_extra, list):
             for block, layer_banks in zip(model.blocks, saved_moe_extra):
@@ -2905,6 +3149,11 @@ class AdharaNeuralBrain(nn.Module):
                         exp.src_bus_dim = min(
                             block.soul_bus.bus_dim, int(spec.get("src_bus_dim", block.soul_bus.bus_dim))
                         )
+        saved_bus_mem_spec = payload.get("soul_bus_mem_spec")
+        if isinstance(saved_bus_mem_spec, list):
+            for block, src_h in zip(model.blocks, saved_bus_mem_spec):
+                if block.soul_bus is not None and block.soul_bus.enable_bus_memory and int(src_h) > 0:
+                    block.soul_bus.bus_mem_src_heads = min(block.soul_bus.bus_mem_heads, int(src_h))
         model.load_state_dict(payload["state_dict"], strict=True)
         if dtype is not None:
             model = model.to(device=device, dtype=dtype)

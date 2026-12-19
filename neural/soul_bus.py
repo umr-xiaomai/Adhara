@@ -30,14 +30,23 @@ from .sparse_modules import _fused_micro_experts_forward
 
 
 class CanonicalSoulBusSlot(nn.Module):
-    """Generation-invariant sideband bus slot hosting portable SwiGLU soul micro-experts."""
+    """Generation-invariant sideband bus slot hosting portable SwiGLU micro-experts and optional Delta-Rule bus memory."""
 
-    def __init__(self, slot_id: int, d_model: int, bus_dim: int, *, eps: float = 1e-6) -> None:
+    def __init__(
+        self,
+        slot_id: int,
+        d_model: int,
+        bus_dim: int,
+        *,
+        eps: float = 1e-6,
+        enable_bus_memory: bool = False,
+    ) -> None:
         super().__init__()
         self.slot_id = int(slot_id)
         self.d_model = int(d_model)
         self.bus_dim = int(bus_dim)
         self.eps = float(eps)
+        self.enable_bus_memory = bool(enable_bus_memory)
 
         # Thin generation-specific sideband ports (the ONLY parameters aligned across generations)
         self.p_in = nn.Linear(self.d_model, self.bus_dim, bias=False)
@@ -47,8 +56,131 @@ class CanonicalSoulBusSlot(nn.Module):
         # Portable soul micro-experts living purely in R^{bus_dim} (independent of d_model / n_layers!)
         self.bus_experts = nn.ModuleList()
 
+        # Optional portable Delta-Rule associative memory living purely in R^{bus_dim}
+        # Fixed head_dim (16 when divisible) guarantees PCIe x4->x16 append-only compatibility across bus_dim upgrades!
+        if self.enable_bus_memory:
+            if self.bus_dim >= 16 and self.bus_dim % 16 == 0:
+                self.bus_mem_head_dim = 16
+            elif self.bus_dim >= 8 and self.bus_dim % 8 == 0:
+                self.bus_mem_head_dim = 8
+            else:
+                self.bus_mem_head_dim = self.bus_dim
+            self.bus_mem_heads = self.bus_dim // self.bus_mem_head_dim
+            self.bus_mem_src_heads = self.bus_mem_heads
+            self.register_buffer(
+                "bus_live_S",
+                torch.zeros(self.bus_mem_heads, self.bus_mem_head_dim, self.bus_mem_head_dim, dtype=torch.float32),
+            )
+            self.register_buffer("bus_live_updates", torch.zeros((), dtype=torch.long))
+        else:
+            self.bus_mem_head_dim = 0
+            self.bus_mem_heads = 0
+            self.bus_mem_src_heads = 0
+
         nn.init.orthogonal_(self.p_in.weight)
         nn.init.orthogonal_(self.p_out.weight, gain=0.25)
+
+    def reset_bus_memory(self) -> None:
+        if self.enable_bus_memory:
+            self.bus_live_S.zero_()
+            self.bus_live_updates.zero_()
+            self.bus_mem_src_heads = self.bus_mem_heads
+
+    @torch.no_grad()
+    def memorize_bus_online(
+        self,
+        z: torch.Tensor,
+        target_delta_z: torch.Tensor | None = None,
+        *,
+        steps: int = 1,
+        decay: float = 0.98,
+        beta: float = 0.5,
+        norm_cap: float = 16.0,
+    ) -> dict[str, Any]:
+        """Write or overwrite associative Delta-Rule fast weights directly inside canonical manifold Z_soul."""
+        if not self.enable_bus_memory:
+            raise RuntimeError("memorize_bus_online requires config.soul_bus_memory=True")
+        z_f = z.detach().float()
+        if z_f.ndim == 2:
+            z_f = z_f.unsqueeze(0)
+        tgt_f = z_f if target_delta_z is None else target_delta_z.detach().float()
+        if tgt_f.ndim == 2:
+            tgt_f = tgt_f.unsqueeze(0)
+
+        bsz, seq_len, dim = z_f.shape
+        if dim != self.bus_dim:
+            raise ValueError(f"bus memory input dim {dim} != bus_dim {self.bus_dim}")
+        n_h = self.bus_mem_heads
+        d_h = self.bus_mem_head_dim
+        k_seq = F.normalize(z_f.reshape(bsz * seq_len, n_h, d_h), p=2.0, dim=-1, eps=1e-6)  # (N, H, Dh)
+        v_seq = tgt_f.reshape(bsz * seq_len, n_h, d_h)  # (N, H, Dh)
+
+        s_mat = self.bus_live_S.float().clone()  # (H, Dh, Dh)
+        a_dec = max(0.0, min(1.0, float(decay)))
+        b_lr = max(0.0, min(1.0, float(beta)))
+        n_tok = int(k_seq.shape[0])
+        err_before = 0.0
+        err_after = 0.0
+        for step_i in range(max(1, int(steps))):
+            for t_i in range(n_tok):
+                kt = k_seq[t_i]  # (H, Dh)
+                vt = v_seq[t_i]  # (H, Dh)
+                pred = torch.einsum("hd,hde->he", kt, s_mat)  # (H, Dh)
+                if step_i == 0 and t_i == 0:
+                    err_before = float((vt - pred).pow(2).mean().item())
+                diff = vt - a_dec * pred
+                s_mat = a_dec * s_mat + b_lr * torch.einsum("hd,he->hde", kt, diff)
+            # Per-head Frobenius trust-region clamp
+            s_norm = s_mat.flatten(1).norm(dim=-1, keepdim=True).unsqueeze(-1).clamp(min=1e-6)
+            cap = float(max(1.0, norm_cap))
+            s_mat = torch.where(s_norm > cap, s_mat * (cap / s_norm), s_mat)
+        pred_after = torch.einsum("nhd,hde->nhe", k_seq, s_mat)
+        err_after = float((v_seq - pred_after).pow(2).mean().item())
+
+        self.bus_live_S.copy_(s_mat)
+        self.bus_live_updates.add_(1)
+        self.bus_mem_src_heads = self.bus_mem_heads
+        return {
+            "slot_id": self.slot_id,
+            "updates": int(self.bus_live_updates.item()),
+            "mse_before": round(err_before, 6),
+            "mse_after": round(err_after, 6),
+            "state_norm": round(float(self.bus_live_S.norm().item()), 4),
+        }
+
+    def export_bus_memory(self) -> dict[str, Any] | None:
+        if not self.enable_bus_memory or int(self.bus_live_updates.item()) <= 0:
+            return None
+        src_h = min(self.bus_mem_heads, int(self.bus_mem_src_heads))
+        return {
+            "bus_dim": src_h * self.bus_mem_head_dim,
+            "head_dim": self.bus_mem_head_dim,
+            "num_heads": src_h,
+            "updates": int(self.bus_live_updates.item()),
+            "live_S": self.bus_live_S[:src_h].detach().to(device="cpu", dtype=torch.float32).clone(),
+        }
+
+    @torch.no_grad()
+    def mount_bus_memory_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        if not self.enable_bus_memory:
+            raise RuntimeError("target slot has enable_bus_memory=False; set config.soul_bus_memory=True")
+        src_h = int(state["num_heads"])
+        src_dh = int(state["head_dim"])
+        if src_dh != self.bus_mem_head_dim:
+            raise ValueError(f"bus memory head_dim mismatch: cartridge={src_dh}, target={self.bus_mem_head_dim}")
+        if src_h > self.bus_mem_heads:
+            raise ValueError(f"cartridge bus memory heads ({src_h}) > target ({self.bus_mem_heads})")
+        self.bus_live_S.zero_()
+        self.bus_live_S[:src_h].copy_(state["live_S"].to(device=self.bus_live_S.device, dtype=torch.float32))
+        self.bus_live_updates.fill_(max(1, int(state.get("updates", 1))))
+        self.bus_mem_src_heads = src_h
+        return {
+            "slot_id": self.slot_id,
+            "src_heads": src_h,
+            "dst_heads": self.bus_mem_heads,
+            "pcie_zero_padded": src_h < self.bus_mem_heads,
+            "updates": int(self.bus_live_updates.item()),
+        }
 
     def read_bus(self, h: torch.Tensor) -> torch.Tensor:
         """Project trunk hidden state h (..., d_model) into normalized canonical bus Z_soul."""
@@ -165,10 +297,16 @@ class CanonicalSoulBusSlot(nn.Module):
         doc_ids: torch.Tensor | None = None,
         bus_perturbation: torch.Tensor | None = None,
         return_bus: bool = False,
+        use_bus_memory: bool = False,
     ) -> tuple[torch.Tensor | None, tuple[torch.Tensor, int] | None, torch.Tensor | None]:
         """Compute canonical bus residual delta_h (or None when idle and not capturing)."""
         has_experts = len(self.bus_experts) > 0
-        if not has_experts and bus_perturbation is None and not return_bus:
+        has_bus_mem = (
+            self.enable_bus_memory
+            and bool(use_bus_memory)
+            and int(self.bus_live_updates.item()) > 0
+        )
+        if not has_experts and not has_bus_mem and bus_perturbation is None and not return_bus:
             return None, None, None
 
         z = self.read_bus(h)  # (B, T, bus_dim)
@@ -202,6 +340,14 @@ class CanonicalSoulBusSlot(nn.Module):
             gates = gates.to(dtype=z.dtype)
             delta_z = _fused_micro_experts_forward(z, self.bus_experts, gates)
 
+        if has_bus_mem:
+            bsz, seq_len, _ = z.shape
+            zh = z.float().view(bsz, seq_len, self.bus_mem_heads, self.bus_mem_head_dim)
+            qh = F.normalize(zh, p=2.0, dim=-1, eps=1e-6)
+            mem_h = torch.einsum("bthd,hde->bthe", qh, self.bus_live_S.float())
+            delta_mem = mem_h.reshape(bsz, seq_len, self.bus_dim).to(dtype=z.dtype)
+            delta_z = delta_mem if delta_z is None else (delta_z + delta_mem)
+
         if bus_perturbation is not None:
             pert = bus_perturbation.to(device=z.device, dtype=z.dtype)
             if pert.shape[-1] < self.bus_dim:
@@ -218,11 +364,12 @@ def export_soul_cartridge(
     *,
     extra_meta: dict[str, Any] | None = None,
 ) -> Path:
-    """Export all Canonical Soul Bus micro-experts to a portable pure-tensor .soulbus.pt file."""
+    """Export all Canonical Soul Bus micro-experts and portable bus_live_S fast weights to .soulbus.pt."""
     bus_dim = int(getattr(model.config, "soul_bus_dim", 0))
     if bus_dim <= 0:
         raise ValueError("export_soul_cartridge requires config.soul_bus_dim > 0")
     slots_payload: dict[int, list[dict[str, Any]]] = {}
+    bus_mem_payload: dict[int, dict[str, Any]] = {}
     total_experts = 0
     for blk in getattr(model, "blocks", ()):
         slot = getattr(blk, "soul_bus", None)
@@ -230,16 +377,21 @@ def export_soul_cartridge(
             exps = slot.export_experts()
             slots_payload[slot.slot_id] = exps
             total_experts += len(exps)
+            mem_state = slot.export_bus_memory()
+            if mem_state is not None:
+                bus_mem_payload[slot.slot_id] = mem_state
 
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + ".tmp")
     payload = {
-        "format": "adhara_soul_cartridge_v1",
+        "format": "adhara_soul_cartridge_v2" if bus_mem_payload else "adhara_soul_cartridge_v1",
         "bus_dim": bus_dim,
         "num_slots": len(slots_payload),
         "total_experts": total_experts,
+        "total_bus_memories": len(bus_mem_payload),
         "slots": slots_payload,
+        "bus_memories": bus_mem_payload,
         "meta": dict(extra_meta or {}),
     }
     torch.save(payload, tmp)
@@ -255,7 +407,7 @@ def mount_soul_cartridge(
     freeze: bool = True,
     clear_existing: bool = False,
 ) -> dict[str, Any]:
-    """Hot-plug a pure-tensor .soulbus.pt cartridge into any bus-compatible generation."""
+    """Hot-plug a pure-tensor .soulbus.pt cartridge (v1 or v2 with bus_live_S) into any compatible generation."""
     bus_dim = int(getattr(model.config, "soul_bus_dim", 0))
     if bus_dim <= 0:
         raise ValueError("mount_soul_cartridge requires target config.soul_bus_dim > 0")
@@ -275,6 +427,7 @@ def mount_soul_cartridge(
             slot_map[slot.slot_id] = slot
             if clear_existing:
                 slot.bus_experts = nn.ModuleList()
+                slot.reset_bus_memory()
 
     mounted: list[dict[str, Any]] = []
     raw_slots: dict[int, list[dict[str, Any]]] = payload.get("slots") or {}
@@ -286,13 +439,25 @@ def mount_soul_cartridge(
         for exp_state in exp_list:
             mounted.append(target_slot.mount_expert_state(exp_state, freeze=freeze))
 
+    mounted_mems: list[dict[str, Any]] = []
+    raw_mems: dict[int, dict[str, Any]] = payload.get("bus_memories") or {}
+    for slot_id_raw, mem_state in raw_mems.items():
+        slot_id = int(slot_id_raw)
+        if slot_id not in slot_map:
+            continue
+        target_slot = slot_map[slot_id]
+        if target_slot.enable_bus_memory:
+            mounted_mems.append(target_slot.mount_bus_memory_state(mem_state))
+
     return {
         "cartridge_path": str(path),
         "src_bus_dim": src_dim,
         "dst_bus_dim": bus_dim,
         "pcie_zero_padded": src_dim < bus_dim,
         "mounted_experts": len(mounted),
+        "mounted_bus_memories": len(mounted_mems),
         "details": mounted,
+        "bus_memory_details": mounted_mems,
     }
 
 

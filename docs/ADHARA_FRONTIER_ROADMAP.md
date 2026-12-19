@@ -8,12 +8,15 @@
 
 | 能力 | 落点文件 | 核心实现 |
 |---|---|---|
-| **学习式块压缩稀疏注意力 (`Learned NSA++`)** | `neural/sparse_modules.py`、`neural/model.py` | 启用 `sparse_attn_learned_compress=True` 后，每头独立学习块内显著性打分 `block_scorer`，替代均权均值池化，显著放大长文干草堆中的实体/密钥权重。 |
+| **细粒度文档隔离学习式稀疏注意力 (`Learned NSA++ v2`)** | `neural/sparse_modules.py`、`neural/model.py` | 启用 `sparse_attn_learned_compress=True` 后每头独立学习块内显著性打分 `block_scorer`；`sparse_attn_sub_tile` 支持细粒度子块检索（默认对齐 `block_size`，取消 256-token 粗粒度共享）；同时为 `comp_out` 压缩摘要分支补齐严格 `<BOS>` 跨文档隔离掩码（`blk_doc_first`/`blk_doc_pure`），消除拼接预训练跨文泄漏。 |
+| **零同步排序分发 MoE + 无辅助损失均衡 (`Zero-Sync Sparse MoE`)** | `neural/sparse_modules.py`、`neural/config.py` | `_dispatch_moe_experts` 用单次 `argsort` + 单次 `bincount` 批量排序分发替代逐专家 `any()`/`nonzero()` 循环（消除按专家 GPU-CPU 流同步）；支持 DeepSeek-V3 风格 `moe_aux_free_balance=True`（动态 `router_bias` 均衡专家负载且不干扰主语言建模梯度）。 |
+| **统一语义空间微专家路由 (`Unified SemanticHead Routing`)** | `neural/model.py`、`neural/sparse_modules.py`、`neural/growth.py` | 启用 `unified_semantic_routing=True` 后，`SwiGLU` / `SparseMoESwiGLU` 挂接的 `SwiGLUMicroExpert` 直接在各向同性 `SemanticHead` 嵌入空间计算严格因果前缀均值路由，与 `grow_d_model` 完整迁移并兼容旧 `d_model` 质心。 |
 | **全块自适应潜空间递归推理核 (`LatentRecurrentCore`)** | `neural/sparse_modules.py`、`neural/model.py` | 启用 `latent_recur_steps > 0, latent_recur_mixer=True` 后，每步潜空间迭代包含**原问题锚点门控注入 + 严格因果 RoPE 跨词上下文重扫 + SwiGLU 推演**，支持精确每步 KV-Cache 与**测试时任意拉长深度**（`latent_steps > max_steps`）。 |
-| **连续潜空间思维链 (`ContinuousThoughtProjector`) + 原生过程价值头 (`ProcessValueHead`)** | `neural/sparse_modules.py`、`neural/model.py`、`neural/rlvr.py` | `forward_with_continuous_thought()` 将连续高维隐藏态直接回喂进行无损叠加态 `<MEM>` 思考；`value_head` 实时输出 $V(h_t)\in(0,1)$，驱动 `reason_with_search()` 进行 PRM 剪枝回溯。 |
-| **梦境 RLVR / GRPO 自我博弈引擎 (`DreamingGRPOTrainer`)** | `neural/rlvr.py` | 纯 PyTorch 无参考多轮 PPO-Clip GRPO + 熵正则 + 可插拔客观验证器（AST 安全数学验算器、符号规则、独立子进程 Python 单测沙盒）+ PRM 同步蒸馏 + Sketch-ONSP 正交零遗忘固化。 |
+| **连续潜空间思维链 (`ContinuousThoughtProjector`) + 原生过程价值头 (`ProcessValueHead`)** | `neural/sparse_modules.py`、`neural/model.py`、`neural/rlvr.py` | `forward_with_continuous_thought()` 将连续高维隐藏态直接回喂进行无损叠加态 `<MEM>` 思考；`value_head` 实时输出 $V(h_t)\in(0,1)$，驱动 `reason_with_search()` 进行 PRM 剪枝回溯；`agentic_dreaming_step(..., use_continuous_thought=True)` 支持多轮工具轨迹内按轮精确连续思维打分。 |
+| **开放式多轮梦境 RLVR / GRPO 引擎 (`DreamingGRPOTrainer`)** | `neural/rlvr.py`、`neural/trainer.py` | 纯 PyTorch 无参考 PPO-Clip GRPO + 开放式 JSONL 任务加载器（`math` / `python_tests` / `exact` / `regex`）+ `single|agentic|mixed` 多轮工具交互 + 脱敏隔离临时目录 Python 子进程沙盒 + DDP 跨卡无死锁梯度同步 + PRM 同步蒸馏 + Sketch-ONSP 正交零遗忘固化。 |
+| **FSDP/DDP 全通路三阶段训练管线 + 集群预设** | `neural/trainer.py`、`neural/config.py` | Stage 1 统一经由 `train_model(...)` 路由 Context-Dropout / InfoNCE / Recall，修复 `FSDP + torch.compile` 包装顺序、DDP `find_unused_parameters` 及 FSDP 集体评估/存盘；Stage 2 升级为磁盘 `memmap` 流式编码 + `<MEM>...<AI>` 边界对齐渐进式课程 + 修复答案目标 +1 偏移 bug + DDP/FSDP 兼容；新增 `adhara25_1b` / `adhara25_3b_moe` / `adhara25_7b_moe` 集群级预设。 |
 | **随机草图正交零空间 (`Sketch-ONSP`)** | `neural/neurogenic.py` | 对 `d_in > 256` 的宽层自动切换为单遍流式 Nyström 低秩草图 SVD（$O(N \cdot d \cdot r + d \cdot r^2)$），无需分配 $(d, d)$ 稠密协方差矩阵，直接兼容 0.5B → 百亿级规模。 |
-| **跨代不变规范神经总线 (`GICSB v2`)** | `neural/soul_bus.py`、`neural/model.py` | 纯实数张量 `.soulbus.pt` 跨代零文本热插拔（冻结目标代主干，双侧 Read+Write ABI 对齐 + PCIe 追加式扩宽零稀释路由）。 |
+| **跨代不变规范神经总线 (`GICSB v2` + 便携快权重)** | `neural/soul_bus.py`、`neural/model.py`、`neural/growth.py` | 纯实数张量 `.soulbus.pt` (`adhara_soul_cartridge_v2`) 跨代零文本热插拔（冻结目标代主干，双侧 Read+Write ABI 对齐 + PCIe 追加式扩宽）；启用 `soul_bus_memory=True` 后同步承载规范总线 Delta-Rule 快权重 `bus_live_S`（固定 `head_dim=16`），实现微专家 + 快权重全量跨代一键换脑并向下兼容 `v1`。 |
 
 ---
 
@@ -77,10 +80,10 @@
 
 ---
 
-## 三、配套预训练同构提醒（MoE × 微专家统一路由）
+## 三、配套预训练同构说明（MoE × 微专家统一路由）
 
-- 当前 `Adhara2.5` 中预训练 `SparseMoESwiGLU`（token 级 Top-K 路由）与部署后 `SwiGLUMicroExpert`（严格因果前缀均值路由）仍分处两套路由头；
-- 待启动 **`Adhara2.5-1.5B-MoE` / `Adhara3-4B-MoE`** 大规模预训练时，可将两者的路由空间统一到 `SemanticHead` 引导的同一共享路由嵌入空间，使后天长出的微专家能与底座 8–64 个预训练专家在每层自由组合激活（Compositional Skill Fusion）。
+- `Adhara2.5` 已在 `neural/model.py` 与 `neural/sparse_modules.py` 中落地 `unified_semantic_routing=True`（已在 `adhara25_1b` / `adhara25_3b_moe` / `adhara25_7b_moe` 默认启用，旧 checkpoint 默认关闭保 100% 兼容），将 `SwiGLUMicroExpert` 严格因果前缀路由统一迁入 `SemanticHead` 各向同性语义嵌入空间；
+- 后续启动超大规模（`>7B`）3D 并行预训练时，可进一步将预训练 `SparseMoESwiGLU` 路由器与后天微专家共享同一语义路由器底座，并配齐 TP/PP/EP/CP 跨节点并行通信原语与容器级无网代码沙盒集群。
 
 ---
 
@@ -96,9 +99,10 @@
    - 总线插槽绑定至上半层固定相对深度锚点（`soul_bus_slots`），无论 `4L → 6L` 还是 `24L → 48L`，槽位编号永久一一对应。
 3. **PCIe 风格追加扩容（取代脆弱超网络）**：
    - 未来总线扩容（如 `D_bus: 256 → 512 → 1024`）时，旧维度永久锁死在前 `[0:D_old]` 通道，旧代灵魂卡插入新代宽总线时高位自动补零，天然向下兼容。
+4. **总线 `bus_live_S` 快权重联合热插拔（`adhara_soul_cartridge_v2` 已落地）**：
+   - 启用 `soul_bus_memory=True` 后，每个 `CanonicalSoulBusSlot` 挂载固定 `head_dim=16` 的 Delta-Rule 快权重状态 `bus_live_S`（形状 `(bus_dim // 16, 16, 16)`）；`memorize_bus_online()` 支持零文本事实覆盖更新，`.soulbus.pt` (`v2`) 同时导出与挂载微专家和 `bus_live_S`，PCIe 扩宽时新通道自动零填充并向下兼容 `v1` 灵魂卡。
 
 ### 后续大代际演进待办（`Adhara3 → Adhara4` 触发）
 1. **公共流形安全微调校准（Public-Manifold Safe Calibration + Sketch-ONSP）**：在百亿级跨代热插拔后，可选在极少量官方公共校准文本（绝不碰用户私密记录）的质心邻域上，对新代总线接口做 5–10 步 Sketch-ONSP 微磨合，将跨代非线性误差从 ~3% 进一步压向 `0.0%`；
-2. **总线 `live_S` 快权重统一挂载**：目前微专家（`SwiGLUMicroExpert`）已支持跨代总线热插拔；后续将在线 `GatedDeltaNet` 的持久化快权重 `live_S` 同样投影到 `CanonicalSoulBus` 旁路通道，实现**快权重 + 微专家全量灵魂一键换脑**；
-3. **社区可移植技能卡商店（Portable Soul Cartridge Hub）**：以 `.soulbus.pt` 作为社区统一插件格式，确保开发者在 `0.5B` 上训出的技能微专家可直接热插拔进未来 `4B / 8B / 70B` 底座。
+2. **社区可移植技能卡商店（Portable Soul Cartridge Hub）**：以 `.soulbus.pt` 作为社区统一插件格式，确保开发者在 `0.5B` 上训出的技能微专家与快权重可直接热插拔进未来 `4B / 8B / 70B` 底座。
 
