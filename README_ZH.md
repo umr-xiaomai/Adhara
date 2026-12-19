@@ -1,4 +1,4 @@
-# Adhara2 / Adhara2.5（弧矢七）— 零预训练自生长活体神经大脑
+# Adhara（弧矢七）— 零预训练自生长活体神经大脑
 
 <p align="center">
   <a href="README.md">English</a> | <b>简体中文</b> | <a href="ARCHITECTURE.md">架构文档</a> | <a href="docs/ADHARA_FRONTIER_ROADMAP.md">前沿演进路线图</a> | <a href="MODEL_CARD.md">Model Card</a> | <a href="CONTRIBUTING.md">参与贡献</a>
@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License: Apache-2.0"></a>
-  <a href="https://github.com/umr-xiaomai/Adhara/releases"><img src="https://img.shields.io/badge/Release-v2.5.0%20(Adhara2.5)-6f42c1.svg" alt="Release v2.5.0"></a>
+  <a href="https://github.com/umr-xiaomai/Adhara/releases"><img src="https://img.shields.io/badge/Release-Adhara%202.5%20(v2.5)-6f42c1.svg" alt="Release Adhara 2.5"></a>
   <a href="https://huggingface.co/hoilai-ltd/Adhara2-0.3B"><img src="https://img.shields.io/badge/Hugging%20Face-Adhara2--0.3B-FFD21E.svg" alt="Hugging Face Adhara2-0.3B"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB.svg" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/PyTorch-2.1%2B%20%7C%20CUDA%20%7C%20Ascend%20NPU-EE4C2C.svg" alt="PyTorch">
@@ -15,9 +15,9 @@
 </p>
 
 > **训练结束，生长开始（When Training Ends, Growth Begins）。**
-> **Adhara2 / Adhara2.5（弧矢七）** 是 **HoiLai（[`hoilai-ltd`](https://huggingface.co/hoilai-ltd)）** 推出的**零预训练基座、显存动态权重可生长、可在持续交互中自主修改参数并按需长出新脑区**的开源活体神经大脑（当前 `main` 分支发布版 **`v2.5.0`**）。
+> **Adhara（弧矢七）** 是 **HoiLai（[`hoilai-ltd`](https://huggingface.co/hoilai-ltd)）** 推出的**零预训练基座、显存动态权重可生长、可在持续交互中自主修改参数并按需长出新脑区**的开源活体神经大脑（当前发布代际：**`Adhara 2.5` / `v2.5`**）。
 >
-> **分支与兼容性承诺**：`main` 分支现已完整升级至 **`Adhara2.5` (`v2.5.0`)**，同时对已发布的 [`hoilai-ltd/Adhara2-0.3B`](https://huggingface.co/hoilai-ltd/Adhara2-0.3B) 权重保持 **100% `strict=True` 向下兼容**；经典 **`Adhara2` (`v1.0.1`)** 完整代码永久保留在 [`release/adhara2`](https://github.com/umr-xiaomai/Adhara/tree/release/adhara2) 分支与 [`v1.0.1`](https://github.com/umr-xiaomai/Adhara/tree/v1.0.1) 标签中。
+> **版本与兼容性**：`main` 分支现已完整升级至 **`Adhara 2.5`（[`v2.5`](https://github.com/umr-xiaomai/Adhara/releases/tag/v2.5)）**，同时对已发布的 [`hoilai-ltd/Adhara2-0.3B`](https://huggingface.co/hoilai-ltd/Adhara2-0.3B) 权重保持 **100% `strict=True` 向下兼容**；经典 **`Adhara 2`（[`v2`](https://github.com/umr-xiaomai/Adhara/releases/tag/v2)）**（含论文归档标签 `v1.0.1`）永久保留在 [`release/adhara2`](https://github.com/umr-xiaomai/Adhara/tree/release/adhara2) 分支中。
 
 > **在 HoiLai Adhara2 家族中的定位**
 > - **`Adhara2-WSV`（已开源）**：[`Adhara2-WSV-Pulsar-12B`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Pulsar-12B)、[`Adhara2-WSV-Horizon-27B-Preview`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Horizon-27B-Preview) —— 面向物理世界状态视觉与具身感知支线；
@@ -25,7 +25,7 @@
 
 ---
 
-## Adhara2.5 (`v2.5.0`) 重磅架构升级
+## Adhara 2.5 (`v2.5`) 重磅架构升级
 
 `Adhara2.5` 在保持 100% 纯原生 PyTorch、零外部大模型库的前提下，将 `Adhara2` 活体大脑全面进化为**$O(L)$ 线性长程混合骨架 + 原生深度潜空间推理 + 多轮工具交互 RLVR + 四维零遗忘自生长 + 跨代纯权重热插拔**架构：
 
@@ -368,9 +368,9 @@ python -B -m pytest -q -p no:cacheprovider tests
 
 我们的目标不是拼参数榜单，而是让**每一个普通人都能在本地显卡上养大一个会自己记住你、自己长参数、永远不遗忘旧回忆的 `≤ 8B` 活体神经大脑**（完整终极演进备忘录见 [docs/ADHARA_FRONTIER_ROADMAP.md](docs/ADHARA_FRONTIER_ROADMAP.md)）：
 
-- [x] **Adhara2 核心引擎（`v1.0.1`，永久保留于 `release/adhara2` 分支）**：3:1 混合注意力 + Titans 活体快权重 + 无原文反事实回忆 + 证据账本与自主实验台 + 64 探针保护性睡眠 + 路由微专家自生长 + 隐式负反馈个性化 SimPO 睡眠 + CUDA/昇腾 DDP 管线
+- [x] **Adhara 2（`v2`，永久保留于 `release/adhara2` 分支）**：3:1 混合注意力 + Titans 活体快权重 + 无原文反事实回忆 + 证据账本与自主实验台 + 64 探针保护性睡眠 + 路由微专家自生长 + 隐式负反馈个性化 SimPO 睡眠 + CUDA/昇腾 DDP 管线
 - [x] **`hoilai-ltd/Adhara2-0.3B` 开源权重与代码同步发布**（`47.5k` 步 / `3.11B` tokens + `459` 对 SimPO 对齐；`eval_recall` `history_only = 79.17%`、`memory_only = 50.00%`；`eval_lifetime` 睡后 `retained 33.33% → 66.67%` 跨重启保持，完整 JSON 见仓库与 [MODEL_CARD.md](MODEL_CARD.md)）
-- [x] **Adhara2.5 前沿架构全量落地（`v2.5.0` 已合入 `main`）**：7:1 $O(L)$ 分块 Gated DeltaNet + Learned NSA++ 块稀疏 GQA + 稀疏 MoE + 全块潜空间递归推理/Coconut `<MEM>`/PRM 搜索/多轮工具交互 RLVR + Nyström Sketch-ONSP + 6× 四阶段零遗忘发育生长 + GICSB v2 零文本跨代灵魂总线 + 三阶段训练 CLI 与原生 `--fsdp`
+- [x] **Adhara 2.5（`v2.5` 已合入 `main`）**：7:1 $O(L)$ 分块 Gated DeltaNet + Learned NSA++ 块稀疏 GQA + 稀疏 MoE + 全块潜空间递归推理/Coconut `<MEM>`/PRM 搜索/多轮工具交互 RLVR + Nyström Sketch-ONSP + 6× 四阶段零遗忘发育生长 + GICSB v2 零文本跨代灵魂总线 + 三阶段训练 CLI 与原生 `--fsdp`
 - [ ] **下一阶段社区共创方向**（欢迎 PR、算力赞助与学术合作，见 [CONTRIBUTING.md](CONTRIBUTING.md)）：
   - 启动 **`Adhara2.5-0.5B`** 与 **`Adhara2.5-1.5B-A0.45B MoE`** 长程推理基座规模化预训练（三阶段 `pretrain → coconut → grpo` + FSDP）
   - 迈向 `Adhara3` 原生全模态早融合 + JEPA 潜世界因果预测双目标，以及 INT4/FP8 量化主干 + 高精度活体快权重/微专家混合推理
