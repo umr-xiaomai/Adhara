@@ -237,8 +237,14 @@ def _migrate_micro_experts(
 
     migrated = nn.ModuleList()
     for exp in old_exps:
+        use_lg = bool(getattr(exp, "learnable_gate", False))
         ne = SwiGLUMicroExpert(
-            d_new, exp.rank, label=exp.label, created_at=exp.created_at, frozen=exp.frozen
+            d_new,
+            exp.rank,
+            label=exp.label,
+            created_at=exp.created_at,
+            frozen=exp.frozen,
+            learnable_gate=use_lg,
         ).to(device=dev, dtype=dt)
         ne.centroid = ne.centroid.to(device=dev, dtype=torch.float32)
         ne.down.weight.zero_()
@@ -250,6 +256,9 @@ def _migrate_micro_experts(
         ne.up.weight[:d_old, :].copy_(exp.up.weight)
         ne.centroid[:d_old].copy_(exp.centroid)
         ne.routing_dim = int(getattr(exp, "routing_dim", d_old))
+        if use_lg and getattr(exp, "gate_scale", None) is not None and ne.gate_scale is not None:
+            ne.gate_scale.copy_(exp.gate_scale.detach().float())
+            ne.gate_bias.copy_(exp.gate_bias.detach().float())
         if exp.frozen:
             ne.set_frozen(True)
         migrated.append(ne)

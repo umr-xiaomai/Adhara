@@ -104,6 +104,7 @@ class NeuralBrainConfig:
     semantic_head_dim: int = 0  # >0 (e.g. 256) => native isotropic contrastive semantic projection head
     unified_semantic_routing: bool = False  # True => route micro-experts in isotropic SemanticHead space
     micro_expert_routing_decay: float = 1.0  # 1.0 => cumulative mean; <1.0 (e.g. 0.95) => causal bias-corrected EMA
+    learnable_micro_expert_gate: bool = False  # True => per-expert learnable (gate_scale, gate_bias) calibration
     moe_num_experts: int = 0  # >0 (e.g. 8) => DeepSeek-style Shared + Top-K Routed Sparse MoE FFN
     moe_top_k: int = 2
     moe_expert_hidden: int = 0  # 0 => auto-derived from ffn_hidden
@@ -632,6 +633,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "semantic_head_dim": 256,
         "unified_semantic_routing": True,
         "micro_expert_routing_decay": 0.95,
+        "learnable_micro_expert_gate": True,
         "context_dropout_prob": 0.25,
         "soul_bus_dim": 256,
         "soul_bus_slots": 4,
@@ -673,6 +675,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "semantic_head_dim": 256,
         "unified_semantic_routing": True,
         "micro_expert_routing_decay": 0.95,
+        "learnable_micro_expert_gate": True,
         "moe_num_experts": 16,
         "moe_top_k": 2,
         "moe_expert_hidden": 1024,
@@ -720,6 +723,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "semantic_head_dim": 512,
         "unified_semantic_routing": True,
         "micro_expert_routing_decay": 0.95,
+        "learnable_micro_expert_gate": True,
         "moe_num_experts": 32,
         "moe_top_k": 2,
         "moe_expert_hidden": 1024,

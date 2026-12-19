@@ -259,25 +259,25 @@ def _sample_batch_np(
     return x, y, affect
 
 
-def _find_mem_anchors(token_stream: np.ndarray, *, max_anchors: int = 2_000_000) -> np.ndarray:
-    """Locate <MEM> token indices in bounded RAM for boundary-aligned Coconut sampling."""
+def _find_mem_anchors(token_stream: np.ndarray, *, max_anchors: int = 8_000_000) -> np.ndarray:
+    """Locate <MEM> token indices across the entire corpus stream with uniform strided capping."""
     n = int(token_stream.shape[0])
     if n < 8:
         return np.empty((0,), dtype=np.int64)
     chunk = 4_000_000
     parts: list[np.ndarray] = []
-    collected = 0
     for start in range(0, n, chunk):
         end = min(n, start + chunk)
         hits = np.flatnonzero(token_stream[start:end] == MEM_ID)
         if hits.size > 0:
-            abs_hits = hits.astype(np.int64) + start
-            if collected + int(abs_hits.size) > max_anchors:
-                abs_hits = abs_hits[: max_anchors - collected]
-            parts.append(abs_hits)
-            collected += int(abs_hits.size)
-            if collected >= max_anchors:
-                break
+            parts.append(hits.astype(np.int64) + start)
+    if not parts:
+        return np.empty((0,), dtype=np.int64)
+    all_hits = np.concatenate(parts, axis=0)
+    if max_anchors > 0 and int(all_hits.size) > int(max_anchors):
+        sel = np.linspace(0, int(all_hits.size) - 1, int(max_anchors), dtype=np.int64)
+        return all_hits[sel]
+    return all_hits
     return np.concatenate(parts) if parts else np.empty((0,), dtype=np.int64)
 
 
@@ -1750,13 +1750,16 @@ def train_grpo_stage(
     start_level: int = 1,
     max_level: int = 5,
     use_onsp: bool = True,
+    use_fsdp: bool = False,
+    ref_cpu_swap: bool = False,
     save_every: int = 0,
     device: str = "auto",
     dtype: str = "auto",
     seed: int = 42,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Stage-3 Dreaming RLVR / GRPO Self-Play with Open JSONL Tasks, Multi-Turn Agentic Tools & DDP."""
+    """Stage-3 Dreaming RLVR / GRPO Self-Play with Open JSONL Tasks, Multi-Turn Tools, DDP & FSDP."""
+    import copy
     from .neurogenic import OrthogonalNullSpaceProjector
     from .rlvr import AdaptiveCurriculumProposer, DreamingGRPOTrainer, load_rlvr_tasks_from_jsonl
     from .sleep_replay import ReplayEpisode, SleepConsolidator, SurpriseReplayBuffer
@@ -1794,7 +1797,7 @@ def train_grpo_stage(
             meta = {"created_from_scratch": True, "preset": cfg.preset}
 
         onsp: OrthogonalNullSpaceProjector | None = None
-        if use_onsp and corpus_paths:
+        if use_onsp and (not (use_fsdp and is_ddp)) and corpus_paths:
             anchor_samples = list(iter_corpus_samples(corpus_paths, max_samples=16))
             if anchor_samples:
                 eps = [
@@ -1813,12 +1816,27 @@ def train_grpo_stage(
                     onsp = OrthogonalNullSpaceProjector(max_rank=16, ridge=1e-3, strength=0.9)
                     onsp.fit_from_episodes(model, eps, cons._collate, dev)
 
+        ref_raw: AdharaNeuralBrain | None = None
+        if float(kl_beta) > 0.0 and not bool(ref_cpu_swap):
+            ref_raw = copy.deepcopy(model).to(dev)
+            ref_raw.eval()
+            for p_ref in ref_raw.parameters():
+                p_ref.requires_grad_(False)
+
+        train_model: nn.Module = model
+        ref_train_model: nn.Module | None = ref_raw
+        is_fsdp = False
+        if use_fsdp and is_ddp:
+            train_model, is_fsdp = _wrap_fsdp_model(model, device=dev, amp_dtype=amp_dtype, local_rank=local_rank)
+            if ref_raw is not None:
+                ref_train_model, _ = _wrap_fsdp_model(ref_raw, device=dev, amp_dtype=amp_dtype, local_rank=local_rank)
+
         enc_fn = lambda s: tokenizer.encode(s, allow_special=False)
         ext_dataset = load_rlvr_tasks_from_jsonl(grpo_tasks) if grpo_tasks else None
         ext_ratio = max(0.0, min(1.0, float(external_ratio)))
         proposer = AdaptiveCurriculumProposer(start_level=start_level, max_level=max_level, seed=rank_seed)
         trainer = DreamingGRPOTrainer(
-            model,
+            train_model,
             decode_fn=lambda ids: tokenizer.decode(ids),
             lr=float(lr),
             group_size=int(group_size),
@@ -1827,8 +1845,10 @@ def train_grpo_stage(
             latent_steps=latent_steps,
             max_new_tokens=int(max_new_tokens),
             onsp=onsp,
-            sync_ddp=is_ddp,
-            use_ref_kl=True,
+            sync_ddp=(is_ddp and not is_fsdp),
+            is_fsdp=is_fsdp,
+            ref_model=ref_train_model,
+            use_ref_kl=(float(kl_beta) > 0.0),
             amp_dtype=amp_dtype,
         )
 
@@ -1885,7 +1905,7 @@ def train_grpo_stage(
                     f"pass={pass_rate_val:.2%} reward={mean_reward_val:.3f}{turn_s} updated={rep['updated']}",
                     flush=True,
                 )
-            if is_master and save_every > 0 and step_i % save_every == 0 and step_i < total_steps:
+            if save_every > 0 and step_i % save_every == 0 and step_i < total_steps and (is_fsdp or is_master):
                 ckpt_meta = dict(meta)
                 ckpt_meta.update(
                     {
@@ -1896,13 +1916,21 @@ def train_grpo_stage(
                         "grpo_onsp_used": bool(onsp is not None and onsp.is_fitted),
                     }
                 )
-                _save_offline_soul(model, soul_root, tokenizer=tokenizer, extra_meta=ckpt_meta)
+                _save_offline_soul(
+                    model,
+                    soul_root,
+                    tokenizer=tokenizer,
+                    extra_meta=ckpt_meta,
+                    train_model=train_model,
+                    is_fsdp=is_fsdp,
+                    is_master=is_master,
+                )
 
         if is_ddp:
             dist.barrier()
 
         saved_path = soul_root / "soul.pt"
-        if is_master:
+        if is_fsdp or is_master:
             meta.update(
                 {
                     "grpo_steps": int(meta.get("grpo_steps", 0)) + total_steps,
@@ -1913,7 +1941,15 @@ def train_grpo_stage(
                     "grpo_onsp_used": bool(onsp is not None and onsp.is_fitted),
                 }
             )
-            saved_path = _save_offline_soul(model, soul_root, tokenizer=tokenizer, extra_meta=meta)
+            saved_path = _save_offline_soul(
+                model,
+                soul_root,
+                tokenizer=tokenizer,
+                extra_meta=meta,
+                train_model=train_model,
+                is_fsdp=is_fsdp,
+                is_master=is_master,
+            )
         if is_ddp:
             dist.barrier()
 
@@ -2038,6 +2074,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             lr=args.lr,
             kl_beta=args.grpo_kl_beta,
             use_onsp=bool(args.onsp),
+            use_fsdp=bool(args.fsdp),
             save_every=args.save_every,
             device=args.device,
             dtype=args.dtype,

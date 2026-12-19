@@ -204,6 +204,7 @@ class NeuralSoulSession:
         max_ram_users: int = 64,
         learning_enabled: bool = True,
         auto_learn_every: int = 0,
+        max_history_tokens: int | None = None,
     ) -> None:
         self.soul_dir = Path(soul_dir)
         self.soul_dir.mkdir(parents=True, exist_ok=True)
@@ -214,6 +215,9 @@ class NeuralSoulSession:
         self.auto_save_every = max(0, int(auto_save_every))
         self.learning_enabled = learning_enabled
         self.auto_learn_every = max(0, int(auto_learn_every)) if learning_enabled else 0
+        self.max_history_tokens: int | None = (
+            int(max_history_tokens) if (max_history_tokens is not None and int(max_history_tokens) > 0) else None
+        )
         self._lock = threading.Lock()
 
         configure_accelerator(self.device)
@@ -457,6 +461,7 @@ class NeuralSoulSession:
         latent_steps: int | None = None,
         continuous_thought_steps: int = 0,
         search_candidates: int = 0,
+        max_history_tokens: int | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         with self._lock:
@@ -494,20 +499,27 @@ class NeuralSoulSession:
                             }
             affect = self.affect_vector()
 
-            # Build working-memory verbatim echo (up to 4K-8K exact tokens / 48 recent turns)
-            # plus salient earlier anchors from this user's 128K short-term stream.
+            eff_ctx = self.model.effective_inference_ctx_len
+            auto_budget = max(256, int(eff_ctx * 0.72)) if eff_ctx >= 1024 else max(16, int(eff_ctx * 0.55))
+            cap = max_history_tokens if max_history_tokens is not None else self.max_history_tokens
+            history_token_budget = min(int(cap), auto_budget) if (cap is not None and int(cap) > 0) else auto_budget
+            max_echo_turns = max(48, min(512, history_token_budget // 128))
+            max_turn_chars = max(2400, min(32768, history_token_budget * 2))
+
+            # Build working-memory verbatim echo scaled cleanly to the model's context budget
+            # plus salient earlier anchors from this user's short-term stream.
             echo_turns: list[tuple[str, str]] = []
             if recent_turns:
-                for u_prev, a_prev in list(recent_turns)[-48:]:
-                    u_s = str(u_prev or "").strip()[:2400]
-                    a_s = str(a_prev or "").strip()[:2400]
+                for u_prev, a_prev in list(recent_turns)[-max_echo_turns:]:
+                    u_s = str(u_prev or "").strip()[:max_turn_chars]
+                    a_s = str(a_prev or "").strip()[:max_turn_chars]
                     if u_s and a_s:
                         echo_turns.append((u_s, a_s))
             elif slot.short_term_stream:
                 prev_turn_ts: float | None = None
-                for item in slot.short_term_stream[-48:]:
-                    u_s = str(item.get("u") or "").strip()[:2400]
-                    a_s = str(item.get("a") or "").strip()[:2400]
+                for item in slot.short_term_stream[-max_echo_turns:]:
+                    u_s = str(item.get("u") or "").strip()[:max_turn_chars]
+                    a_s = str(item.get("a") or "").strip()[:max_turn_chars]
                     t_ts = float(item.get("ts") or 0.0)
                     if u_s and a_s:
                         gap = _format_time_gap(t_ts - prev_turn_ts) if (prev_turn_ts and t_ts > prev_turn_ts) else ""
@@ -515,7 +527,7 @@ class NeuralSoulSession:
                         if t_ts > 0.0:
                             prev_turn_ts = t_ts
 
-            # Pull up to 4 pinned or high-surprise anchor turns from older 8K-128K stream history
+            # Pull up to 4 pinned or high-surprise anchor turns from older stream history
             anchor_turns: list[tuple[str, str]] = []
             if len(slot.short_term_stream) > len(echo_turns):
                 older_pool = slot.short_term_stream[: max(0, len(slot.short_term_stream) - len(echo_turns))]
@@ -540,11 +552,6 @@ class NeuralSoulSession:
                     if gap_prefix:
                         prompt_user_text = f"{gap_prefix}{text}"
 
-            eff_ctx = self.model.effective_inference_ctx_len
-            if eff_ctx >= 1024:
-                history_token_budget = min(6144, max(256, int(eff_ctx * 0.72)))
-            else:
-                history_token_budget = max(16, int(eff_ctx * 0.55))
             thought = ""
             chose_to_think = False
             think_probability = 0.0
@@ -639,6 +646,7 @@ class NeuralSoulSession:
                     stop_token_ids=(EOS_ID, USER_ID, SEP_ID),
                     on_event=_bridge_event if on_stream_event is not None else None,
                     latent_steps=latent_steps,
+                    continuous_thought_steps=continuous_thought_steps,
                 )
                 if on_stream_event is not None:
                     rem_reply = reply_dec.flush()
@@ -670,6 +678,7 @@ class NeuralSoulSession:
                     use_live_memory=True,
                     stop_token_ids=(EOS_ID, USER_ID, SEP_ID),
                     latent_steps=latent_steps,
+                    continuous_thought_steps=continuous_thought_steps,
                 )
                 chose_to_think = True
                 think_probability = 1.0
@@ -888,6 +897,8 @@ class NeuralSoulSession:
                 "homeostasis": self.homeostasis_dict(),
                 "auto_sleep": sleep_report,
                 "search": search_telemetry,
+                "history_token_budget": history_token_budget,
+                "continuous_thought_steps": int(gen.get("continuous_thought_steps", 0)),
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
 

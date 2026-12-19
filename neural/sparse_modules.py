@@ -576,10 +576,13 @@ class LatentRecurrentCore(nn.Module):
                 dropout_p=0.0,
             )
             attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
-            h = h + self.o_proj(attn_out)
+            damp = 1.0 if step_idx < self.max_steps else (1.0 / (1.0 + 0.25 * float(step_idx - self.max_steps + 1)))
+            h = h + (damp * self.o_proj(attn_out))
+        else:
+            damp = 1.0 if step_idx < self.max_steps else (1.0 / (1.0 + 0.25 * float(step_idx - self.max_steps + 1)))
 
         h_norm = self._rms_norm(h, self.norm_weight, self.eps) + step_vec
-        return h + self.w2(F.silu(self.w1(h_norm)) * self.w3(h_norm)), present_step_kv
+        return h + (damp * self.w2(F.silu(self.w1(h_norm)) * self.w3(h_norm))), present_step_kv
 
     def forward(
         self,
@@ -610,6 +613,7 @@ class LatentRecurrentCore(nn.Module):
         still_running = torch.ones((bsz, seq_len, 1), device=device, dtype=torch.bool)
         div_accum = torch.zeros((), device=device, dtype=torch.float32)
         steps_executed = 0
+        converged = False
         present_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = [] if (self.use_mixer and return_kv) else None
 
         use_step_ckpt = bool(grad_checkpoint) and self.training and (not return_kv) and torch.is_grad_enabled()
@@ -667,9 +671,21 @@ class LatentRecurrentCore(nn.Module):
             still_running = cont_running
             h = h_next
 
-            # Early exit at eval when all tokens halt (unless mixer KV-cache must stay step-aligned across decode)
+            # Early exit at eval when all tokens halt or fixed-point iteration converges
             can_early_exit = (not self.training) and (not bool(still_running.any())) and (present_kvs is None)
             if can_early_exit:
+                break
+            if (
+                (not self.training)
+                and (present_kvs is None)
+                and ((k + 1) >= eff_min_steps)
+                and (not is_last)
+                and bool(still_running.any())
+                and float(step_div.detach().mean().item()) < 1e-3
+            ):
+                acc_out = acc_out + torch.where(still_running, remainder, torch.zeros_like(remainder)) * h.float()
+                still_running = torch.zeros_like(still_running)
+                converged = True
                 break
 
         mean_steps = float(n_updates.detach().mean().item())
@@ -684,6 +700,7 @@ class LatentRecurrentCore(nn.Module):
             "latent_divergence": round(mean_div, 5),
             "epistemic_uncertainty": round(epistemic, 4),
             "mixer_enabled": float(1.0 if self.use_mixer else 0.0),
+            "converged": float(1.0 if converged else 0.0),
         }
         out_h = acc_out.to(dtype=x.dtype)
         if return_kv:
@@ -888,6 +905,7 @@ class SparseMoESwiGLU(nn.Module):
         self.aux_free_balance = bool(getattr(config, "moe_aux_free_balance", False))
         self.aux_free_bias_lr = 0.01
         self.routing_decay = float(getattr(config, "micro_expert_routing_decay", 1.0))
+        self.learnable_micro_expert_gate = bool(getattr(config, "learnable_micro_expert_gate", False))
 
         # Always-on shared SwiGLU expert preserves core syntax/knowledge stability
         self.w1 = nn.Linear(self.d_model, self.shared_hidden, bias=False)
@@ -960,6 +978,7 @@ class SparseMoESwiGLU(nn.Module):
         created_at: float | None = None,
         frozen: bool = False,
         routing_dim: int | None = None,
+        learnable_gate: bool | None = None,
     ) -> Any:
         from .model import SwiGLUMicroExpert
 
@@ -967,6 +986,7 @@ class SparseMoESwiGLU(nn.Module):
             for existing in self.micro_experts:
                 existing.set_frozen(True)
         eff_rank = int(rank) if rank is not None else min(64, max(8, self.d_model // 16))
+        eff_lg = self.learnable_micro_expert_gate if learnable_gate is None else bool(learnable_gate)
         dev = self.w1.weight.device
         dt = self.w1.weight.dtype
         expert = SwiGLUMicroExpert(
@@ -976,6 +996,7 @@ class SparseMoESwiGLU(nn.Module):
             created_at=created_at,
             frozen=frozen,
             routing_dim=routing_dim,
+            learnable_gate=eff_lg,
         ).to(device=dev, dtype=dt)
         expert.centroid = expert.centroid.to(device=dev, dtype=torch.float32)
         if centroid is not None:

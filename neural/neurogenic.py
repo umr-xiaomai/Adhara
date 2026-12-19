@@ -531,6 +531,7 @@ def consolidate_micro_expert_graph(
                 tot_r = cap_r
 
             merged_label = f"{ei.label}+{ej.label}"[:128] if (ei.label and ej.label) else (ei.label or ej.label)
+            use_lg = bool(getattr(ei, "learnable_gate", False)) or bool(getattr(ej, "learnable_gate", False))
             merged_exp = SwiGLUMicroExpert(
                 ei.d_model,
                 tot_r,
@@ -538,10 +539,18 @@ def consolidate_micro_expert_graph(
                 created_at=min(ei.created_at, ej.created_at),
                 frozen=True,
                 routing_dim=ei.routing_dim,
+                learnable_gate=use_lg,
             ).to(device=dev, dtype=dt)
             merged_exp.down.weight.copy_(comb_down)
             merged_exp.gate.weight.copy_(comb_gate)
             merged_exp.up.weight.copy_(comb_up)
+            if use_lg and merged_exp.gate_scale is not None:
+                si = float(ei.gate_scale.detach().item()) if getattr(ei, "gate_scale", None) is not None else 6.0
+                sj = float(ej.gate_scale.detach().item()) if getattr(ej, "gate_scale", None) is not None else 6.0
+                bi = float(ei.gate_bias.detach().item()) if getattr(ei, "gate_bias", None) is not None else 0.25
+                bj = float(ej.gate_bias.detach().item()) if getattr(ej, "gate_bias", None) is not None else 0.25
+                merged_exp.gate_scale.fill_(0.5 * (si + sj))
+                merged_exp.gate_bias.fill_(0.5 * (bi + bj))
             merged_exp.centroid = merged_exp.centroid.to(device=dev, dtype=torch.float32)
             merged_exp.set_centroid(ei.centroid.float() + ej.centroid.float())
 
