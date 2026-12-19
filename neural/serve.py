@@ -1289,23 +1289,48 @@ class NeuralSoulSession:
         with self._lock:
             layers: list[dict[str, Any]] = []
             for idx, blk in enumerate(self.model.blocks):
-                mstats = blk.memory.live_stats()
-                gb = blk.memory.gate_proj.bias.detach().float().tolist()
+                mstats = (
+                    blk.memory.live_stats()
+                    if blk.memory is not None
+                    else {"w1_norm": 0.0, "w2_norm": 0.0, "s1_norm": 0.0, "s2_norm": 0.0, "drift_from_init": 0.0, "updates": 0}
+                )
+                if blk.memory is not None and hasattr(blk.memory, "gate_proj"):
+                    gb = blk.memory.gate_proj.bias.detach().float().tolist()
+                    a_b, e_b, t_b, r_b = (
+                        float(torch.sigmoid(torch.tensor(gb[0])).item()),
+                        float(torch.sigmoid(torch.tensor(gb[1])).item()),
+                        float(torch.sigmoid(torch.tensor(gb[2])).item()),
+                        float(torch.sigmoid(torch.tensor(gb[3])).item()),
+                    )
+                elif blk.memory is not None and hasattr(blk.memory, "decay_write_proj"):
+                    dwb = blk.memory.decay_write_proj.bias.detach().float()
+                    nh = int(blk.memory.n_heads)
+                    a_b = float(torch.sigmoid(dwb[:nh]).mean().item())
+                    e_b = float(torch.sigmoid(dwb[nh:]).mean().item())
+                    t_b, r_b = 0.0, 1.0
+                else:
+                    a_b = e_b = t_b = r_b = 0.0
+                attn_norm = (
+                    float(blk.attn.qkv_proj.weight.detach().float().norm().item())
+                    if blk.attn is not None
+                    else float(blk.memory.qkv_proj.weight.detach().float().norm().item())
+                )
                 layers.append(
                     {
                         "layer": idx,
+                        "layer_kind": "linear_delta" if blk.is_linear else ("sparse_attn" if blk.is_v25_hybrid else "hybrid_titans"),
                         "w1_norm": round(mstats["w1_norm"], 4),
                         "w2_norm": round(mstats["w2_norm"], 4),
-                        "s1_norm": round(mstats["s1_norm"], 4),
-                        "s2_norm": round(mstats["s2_norm"], 4),
+                        "s1_norm": round(mstats.get("s1_norm", 0.0), 4),
+                        "s2_norm": round(mstats.get("s2_norm", 0.0), 4),
                         "drift": round(mstats["drift_from_init"], 4),
                         "updates": mstats["updates"],
-                        "attn_norm": round(float(blk.attn.qkv_proj.weight.detach().float().norm().item()), 3),
+                        "attn_norm": round(attn_norm, 3),
                         "ffn_norm": round(float(blk.ffn.w1.weight.detach().float().norm().item()), 3),
-                        "alpha_bias": round(float(torch.sigmoid(torch.tensor(gb[0])).item()), 4),
-                        "eta_bias": round(float(torch.sigmoid(torch.tensor(gb[1])).item()), 4),
-                        "theta_bias": round(float(torch.sigmoid(torch.tensor(gb[2])).item()), 4),
-                        "read_bias": round(float(torch.sigmoid(torch.tensor(gb[3])).item()), 4),
+                        "alpha_bias": round(a_b, 4),
+                        "eta_bias": round(e_b, 4),
+                        "theta_bias": round(t_b, 4),
+                        "read_bias": round(r_b, 4),
                     }
                 )
             recent = [

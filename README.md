@@ -1,22 +1,46 @@
-# Adhara2 (弧矢七) — From-Scratch Self-Growing Live-Weight Neural Brain
+# Adhara2 / Adhara2.5 (弧矢七) — From-Scratch Self-Growing Live-Weight Neural Brain
 
 <p align="center">
-  <b>English</b> | <a href="README_ZH.md">简体中文</a> | <a href="ARCHITECTURE.md">Architecture (ZH)</a> | <a href="MODEL_CARD.md">Model Card</a> | <a href="CONTRIBUTING.md">Contributing</a>
+  <b>English</b> | <a href="README_ZH.md">简体中文</a> | <a href="ARCHITECTURE.md">Architecture (ZH)</a> | <a href="docs/ADHARA_FRONTIER_ROADMAP.md">Frontier Roadmap (ZH)</a> | <a href="MODEL_CARD.md">Model Card</a> | <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License: Apache-2.0"></a>
+  <a href="https://github.com/umr-xiaomai/Adhara/releases"><img src="https://img.shields.io/badge/Release-v2.5.0%20(Adhara2.5)-6f42c1.svg" alt="Release v2.5.0"></a>
   <a href="https://huggingface.co/hoilai-ltd/Adhara2-0.3B"><img src="https://img.shields.io/badge/Hugging%20Face-Adhara2--0.3B-FFD21E.svg" alt="Hugging Face Adhara2-0.3B"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB.svg" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/PyTorch-2.1%2B%20%7C%20CUDA%20%7C%20Ascend%20NPU-EE4C2C.svg" alt="PyTorch">
   <img src="https://img.shields.io/badge/Pretrained%20LLM-0%25%20From%20Scratch-2ea44f.svg" alt="Zero Pretrained LLM">
-  <img src="https://img.shields.io/badge/Tests-125%20Passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-153%20Passed-brightgreen.svg" alt="Tests">
 </p>
 
 > **When Training Ends, Growth Begins.**
-> **Adhara2** (by **HoiLai / [`hoilai-ltd`](https://huggingface.co/hoilai-ltd)**) is an open-source, **100% from-scratch, self-growing, live-weight neural brain** (`neural/`, codebase `v1.0.0`) built with **zero pretrained LLM weights** and **zero third-party LLM inference libraries**.
+> **Adhara2 / Adhara2.5** (by **HoiLai / [`hoilai-ltd`](https://huggingface.co/hoilai-ltd)**) is an open-source, **100% from-scratch, self-growing, live-weight neural brain** (`neural/`, codebase `v2.5.0`) built with **zero pretrained LLM weights** and **zero third-party LLM inference libraries**.
+>
+> **Branch & Compatibility Policy**: `main` now ships the complete **`Adhara2.5` (`v2.5.0`)** architecture while preserving **100% `strict=True` backward compatibility** with released [`hoilai-ltd/Adhara2-0.3B`](https://huggingface.co/hoilai-ltd/Adhara2-0.3B) checkpoints. The original **`Adhara2` (`v1.0.1`)** codebase is permanently preserved on branch [`release/adhara2`](https://github.com/umr-xiaomai/Adhara/tree/release/adhara2) and tag [`v1.0.1`](https://github.com/umr-xiaomai/Adhara/tree/v1.0.1).
 
 Alongside HoiLai's physical world-state vision branch ([`Adhara2-WSV-Pulsar-12B`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Pulsar-12B) & [`Adhara2-WSV-Horizon-27B-Preview`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Horizon-27B-Preview)), this repository introduces the **zero-pretrained continual-learning brain architecture**: instead of freezing weights at release time and faking memory with giant prompts or external RAG pipelines, Adhara2 updates VRAM-resident fast weights online during conversation, consolidates user feedback via guarded SimPO sleep cycles, and dynamically grows routed micro-experts on demand without catastrophic forgetting.
+
+---
+
+## What's New in Adhara2.5 (`v2.5.0`)
+
+`Adhara2.5` evolves the `Adhara2` live-weight brain into an **$O(L)$ linear-time hybrid architecture** with native deep latent reasoning, tool-interactive RLVR dreaming, progressive multi-dimensional zero-forgetting growth, and pure-tensor cross-generation weight portability — all implemented in 100% pure PyTorch with zero external LLM libraries:
+
+1. **7:1 $O(L)$ Chunkwise Gated DeltaNet + Learned NSA++ Block-Sparse GQA + Sparse MoE** (`neural/linear_delta.py`, `neural/sparse_modules.py`):
+   - Exact block-recursive WY `GatedDeltaNetLayer` with `<BOS>` document isolation, $O(1)$ streaming decode state `live_S`, and **Context-Dropout** training so associative fast weights actively wake up (`adhara25_sandbox` 121.2M validated on single RTX 3060 12GB: **`128K` context in `2.27 GiB` VRAM / `6.75s`**, no-context DeltaNet overwrite **`25% → 100%`**, `SemanticHead` contrastive isotropy margin **`0.0427 → 0.5735`, `13.4×`**).
+   - Learned salience block-compression (`Learned NSA++`) on sparse global attention layers plus DeepSeek-style Shared + Top-K Routed `SparseMoESwiGLU`.
+2. **Deep Latent Reasoning Core + Multi-Turn Agentic RLVR / GRPO** (`neural/sparse_modules.py`, `neural/rlvr.py`):
+   - **Full-Block Input-Injected `LatentRecurrentCore`**: Causal RoPE cross-token re-attention + SwiGLU recurrence with Adaptive Computation Time (ACT) halting, per-step KV cache, and **Test-Time Depth Scaling** (`latent_steps > max_steps`).
+   - **Continuous Latent Thought (`ContinuousThoughtProjector`) + Native PRM (`ProcessValueHead`)**: Coconut-style lossless continuous `<MEM>` hidden-state feed-back and step-level value scoring driving `reason_with_search()` backtracking.
+   - **Closed-Loop Dreaming RLVR (`DreamingGRPOTrainer`)**: Reference-free multi-epoch PPO-Clip GRPO with entropy regularization, pluggable objective verifiers (`ExactMathVerifier`, `SymbolicRuleVerifier`, isolated `PythonUnitTestVerifier`), multi-turn tool-interactive sandboxes (`MathScratchpadToolEnv`, `PythonREPLToolEnv`), and a 5-level ZPD `AdaptiveCurriculumProposer` (verified `25% → 100%` greedy / `96.88%` rollout purely from 0/1 verifier rewards).
+3. **Event-Driven Neurogenesis, Nyström Sketch-ONSP & 6× Developmental Growth** (`neural/neurogenic.py`, `neural/growth.py`):
+   - **Event-Driven 3-Way Plasticity + Nyström `Sketch-ONSP`**: Streaming low-rank orthogonal null-space projection ($O(N d r + d r^2)$, `-21.4%` anchor drift) + fused 3-GEMM micro-expert dispatch + incremental expert-only rollback snapshots (`>90%` RAM savings).
+   - **4-Stage Zero-Forgetting Organic Growth (`DevelopmentalGrowthController`)**: Function-preserving MoE expert expansion (`grow_moe_experts` / `AdditiveMoEBank`), lossless depth growth (`grow_backbone_layers`), width growth (`grow_d_model`), and progressive FFN widening — verified **`1.41M → 8.71M` (`6.16×`)** with exact `0.0` `save_soul/load_soul` round-trip.
+4. **GICSB v2: Zero-Text Pure-Tensor Cross-Generation Soul Bus** (`neural/soul_bus.py`):
+   - Generation-Invariant Canonical Soul Bus (`.soulbus.pt`) with bilateral Read + Write-ABI alignment (freezing target backbone) and PCIe-style append-only bus widening — zero-shot cross-architecture hot-plug verified on `4L d=128 → 6L d=192` (`0% → 87.5%`) and `64D → 96D` (`0% → 100.0%`) with `0.0%` target trunk drift.
+5. **3-Stage Training CLI & Native PyTorch FSDP** (`neural/trainer.py`):
+   - Unified `--stage pretrain | coconut | grpo` pipeline plus native `--fsdp` sharding and `--compile`, alongside new presets: `adhara25_tiny`, `adhara25_reasoner_tiny`, `adhara25_sandbox`, `adhara25_0.5b`, and `adhara25_1.5b_moe`.
 
 ---
 
@@ -73,10 +97,10 @@ All source code and official weights are released under **[Apache-2.0](LICENSE)*
 ### 1. Install
 
 ```bash
-git clone https://github.com/umr-xiaomai/Adhara2.git
-cd Adhara2
+git clone https://github.com/umr-xiaomai/Adhara.git
+cd Adhara
 
-# Fast CPU install (demo + full 125-test suite)
+# Fast CPU install (demo + full 153-test suite)
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements-dev.txt
 
@@ -134,6 +158,27 @@ Defined in [neural/config.py](neural/config.py). `mid`, `pro`, `1b`, and `xl` us
 | **`1b`** | **`24` (`18 / 6`)** | **`1792 / 5056`** | **`14 / 2`** | **`1,033.69M`** | **`25.17M`** | **`1,058.86M`** | **`0.82 GB`** | **`6.07 GB`** | **`12.07 GB`** | **`Adhara2-1B`** (A800 80G flagship, 1M/2M ready) |
 | `xl` | `24` (`18 / 6`) | `2048 / 5888` | `16 / 4` | `1,390.10M` | `39.32M` | **`1,429.43M`** | `1.64 GB` | `12.14 GB` | `24.14 GB` | Multi-GPU A800/A100 |
 
+### Adhara2.5 Presets (`O(L)` Gated DeltaNet + Learned NSA++ + Deep Reasoning)
+
+| Preset | Architecture (`Linear / Sparse Global`) | `d_model` | MoE / Reasoning Core | Target Use |
+| --- | --- | ---: | --- | --- |
+| `adhara25_tiny` | `4L` (`3` DeltaNet / `1` Sparse GQA) | `128` | Dense + `SemanticHead` | Fast CPU CI & mechanism verification |
+| `adhara25_reasoner_tiny` | `4L` (`3` DeltaNet / `1` Sparse GQA) | `128` | Full-Block `LatentRecurrentCore` + `<MEM>` Thought + PRM | Deep reasoning & Agentic GRPO/RLVR CI |
+| `adhara25_sandbox` | `12L` (`10` DeltaNet / `2` Sparse GQA) | `768` | `121.2M` Dense + `SemanticHead` + Context-Dropout | Single RTX 3060 12GB (`128K` in `2.27 GiB` VRAM) |
+| **`adhara25_0.5b`** | **`24L` (`21` DeltaNet / `3` Sparse GQA)** | **`1280`** | **Dense + Learned NSA++ + Latent Core + PRM + `<MEM>`** | **500M dense seed (`32K → 128K+` native)** |
+| **`adhara25_1.5b_moe`** | **`24L` (`21` DeltaNet / `3` Sparse GQA)** | **`1024`** | **Shared + `8×` Top-2 MoE (~1.5B total / ~450M active) + Full Reasoning** | **Frontier sparse MoE seed (ready for 4-stage growth & FSDP)** |
+
+```bash
+# Run Adhara2.5 3-stage training CLI (supports --fsdp and --compile)
+python -m neural.trainer --stage pretrain --preset adhara25_0.5b --corpus corpora/train.jsonl --soul-dir souls/adhara25_0.5b
+python -m neural.trainer --stage coconut  --soul-dir souls/adhara25_0.5b --corpus corpora/train.jsonl
+python -m neural.trainer --stage grpo     --soul-dir souls/adhara25_0.5b
+
+# Benchmark 2K -> 128K NIAH, no-context DeltaNet overwrite & SemanticHead isotropy
+python scripts/bench_adhara25.py --device auto
+python scripts/eval_adhara25_longctx.py --soul-dir souls/adhara25_sandbox --device auto
+```
+
 ---
 
 ## Corpus Recipe, Training & Pure-Neural Evaluation
@@ -180,20 +225,20 @@ python scripts/export_model_release.py \
 python -B -m pytest -q -p no:cacheprovider tests
 ```
 
-All **125 tests** cover the AST anti-LLM/anti-hardcoding firewall, ByteBPE zero-`<UNK>` round-trips, Titans BOS document isolation, counterfactual recall gradients, evidence/lab/guarded-sleep rollback, progressive micro-experts, self-embedded semantic ledger, and personalized SimPO sleep.
+All **153 tests** cover the AST anti-LLM/anti-hardcoding firewall, ByteBPE zero-`<UNK>` round-trips, Titans BOS document isolation, counterfactual recall gradients, evidence/lab/guarded-sleep rollback, progressive micro-experts, `Adhara2.5` Chunkwise Gated DeltaNet & Learned NSA++ block-sparse attention, Nyström Sketch-ONSP, GICSB v2 zero-text cross-gen hot-plug transfer, Full-Block Latent Recursion + Coconut `<MEM>` + PRM search, multi-turn Agentic RLVR/GRPO, and 6× 4-stage zero-forgetting developmental growth.
 
 ---
 
 ## Community Roadmap: Toward a `≤ 8B` Local Self-Growing Brain
 
-Our north star is a **local-first `≤ 8B` dense backbone** that any individual can host on consumer hardware and grow over months of real conversation via isolated micro-experts and guarded sleep:
+Our north star is a **local-first `≤ 8B` self-growing brain** that any individual can host on consumer hardware and evolve over months of real interaction via isolated micro-experts, dreaming RLVR, and guarded sleep (see full architecture roadmap in [docs/ADHARA_FRONTIER_ROADMAP.md](docs/ADHARA_FRONTIER_ROADMAP.md)):
 
-- [x] **Adhara2 Core Engine (`v1.0.0`)**: Titans live fast weights, counterfactual no-context recall, guarded 64-probe sleep, routed `SwiGLUMicroExpert` growth, self-embedded semantic ledger, personalized SimPO sleep, CUDA + Ascend NPU DDP.
+- [x] **Adhara2 Core Engine (`v1.0.1`, preserved on `release/adhara2`)**: Titans live fast weights, counterfactual no-context recall, guarded 64-probe sleep, routed `SwiGLUMicroExpert` growth, self-embedded semantic ledger, personalized SimPO sleep, CUDA + Ascend NPU DDP.
 - [x] **`hoilai-ltd/Adhara2-0.3B` Public Checkpoint & Code Release** (`47.5k` steps / `3.11B` tokens + `459` SimPO pairs; `eval_recall` `history_only = 79.17%`, `memory_only = 50.00%`; `eval_lifetime` post-sleep `retained 33.33% → 66.67%` persisting across reload — see [MODEL_CARD.md](MODEL_CARD.md)).
+- [x] **Adhara2.5 Frontier Architecture (`v2.5.0` on `main`)**: 7:1 $O(L)$ Chunkwise Gated DeltaNet + Learned NSA++ Block-Sparse GQA + Sparse MoE, Full-Block Latent Recursion + Coconut `<MEM>` + PRM Search + Multi-Turn Agentic RLVR/GRPO, Nyström Sketch-ONSP, 6× 4-Stage Developmental Growth, GICSB v2 Zero-Text Cross-Gen Hot-Plug ABI, 3-Stage CLI & Native PyTorch `--fsdp`.
 - [ ] **Open Community Scaling Goals** (contributions & compute grants welcome — see [CONTRIBUTING.md](CONTRIBUTING.md)):
-  - FSDP2 / ZeRO-3 + 128K Ring/Context Parallelism for `Adhara2-1B → 4B → 8B` dense live-weight pretraining.
-  - Autonomous document self-learning pipeline (chunking → hypothesis testing → micro-expert consolidation).
-  - Quantized slow backbone (INT4/FP8) + full-precision active fast weights & micro-experts for consumer GPUs.
+  - Pretrain **`Adhara2.5-0.5B`** & **`Adhara2.5-1.5B-A0.45B MoE`** long-context + deep-reasoning checkpoints on multi-GPU clusters (FSDP + 3-stage `pretrain → coconut → grpo`).
+  - Scale toward `Adhara3` native early-fusion multimodal + JEPA causal world-state pretraining and quantized slow backbone + full-precision active fast weights/micro-experts.
 
 ---
 
@@ -207,6 +252,6 @@ Released under the **[Apache License 2.0](LICENSE)** for both code and official 
   author  = {HoiLai (hoilai-ltd) and Adhara2 Contributors},
   year    = {2026},
   license = {Apache-2.0},
-  url     = {https://github.com/umr-xiaomai/Adhara2}
+  url     = {https://github.com/umr-xiaomai/Adhara}
 }
 ```

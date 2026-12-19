@@ -39,6 +39,8 @@ import torch
 from .homeostasis import Homeostasis
 
 from .config import default_latent_state
+from .linear_delta import GatedDeltaNetLayer
+from .memory_layer import NeuralLongTermMemory
 from .model import AdharaNeuralBrain
 from .sleep_replay import ReplayEpisode, SurpriseReplayBuffer
 
@@ -206,8 +208,8 @@ class UserMemorySlot:
     """Isolated per-user neural fast-weight memory, grown banks, 16D latent state & 128K short-term stream."""
 
     user_id: str
-    # Compact CPU tensors (bf16/fp16) per layer: list of (W1, W2, S1, S2, updates)
-    layers: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]]
+    # Compact CPU tensors per layer: (W1, W2, S1, S2, updates) for Titans MLP, ("delta", S, updates), or ("none",)
+    layers: list[tuple[Any, ...]]
     # Isolated per-layer dynamically grown memory banks (neurogenesis)
     grown_banks: list[list[dict[str, Any]]] = field(default_factory=list)
     homeostasis_values: tuple[float, float, float, float] = (0.85, 0.15, 0.05, 0.55)
@@ -290,16 +292,22 @@ class PerUserMemoryPool:
     def _slot_path(self, user_id: str) -> Path:
         return self.users_dir / f"{user_storage_key(user_id)}.pt"
 
-    def _fresh_layers_from_init(self) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]]:
-        """Clone pristine consolidated priors (W1_init, W2_init) for a brand-new user (zero cross-user leakage)."""
-        out = []
+    def _fresh_layers_from_init(self) -> list[tuple[Any, ...]]:
+        """Clone pristine consolidated priors for a brand-new user (zero cross-user leakage)."""
+        out: list[tuple[Any, ...]] = []
         for blk in self.model.blocks:
             m = blk.memory
-            w1 = m.W1_init.detach().to(device="cpu", dtype=self.storage_dtype).clone()
-            w2 = m.W2_init.detach().to(device="cpu", dtype=self.storage_dtype).clone()
-            s1 = torch.zeros_like(w1)
-            s2 = torch.zeros_like(w2)
-            out.append((w1, w2, s1, s2, 0))
+            if isinstance(m, NeuralLongTermMemory):
+                w1 = m.W1_init.detach().to(device="cpu", dtype=self.storage_dtype).clone()
+                w2 = m.W2_init.detach().to(device="cpu", dtype=self.storage_dtype).clone()
+                s1 = torch.zeros_like(w1)
+                s2 = torch.zeros_like(w2)
+                out.append((w1, w2, s1, s2, 0))
+            elif isinstance(m, GatedDeltaNetLayer):
+                s_init = m.S_init.detach().to(device="cpu", dtype=torch.float32).clone()
+                out.append(("delta", s_init, 0))
+            else:
+                out.append(("none",))
         return out
 
     def _fresh_grown_banks(self) -> list[list[dict[str, Any]]]:
@@ -309,20 +317,21 @@ class PerUserMemoryPool:
         out: list[list[dict[str, Any]]] = []
         for blk in self.model.blocks:
             layer_banks: list[dict[str, Any]] = []
-            for item in blk.memory.export_grown_banks():
-                layer_banks.append(
-                    {
-                        "W1": item["W1"].to(device="cpu", dtype=self.storage_dtype).clone(),
-                        "W2": item["W2"].to(device="cpu", dtype=self.storage_dtype).clone(),
-                        "S1": item["S1"].to(device="cpu", dtype=self.storage_dtype).clone(),
-                        "S2": item["S2"].to(device="cpu", dtype=self.storage_dtype).clone(),
-                        "centroid": item["centroid"].to(device="cpu", dtype=self.storage_dtype).clone(),
-                        "updates": int(item.get("updates", 0)),
-                        "created_at": float(item.get("created_at", 0.0)),
-                        "last_accessed_at": float(item.get("last_accessed_at", item.get("created_at", 0.0))),
-                        "pinned": bool(item.get("pinned", False)),
-                    }
-                )
+            if blk.memory is not None:
+                for item in blk.memory.export_grown_banks():
+                    layer_banks.append(
+                        {
+                            "W1": item["W1"].to(device="cpu", dtype=self.storage_dtype).clone(),
+                            "W2": item["W2"].to(device="cpu", dtype=self.storage_dtype).clone(),
+                            "S1": item["S1"].to(device="cpu", dtype=self.storage_dtype).clone(),
+                            "S2": item["S2"].to(device="cpu", dtype=self.storage_dtype).clone(),
+                            "centroid": item["centroid"].to(device="cpu", dtype=self.storage_dtype).clone(),
+                            "updates": int(item.get("updates", 0)),
+                            "created_at": float(item.get("created_at", 0.0)),
+                            "last_accessed_at": float(item.get("last_accessed_at", item.get("created_at", 0.0))),
+                            "pinned": bool(item.get("pinned", False)),
+                        }
+                    )
             out.append(layer_banks)
         return out
 
@@ -339,18 +348,29 @@ class PerUserMemoryPool:
         existing: UserMemorySlot | None = None,
         latent_state: list[float] | None = None,
     ) -> UserMemorySlot:
-        layers = []
+        layers: list[tuple[Any, ...]] = []
         for blk in self.model.blocks:
             m = blk.memory
-            layers.append(
-                (
-                    m.live_W1.detach().to(device="cpu", dtype=self.storage_dtype).clone(),
-                    m.live_W2.detach().to(device="cpu", dtype=self.storage_dtype).clone(),
-                    m.live_S1.detach().to(device="cpu", dtype=self.storage_dtype).clone(),
-                    m.live_S2.detach().to(device="cpu", dtype=self.storage_dtype).clone(),
-                    int(m.live_updates.item()),
+            if isinstance(m, NeuralLongTermMemory):
+                layers.append(
+                    (
+                        m.live_W1.detach().to(device="cpu", dtype=self.storage_dtype).clone(),
+                        m.live_W2.detach().to(device="cpu", dtype=self.storage_dtype).clone(),
+                        m.live_S1.detach().to(device="cpu", dtype=self.storage_dtype).clone(),
+                        m.live_S2.detach().to(device="cpu", dtype=self.storage_dtype).clone(),
+                        int(m.live_updates.item()),
+                    )
                 )
-            )
+            elif isinstance(m, GatedDeltaNetLayer):
+                layers.append(
+                    (
+                        "delta",
+                        m.live_S.detach().to(device="cpu", dtype=torch.float32).clone(),
+                        int(m.live_updates.item()),
+                    )
+                )
+            else:
+                layers.append(("none",))
         grown_banks = self._capture_grown_banks_from_model()
         if existing is not None:
             existing.layers = layers
@@ -377,15 +397,21 @@ class PerUserMemoryPool:
         homeostasis: Homeostasis,
         latent_state: list[float] | None = None,
     ) -> None:
-        for idx, (blk, (w1, w2, s1, s2, upd)) in enumerate(zip(self.model.blocks, slot.layers)):
+        for idx, (blk, layer_data) in enumerate(zip(self.model.blocks, slot.layers)):
             m = blk.memory
-            m.live_W1.copy_(w1.to(device=m.live_W1.device, dtype=m.live_W1.dtype))
-            m.live_W2.copy_(w2.to(device=m.live_W2.device, dtype=m.live_W2.dtype))
-            m.live_S1.copy_(s1.to(device=m.live_S1.device, dtype=m.live_S1.dtype))
-            m.live_S2.copy_(s2.to(device=m.live_S2.device, dtype=m.live_S2.dtype))
-            m.live_updates.fill_(int(upd))
-            layer_banks = slot.grown_banks[idx] if idx < len(slot.grown_banks) else []
-            m.load_grown_banks(layer_banks)
+            if isinstance(m, NeuralLongTermMemory) and len(layer_data) == 5:
+                w1, w2, s1, s2, upd = layer_data
+                m.live_W1.copy_(w1.to(device=m.live_W1.device, dtype=m.live_W1.dtype))
+                m.live_W2.copy_(w2.to(device=m.live_W2.device, dtype=m.live_W2.dtype))
+                m.live_S1.copy_(s1.to(device=m.live_S1.device, dtype=m.live_S1.dtype))
+                m.live_S2.copy_(s2.to(device=m.live_S2.device, dtype=m.live_S2.dtype))
+                m.live_updates.fill_(int(upd))
+                layer_banks = slot.grown_banks[idx] if idx < len(slot.grown_banks) else []
+                m.load_grown_banks(layer_banks)
+            elif isinstance(m, GatedDeltaNetLayer) and len(layer_data) == 3 and layer_data[0] == "delta":
+                _, live_s, upd = layer_data
+                m.live_S.copy_(live_s.to(device=m.live_S.device, dtype=m.live_S.dtype))
+                m.live_updates.fill_(int(upd))
         homeostasis.restore(slot.homeostasis_values)
         if latent_state is not None:
             latent_state[:] = self._normalize_latent(slot.latent_state)
@@ -395,12 +421,18 @@ class PerUserMemoryPool:
             return
         path = self._slot_path(slot.user_id)
         tmp = path.with_suffix(".pt.tmp")
+        serialized_layers: list[dict[str, Any]] = []
+        for entry in slot.layers:
+            if len(entry) == 5:
+                w1, w2, s1, s2, upd = entry
+                serialized_layers.append({"kind": "mlp", "w1": w1, "w2": w2, "s1": s1, "s2": s2, "updates": upd})
+            elif len(entry) == 3 and entry[0] == "delta":
+                serialized_layers.append({"kind": "delta", "live_s": entry[1], "updates": entry[2]})
+            else:
+                serialized_layers.append({"kind": "none"})
         payload = {
             "user_id": slot.user_id,
-            "layers": [
-                {"w1": w1, "w2": w2, "s1": s1, "s2": s2, "updates": upd}
-                for (w1, w2, s1, s2, upd) in slot.layers
-            ],
+            "layers": serialized_layers,
             "grown_banks": slot.grown_banks,
             "homeostasis_values": list(slot.homeostasis_values),
             "latent_state": list(slot.latent_state),
@@ -425,16 +457,23 @@ class PerUserMemoryPool:
             raw_layers = payload.get("layers") or []
             if len(raw_layers) != len(self.model.blocks):
                 return None
-            layers = [
-                (
-                    item["w1"].to(dtype=self.storage_dtype),
-                    item["w2"].to(dtype=self.storage_dtype),
-                    item["s1"].to(dtype=self.storage_dtype),
-                    item["s2"].to(dtype=self.storage_dtype),
-                    int(item.get("updates", 0)),
-                )
-                for item in raw_layers
-            ]
+            layers: list[tuple[Any, ...]] = []
+            for item in raw_layers:
+                kind = item.get("kind", "mlp")
+                if kind == "delta":
+                    layers.append(("delta", item["live_s"].to(dtype=torch.float32), int(item.get("updates", 0))))
+                elif kind == "none":
+                    layers.append(("none",))
+                else:
+                    layers.append(
+                        (
+                            item["w1"].to(dtype=self.storage_dtype),
+                            item["w2"].to(dtype=self.storage_dtype),
+                            item["s1"].to(dtype=self.storage_dtype),
+                            item["s2"].to(dtype=self.storage_dtype),
+                            int(item.get("updates", 0)),
+                        )
+                    )
             raw_grown = payload.get("grown_banks")
             if isinstance(raw_grown, list) and len(raw_grown) == len(self.model.blocks):
                 grown_banks: list[list[dict[str, Any]]] = []

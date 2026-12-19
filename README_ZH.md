@@ -1,24 +1,48 @@
-# Adhara2（弧矢七）— 零预训练自生长活体神经大脑
+# Adhara2 / Adhara2.5（弧矢七）— 零预训练自生长活体神经大脑
 
 <p align="center">
-  <a href="README.md">English</a> | <b>简体中文</b> | <a href="ARCHITECTURE.md">架构文档</a> | <a href="MODEL_CARD.md">Model Card</a> | <a href="CONTRIBUTING.md">参与贡献</a>
+  <a href="README.md">English</a> | <b>简体中文</b> | <a href="ARCHITECTURE.md">架构文档</a> | <a href="docs/ADHARA_FRONTIER_ROADMAP.md">前沿演进路线图</a> | <a href="MODEL_CARD.md">Model Card</a> | <a href="CONTRIBUTING.md">参与贡献</a>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License: Apache-2.0"></a>
+  <a href="https://github.com/umr-xiaomai/Adhara/releases"><img src="https://img.shields.io/badge/Release-v2.5.0%20(Adhara2.5)-6f42c1.svg" alt="Release v2.5.0"></a>
   <a href="https://huggingface.co/hoilai-ltd/Adhara2-0.3B"><img src="https://img.shields.io/badge/Hugging%20Face-Adhara2--0.3B-FFD21E.svg" alt="Hugging Face Adhara2-0.3B"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB.svg" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/PyTorch-2.1%2B%20%7C%20CUDA%20%7C%20Ascend%20NPU-EE4C2C.svg" alt="PyTorch">
   <img src="https://img.shields.io/badge/Pretrained%20LLM-0%25%20From%20Scratch-2ea44f.svg" alt="Zero Pretrained LLM">
-  <img src="https://img.shields.io/badge/Tests-125%20Passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-153%20Passed-brightgreen.svg" alt="Tests">
 </p>
 
 > **训练结束，生长开始（When Training Ends, Growth Begins）。**
-> **Adhara2（弧矢七）** 是 **HoiLai（[`hoilai-ltd`](https://huggingface.co/hoilai-ltd)）** 推出的**零预训练基座、显存动态权重可生长、可在持续对话中自主修改自身参数并按需长出新微专家**的开源活体记忆神经大脑（代码发布版 `v1.0.0`）。
+> **Adhara2 / Adhara2.5（弧矢七）** 是 **HoiLai（[`hoilai-ltd`](https://huggingface.co/hoilai-ltd)）** 推出的**零预训练基座、显存动态权重可生长、可在持续交互中自主修改参数并按需长出新脑区**的开源活体神经大脑（当前 `main` 分支发布版 **`v2.5.0`**）。
+>
+> **分支与兼容性承诺**：`main` 分支现已完整升级至 **`Adhara2.5` (`v2.5.0`)**，同时对已发布的 [`hoilai-ltd/Adhara2-0.3B`](https://huggingface.co/hoilai-ltd/Adhara2-0.3B) 权重保持 **100% `strict=True` 向下兼容**；经典 **`Adhara2` (`v1.0.1`)** 完整代码永久保留在 [`release/adhara2`](https://github.com/umr-xiaomai/Adhara/tree/release/adhara2) 分支与 [`v1.0.1`](https://github.com/umr-xiaomai/Adhara/tree/v1.0.1) 标签中。
 
 > **在 HoiLai Adhara2 家族中的定位**
 > - **`Adhara2-WSV`（已开源）**：[`Adhara2-WSV-Pulsar-12B`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Pulsar-12B)、[`Adhara2-WSV-Horizon-27B-Preview`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Horizon-27B-Preview) —— 面向物理世界状态视觉与具身感知支线；
 > - **`Adhara2` Live Neural Brain（本仓库）**：**彻底不依赖任何外部预训练大模型**，从纯随机权重与自研字节级分词起步，让模型在日常聊天中通过 Titans 显存快权重实时改写记忆、在保护性睡眠中用你的反馈微调自身权重、并在冻结旧知识的前提下原地长出专属路由微专家——致力于打造普通本地显存即可养大的 `≤ 8B` 活体数字生命大脑。
+
+---
+
+## Adhara2.5 (`v2.5.0`) 重磅架构升级
+
+`Adhara2.5` 在保持 100% 纯原生 PyTorch、零外部大模型库的前提下，将 `Adhara2` 活体大脑全面进化为**$O(L)$ 线性长程混合骨架 + 原生深度潜空间推理 + 多轮工具交互 RLVR + 四维零遗忘自生长 + 跨代纯权重热插拔**架构：
+
+1. **7:1 $O(L)$ 分块 Gated DeltaNet + Learned NSA++ 块稀疏 GQA + 稀疏 MoE**（[neural/linear_delta.py](neural/linear_delta.py)、[neural/sparse_modules.py](neural/sparse_modules.py)）：
+   - 严格数学等价的 WY 分块递归 `GatedDeltaNetLayer`（支持 `<BOS>` 跨文档隔离与 $O(1)$ 流式推理状态 `live_S`），配合 **Context-Dropout** 迫使快权重主动激活；单张 RTX 3060 12GB（`adhara25_sandbox`, 121.2M）实测：**`128K` 上下文仅占 `2.27 GiB` 显存（`6.75s`）**、无原文 DeltaNet 覆写回忆 **`25% → 100%`**、`SemanticHead` 对比各向同性边际 **`0.0427 → 0.5735`（提升 `13.4×`）**。
+   - 全局稀疏注意力层支持可学习显著性块压缩（`Learned NSA++`），FFN 支持 DeepSeek 风格 Shared + Top-K Routed `SparseMoESwiGLU`。
+2. **原生深度潜空间推理核 + 多轮工具交互梦境 RLVR / GRPO**（[neural/sparse_modules.py](neural/sparse_modules.py)、[neural/rlvr.py](neural/rlvr.py)）：
+   - **全块输入锚定因果 `LatentRecurrentCore`**：每步潜空间迭代包含原问题门控注入 + 严格因果 RoPE 跨词重扫 + SwiGLU 推演，支持 ACT 自适应停机、逐层步 KV 缓存与 **Test-Time Depth Scaling**（测试时任意拉长思考步数）。
+   - **连续潜空间思维链（`ContinuousThoughtProjector`）+ 原生过程价值头（`ProcessValueHead`）**：支持 Coconut 风格无损连续 `<MEM>` 叠加态思考，并由 $V(h_t)\in(0,1)$ 驱动 `reason_with_search()` 进行 PRM 剪枝回溯。
+   - **闭环梦境自我博弈引擎（`DreamingGRPOTrainer`）**：纯 PyTorch 无参考多轮 PPO-Clip GRPO + 熵正则 + 客观验证器（`ExactMathVerifier`、`SymbolicRuleVerifier`、隔离进程 `PythonUnitTestVerifier`）+ 多轮工具沙盒（`MathScratchpadToolEnv`、`PythonREPLToolEnv`）+ 5 级 ZPD `AdaptiveCurriculumProposer`（纯 0/1 客观奖励自我博弈实测 `25% → 100%` 贪心 / `96.88%` rollout）。
+3. **事件驱动神经发生、Nyström Sketch-ONSP 与 6× 四维零遗忘发育生长**（[neural/neurogenic.py](neural/neurogenic.py)、[neural/growth.py](neural/growth.py)）：
+   - **事件驱动三路可塑性 + 流式 `Sketch-ONSP`**：单遍流式低秩正交零空间投影（$O(N d r + d r^2)$，旧能力锚点漂移再降 `-21.4%`）+ 融合 3-GEMM 微专家调度 + 仅微专家增量快照回滚（内存开销降低 `>90%`）。
+   - **四阶段零遗忘发育生长控制器（`DevelopmentalGrowthController`）**：支持 MoE 专家无损扩容（`grow_moe_experts` / `AdditiveMoEBank`）、加层（`grow_backbone_layers`）、加宽（`grow_d_model`）与 FFN 拓宽——实测 **`1.41M → 8.71M`（`6.16×` 参数生长）** 且 `save_soul/load_soul` 往返误差严格为 `0.0`。
+4. **GICSB v2：跨代零文本纯张量灵魂总线**（[neural/soul_bus.py](neural/soul_bus.py)）：
+   - 跨代不变规范神经总线（`.soulbus.pt`），采用冻结新代主干的双边 Read+Write ABI 对齐与 PCIe 追加式扩宽——零文本、零历史重放跨代热插拔实测：`4L d=128 → 6L d=192`（`0% → 87.5%`）、总线扩宽 `64D → 96D`（`0% → 100.0%`），目标代主干漂移严格 `0.0%`。
+5. **三阶段训练 CLI 与原生 PyTorch `--fsdp`**（[neural/trainer.py](neural/trainer.py)）：
+   - 统一 `python -m neural.trainer --stage pretrain | coconut | grpo` 入口，内置原生 `--fsdp` 分布式显存切分与 `--compile`，新增 `adhara25_tiny`、`adhara25_reasoner_tiny`、`adhara25_sandbox`、`adhara25_0.5b` 与 `adhara25_1.5b_moe` 预设。
 
 ---
 
@@ -50,8 +74,8 @@
 ### 1. 安装依赖
 
 ```bash
-git clone https://github.com/umr-xiaomai/Adhara2.git
-cd Adhara2
+git clone https://github.com/umr-xiaomai/Adhara.git
+cd Adhara
 
 # 纯 CPU 体验 / 开发测试（轻量极速）
 pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -100,12 +124,18 @@ python -m neural.serve \
 ## 目录结构
 
 ```text
-Adhara2/
+Adhara/
 ├── neural/                 # 核心神经大脑、显存动态快权重、自生长微专家、训练、推理、评测与 Web UI
-│   ├── config.py           #   模型预设（tiny..xl/1b）、16D 无标签潜态、GQA+混合注意力与 KV 估算
+│   ├── config.py           #   模型预设（tiny..xl/1b & adhara25_*）、16D 无标签潜态、GQA/DeltaNet 配置与 KV 估算
 │   ├── tokenizer.py        #   从零训练的 UTF-8 字节级 ByteBPE（32,768 词表，0 <UNK>）
 │   ├── memory_layer.py     #   Titans 动态快权重、BOS 跨文档隔离、可导反事实写入、神经发生与修剪
-│   ├── model.py            #   AdharaNeuralBrain、3:1 局部4K/全局YaRN、层/宽生长、路由微专家与 1M/2M 扩展
+│   ├── linear_delta.py     #   Adhara2.5 O(L) WY 分块 Gated DeltaNet、BOS 隔离与 O(1) 流式快权重状态
+│   ├── sparse_modules.py   #   Learned NSA++ 块稀疏 GQA、稀疏 MoE、全块潜空间递归核、连续 <MEM> 与 PRM 价值头
+│   ├── neurogenic.py       #   事件驱动三路可塑性、Nyström Sketch-ONSP 正交投影与微专家图谱融合/修剪
+│   ├── soul_bus.py         #   GICSB v2 跨代不变规范神经总线（.soulbus.pt 零文本纯权重热插拔 ABI）
+│   ├── rlvr.py             #   闭环梦境 GRPO/RLVR 引擎、客观验证器、多轮工具交互沙盒与 5 级 ZPD 课程器
+│   ├── growth.py           #   四维零遗忘发育生长控制器（MoE 扩容 / 加层 / 加宽 / AdditiveMoEBank）
+│   ├── model.py            #   AdharaNeuralBrain（Adhara2 + Adhara2.5 统一引擎，100% 兼容旧权重 strict=True）
 │   ├── recall.py           #   反事实成对记忆回忆训练与因果打分
 │   ├── eval_recall.py      #   四条件（空白/仅历史/仅记忆/混合）独立回忆对照评测 CLI
 │   ├── evidence.py         #   每用户证据与缺口账本（精确契约 + 零外挂语义混合召回与防歧义拒答）
@@ -125,11 +155,12 @@ Adhara2/
 │   ├── monitor_app.py      #   训练期零显存占用实时大屏、大脑遥测与只读安全预览
 │   ├── openai_compat.py    #   标准 OpenAI /v1 接口（单一自主思考模型 adhara + 后台任务防污染）
 │   └── static/             #   监控台 monitor.html、大脑遥测 brain.html、原生对话 chat.html
-├── scripts/                # 语料配方与清洗脚本、A800/4090/昇腾 910A·910B 训练流水线、权重打包导出脚本
+├── docs/                   # 前沿演进路线图与后续升级备忘录（ADHARA_FRONTIER_ROADMAP.md）
+├── scripts/                # 语料构建（含长程 NIAH/覆写语料）、A800/4090/昇腾流水线、Adhara2.5 基准评测与权重导出
 ├── config/                 # 原创种子语料、459 组偏好对、18 场景回忆题、64 睡眠探针、安全与隐式反馈规则
 ├── deploy/hf_space/        # Hugging Face Free CPU / Docker Space 一键部署套件
 ├── spec/                   # 无原文回忆与持续学习设计规格与独立验收文档
-└── tests/                  # 全量自动化测试与 AST 防火墙（125 passed）
+└── tests/                  # 全量自动化测试与 AST 防火墙（153 passed）
 ```
 
 ---
@@ -149,6 +180,27 @@ Adhara2/
 | `pro` | `20`（`15 / 5`） | `1536 / 4416` | `16 / 4` (4:1) | `682.90M` | `20.97M` | **`703.87M`** | `1.03 GB` | `7.59 GB` | `15.09 GB` | A800/A100 80G 满饱稳健档（~12.5B tok） |
 | **`1b`（主力）** | **`24`（`18 / 6`）** | **`1792 / 5056`** | **`14 / 2` (7:1)** | **`1,033.69M`** | **`25.17M`** | **`1,058.86M`** | **`0.82 GB`** | **`6.07 GB`** | **`12.07 GB`** | **`Adhara2-1B` A800 80G 旗舰档（1M/2M 就绪）** |
 | `xl` | `24`（`18 / 6`） | `2048 / 5888` | `16 / 4` (4:1) | `1,390.10M` | `39.32M` | **`1,429.43M`** | `1.64 GB` | `12.14 GB` | `24.14 GB` | 多卡 A800/A100 / Pro 6000 96G 合训 |
+
+### 1.5 Adhara2.5 新增架构预设（$O(L)$ Gated DeltaNet + Learned NSA++ + 深度潜空间推理）
+
+| 预设 (`--preset`) | 混合层分布（线性 DeltaNet / 块稀疏全局） | `d_model` | MoE / 深度推理组件 | 适用定位 |
+| --- | --- | ---: | --- | --- |
+| `adhara25_tiny` | `4L`（`3` DeltaNet / `1` 块稀疏 GQA） | `128` | 稠密 + `SemanticHead` | CPU 快速 CI 与机制验证 |
+| `adhara25_reasoner_tiny` | `4L`（`3` DeltaNet / `1` 块稀疏 GQA） | `128` | 全块 `LatentRecurrentCore` + 连续 `<MEM>` + PRM | 深度潜空间推理与多轮 Agentic GRPO/RLVR CI |
+| `adhara25_sandbox` | `12L`（`10` DeltaNet / `2` 块稀疏 GQA） | `768` | `121.2M` 稠密 + `SemanticHead` + Context-Dropout | 单张 RTX 3060 12GB 实测（`128K` 仅 `2.27 GiB` 显存） |
+| **`adhara25_0.5b`** | **`24L`（`21` DeltaNet / `3` 块稀疏 GQA）** | **`1280`** | **稠密 + Learned NSA++ + 潜空间递归 + PRM + `<MEM>`** | **500M 稠密种子底座（原生 `32K → 128K+`）** |
+| **`adhara25_1.5b_moe`** | **`24L`（`21` DeltaNet / `3` 块稀疏 GQA）** | **`1024`** | **Shared + `8×` Top-2 MoE（~1.5B 总参 / ~450M 激活）+ 全套深度推理** | **稀疏 MoE 主力种子（支持四阶段发育生长与原生 `--fsdp`）** |
+
+```bash
+# Adhara2.5 三阶段统一训练入口（支持 --fsdp 与 --compile）
+python -m neural.trainer --stage pretrain --preset adhara25_0.5b --corpus corpora/train.jsonl --soul-dir souls/adhara25_0.5b
+python -m neural.trainer --stage coconut  --soul-dir souls/adhara25_0.5b --corpus corpora/train.jsonl
+python -m neural.trainer --stage grpo     --soul-dir souls/adhara25_0.5b
+
+# 运行 2K -> 128K 大海捞针、无原文 DeltaNet 覆写与 SemanticHead 各向同性评测
+python scripts/bench_adhara25.py --device auto
+python scripts/eval_adhara25_longctx.py --soul-dir souls/adhara25_sandbox --device auto
+```
 
 ### 2. 训练算力、显存与时长估算
 
@@ -308,20 +360,20 @@ pip install -r requirements-dev.txt
 python -B -m pytest -q -p no:cacheprovider tests
 ```
 
-全部 **125 项测试** 覆盖零预训练/零硬编码中文 AST 防火墙、ByteBPE 零 `<UNK>` 编解码、Titans 跨文档 BOS 隔离、反事实无原文回忆、证据账本/实验台/64 探针保护性睡眠回滚，以及路由微专家自生长、语义账本与个性化 SimPO 睡眠。
+全部 **153 项测试** 覆盖零预训练/零硬编码中文 AST 防火墙、ByteBPE 零 `<UNK>` 编解码、Titans 跨文档 BOS 隔离、反事实无原文回忆、证据账本/实验台/64 探针保护性睡眠回滚、路由微专家自生长，以及 **`Adhara2.5` 分块 Gated DeltaNet、Learned NSA++ 块稀疏注意力、Nyström Sketch-ONSP、GICSB v2 零文本跨代热插拔、全块潜空间递归 + Coconut `<MEM>` + PRM 回溯、多轮 Agentic RLVR/GRPO 与 6× 四阶段零遗忘发育生长**。
 
 ---
 
 ## 六、社区共创路线图：迈向 `≤ 8B` 本地自生长活体大脑
 
-我们的目标不是拼参数榜单，而是让**每一个普通人都能在本地显卡上养大一个会自己记住你、自己长参数、永远不遗忘旧回忆的 `≤ 8B` 活体神经大脑**：
+我们的目标不是拼参数榜单，而是让**每一个普通人都能在本地显卡上养大一个会自己记住你、自己长参数、永远不遗忘旧回忆的 `≤ 8B` 活体神经大脑**（完整终极演进备忘录见 [docs/ADHARA_FRONTIER_ROADMAP.md](docs/ADHARA_FRONTIER_ROADMAP.md)）：
 
-- [x] **Adhara2 核心引擎（`v1.0.0`）**：3:1 混合注意力 + Titans 活体快权重 + 无原文反事实回忆 + 证据账本与自主实验台 + 64 探针保护性睡眠 + 路由微专家自生长 + 隐式负反馈个性化 SimPO 睡眠 + CUDA/昇腾 DDP 管线
+- [x] **Adhara2 核心引擎（`v1.0.1`，永久保留于 `release/adhara2` 分支）**：3:1 混合注意力 + Titans 活体快权重 + 无原文反事实回忆 + 证据账本与自主实验台 + 64 探针保护性睡眠 + 路由微专家自生长 + 隐式负反馈个性化 SimPO 睡眠 + CUDA/昇腾 DDP 管线
 - [x] **`hoilai-ltd/Adhara2-0.3B` 开源权重与代码同步发布**（`47.5k` 步 / `3.11B` tokens + `459` 对 SimPO 对齐；`eval_recall` `history_only = 79.17%`、`memory_only = 50.00%`；`eval_lifetime` 睡后 `retained 33.33% → 66.67%` 跨重启保持，完整 JSON 见仓库与 [MODEL_CARD.md](MODEL_CARD.md)）
+- [x] **Adhara2.5 前沿架构全量落地（`v2.5.0` 已合入 `main`）**：7:1 $O(L)$ 分块 Gated DeltaNet + Learned NSA++ 块稀疏 GQA + 稀疏 MoE + 全块潜空间递归推理/Coconut `<MEM>`/PRM 搜索/多轮工具交互 RLVR + Nyström Sketch-ONSP + 6× 四阶段零遗忘发育生长 + GICSB v2 零文本跨代灵魂总线 + 三阶段训练 CLI 与原生 `--fsdp`
 - [ ] **下一阶段社区共创方向**（欢迎 PR、算力赞助与学术合作，见 [CONTRIBUTING.md](CONTRIBUTING.md)）：
-  - `Adhara2-1B → 4B → 8B` 稠密活体基座规模化训练（FSDP2 / ZeRO-3 + 128K Ring/Context Parallelism）
-  - 文档阅读自主学习闭环（自动分块 → 提取假设 → 自测验证 → 沉淀进专属微专家）
-  - INT4 / FP8 量化主干 + FP16/BF16 活跃快权重与微专家混合推理（让 `8B` 在消费级单卡流畅自生长）
+  - 启动 **`Adhara2.5-0.5B`** 与 **`Adhara2.5-1.5B-A0.45B MoE`** 长程推理基座规模化预训练（三阶段 `pretrain → coconut → grpo` + FSDP）
+  - 迈向 `Adhara3` 原生全模态早融合 + JEPA 潜世界因果预测双目标，以及 INT4/FP8 量化主干 + 高精度活体快权重/微专家混合推理
 
 ---
 
@@ -335,6 +387,6 @@ python -B -m pytest -q -p no:cacheprovider tests
   author  = {HoiLai (hoilai-ltd) and Adhara2 Contributors},
   year    = {2026},
   license = {Apache-2.0},
-  url     = {https://github.com/umr-xiaomai/Adhara2}
+  url     = {https://github.com/umr-xiaomai/Adhara}
 }
 ```

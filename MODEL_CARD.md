@@ -28,7 +28,7 @@ tags:
 Alongside HoiLai's physical world-state vision branch ([`Adhara2-WSV-Pulsar-12B`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Pulsar-12B) & [`Adhara2-WSV-Horizon-27B-Preview`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Horizon-27B-Preview)), this release packages **both the complete standalone pure-PyTorch codebase (`neural/`, `config/`, `scripts/`, `tests/`) and the clean exported `BF16` weights (`soul.pt`, `config.json`, `tokenizer.json`, `meta.json`)** so you can clone, verify, serve, and grow the network in one place.
 
 - **Organization**: [HoiLai (`hoilai-ltd`)](https://huggingface.co/hoilai-ltd)
-- **GitHub Source Code**: [`umr-xiaomai/Adhara2`](https://github.com/umr-xiaomai/Adhara2)
+- **GitHub Source Code**: [`umr-xiaomai/Adhara`](https://github.com/umr-xiaomai/Adhara)
 - **Hugging Face Weights & Bundle**: [`hoilai-ltd/Adhara2-0.3B`](https://huggingface.co/hoilai-ltd/Adhara2-0.3B)
 - **License**: [Apache-2.0](LICENSE) (both source code and weights)
 - **Live Space Kit**: Ready-to-deploy Docker Space template in [`deploy/hf_space/`](deploy/hf_space/)

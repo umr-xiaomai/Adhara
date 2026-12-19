@@ -142,7 +142,8 @@ def _evaluate_owned_model(
     model.eval()
     # Prior synchronization resets the core bank. Grown banks would still be read and routed to.
     for block in model.blocks:
-        block.memory.grown_banks.clear()
+        if block.memory is not None:
+            block.memory.grown_banks.clear()
 
     scored = []
     by_kind = defaultdict(list)

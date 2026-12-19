@@ -561,6 +561,7 @@ class SleepConsolidator:
         simpo_gamma: float = 0.5,
         simpo_weight: float = 0.35,
         train_experts_only: bool = False,
+        orthogonal_projector: Any | None = None,
     ) -> dict[str, Any]:
         """Run slow-wave replay gradient updates with optional SimPO personalization and expert-only mode."""
         t0 = time.perf_counter()
@@ -644,10 +645,11 @@ class SleepConsolidator:
                 if p.requires_grad
             }
 
+        onsp_ratios: list[float] = []
         optimizer = torch.optim.AdamW(
             trainable_params,
             lr=self.lr,
-            weight_decay=self.weight_decay,
+            weight_decay=0.0 if orthogonal_projector is not None else self.weight_decay,
             betas=(0.9, 0.95),
         )
 
@@ -719,10 +721,19 @@ class SleepConsolidator:
                 total_loss.backward()
                 if _guard_weights is not None and self.anchor_strength > 0.0:
                     self._add_anchor_gradients(_guard_weights)
+                if orthogonal_projector is not None:
+                    orthogonal_projector.project_gradients(self.model)
                 grad_norm = nn.utils.clip_grad_norm_(trainable_params, self.grad_clip)
                 if _guard_weights is not None and not bool(torch.isfinite(grad_norm)):
                     raise _NonFiniteSleepUpdate("non-finite replay gradient norm")
+                prev_fitted = (
+                    orthogonal_projector.capture_fitted_weights(self.model)
+                    if orthogonal_projector is not None
+                    else {}
+                )
                 optimizer.step()
+                if orthogonal_projector is not None and prev_fitted:
+                    onsp_ratios.append(orthogonal_projector.project_parameter_deltas(self.model, prev_fitted))
 
                 for ep in live_batch:
                     ep.rehearsals += 1
@@ -757,5 +768,6 @@ class SleepConsolidator:
             "relaxed_blend": float(relax_blend),
             "drift_before_relax": float(drift_before_relax),
             "drift_after_relax": float(drift_after_relax),
+            "onsp_grad_removed_ratio": round(sum(onsp_ratios) / len(onsp_ratios), 4) if onsp_ratios else 0.0,
             "elapsed_s": round(time.perf_counter() - t0, 4),
         }

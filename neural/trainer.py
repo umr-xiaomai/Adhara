@@ -245,8 +245,10 @@ def _sample_batch_np(
     # Well-conditioned continuous latent internal state sampling (no discrete hand-labeled emotions):
     # - Legacy 4D checkpoints: [energy, boredom, valence, social_drive]
     # - v4.3 16D unlabeled latent state: smooth zero-centered continuous features in [-0.85, +0.85]
-    dim = max(1, int(affect_dim))
-    if dim == 4:
+    dim = max(0, int(affect_dim))
+    if dim == 0:
+        affect = torch.empty((batch_size, 0), device=device, dtype=torch.float32)
+    elif dim == 4:
         energy = torch.empty((batch_size, 1), device=device).uniform_(0.35, 1.0)
         boredom = torch.empty((batch_size, 1), device=device).uniform_(0.0, 0.65)
         valence = torch.empty((batch_size, 1), device=device).uniform_(-0.65, 0.65)
@@ -338,10 +340,62 @@ def _save_offline_soul(
     *,
     tokenizer: ByteBPETokenizer,
     extra_meta: dict[str, Any],
+    train_model: nn.Module | None = None,
+    is_fsdp: bool = False,
+    is_master: bool = True,
 ) -> Path:
-    if all(not block.memory.grown_banks and block.memory.live_updates.item() == 0 for block in model.blocks):
+    if is_fsdp and train_model is not None:
+        from torch.distributed.fsdp import FullStateDictConfig, FullyShardedDataParallel as FSDP, StateDictType
+
+        cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        with FSDP.state_dict_type(train_model, StateDictType.FULL_STATE_DICT, cfg):
+            full_sd = train_model.state_dict()
+        if not is_master:
+            return soul_dir / "soul.pt"
+        return model.save_soul(soul_dir, tokenizer=tokenizer, extra_meta=extra_meta, state_dict_override=full_sd)
+
+    if all(
+        (not getattr(block.memory, "grown_banks", ())) and int(block.memory.live_updates.item()) == 0
+        for block in model.blocks
+        if block.memory is not None
+    ):
         model.sync_live_memory_from_init()
     return model.save_soul(soul_dir, tokenizer=tokenizer, extra_meta=extra_meta)
+
+
+def _wrap_fsdp_model(
+    model: AdharaNeuralBrain,
+    *,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+    local_rank: int,
+) -> tuple[nn.Module, bool]:
+    """Wrap model with PyTorch native FSDP (per-AdharaBlock sharding) for 10B-30B multi-GPU scaling."""
+    try:
+        import functools
+        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, MixedPrecision, ShardingStrategy
+        from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
+
+        from .model import AdharaBlock
+
+        mp = (
+            MixedPrecision(param_dtype=amp_dtype, reduce_dtype=amp_dtype, buffer_dtype=amp_dtype)
+            if amp_dtype in (torch.bfloat16, torch.float16)
+            else None
+        )
+        wrap_policy = functools.partial(transformer_auto_wrap_policy, transformer_layer_cls={AdharaBlock})
+        dev_id = local_rank if device.type == "cuda" else None
+        wrapped = FSDP(
+            model,
+            auto_wrap_policy=wrap_policy,
+            sharding_strategy=ShardingStrategy.FULL_SHARD,
+            mixed_precision=mp,
+            device_id=dev_id,
+            use_orig_params=True,
+        )
+        return wrapped, True
+    except Exception:
+        return model, False
 
 
 def train_from_scratch(
@@ -373,12 +427,15 @@ def train_from_scratch(
     eval_think: bool = False,
     grad_checkpoint: bool = False,
     compile_model: bool = False,
+    use_fsdp: bool = False,
     patience: int = 0,
     min_val_delta: float = 0.002,
     save_best: bool = True,
     restore_best: bool = True,
     recall_every: int = 0,
     recall_weight: float = 0.1,
+    context_dropout_prob: float | None = None,
+    contrastive_weight: float = 0.05,
     seed: int = 42,
     verbose: bool = True,
 ) -> dict[str, Any]:
@@ -563,7 +620,12 @@ def train_from_scratch(
         elif compile_model and dev.type == "npu" and verbose and is_master:
             print("[Adhara v4.3] skipping CUDA torch.compile on Ascend NPU (using native CANN eager mode).", flush=True)
 
-        if is_ddp:
+        is_fsdp = False
+        if is_ddp and use_fsdp:
+            train_model, is_fsdp = _wrap_fsdp_model(model, device=dev, amp_dtype=amp_dtype, local_rank=local_rank)
+            if is_fsdp and verbose and is_master:
+                print("[Adhara2.5] enabled native PyTorch FSDP (FULL_SHARD per-AdharaBlock).", flush=True)
+        if is_ddp and not is_fsdp:
             # When affect_dim != 4, every slow parameter participates in each LM step.
             # Disabling find_unused_parameters avoids PyTorch 2.1 + NPU DDP retaining
             # gradient-checkpointed layer graphs across backward (~18 GB HBM saved on 910A).
@@ -579,8 +641,9 @@ def train_from_scratch(
                 train_model = DDP(train_model, find_unused_parameters=find_unused)
 
         # AdamW with decoupled weight decay (no decay on 1D norms/biases)
-        decay_params = [p for _, p in model.named_parameters() if p.requires_grad and p.ndim >= 2]
-        no_decay_params = [p for _, p in model.named_parameters() if p.requires_grad and p.ndim < 2]
+        opt_root = train_model if is_fsdp else model
+        decay_params = [p for _, p in opt_root.named_parameters() if p.requires_grad and p.ndim >= 2]
+        no_decay_params = [p for _, p in opt_root.named_parameters() if p.requires_grad and p.ndim < 2]
         optimizer = make_adamw_optimizer(
             [
                 {"params": decay_params, "weight_decay": weight_decay},
@@ -596,7 +659,15 @@ def train_from_scratch(
         consecutive_overflows = 0
         # Keep learned memory priors bounded so deep layers cannot blow up FP16 activations/grads
         for _blk in model.blocks:
-            _blk.memory.clamp_prior_norms()
+            if _blk.memory is not None:
+                _blk.memory.clamp_prior_norms()
+        eff_ctx_drop = (
+            float(context_dropout_prob)
+            if context_dropout_prob is not None
+            else float(getattr(config, "context_dropout_prob", 0.0))
+        )
+        eff_ctx_drop = max(0.0, min(1.0, eff_ctx_drop))
+        eff_contrastive = max(0.0, float(contrastive_weight))
         rng = np.random.default_rng(seed + prior_steps + rank * 9973)
 
         train_model.train()
@@ -663,9 +734,38 @@ def train_from_scratch(
                     else contextlib.nullcontext()
                 )
                 with sync_ctx:
+                    step_rng = np.random.default_rng(seed + absolute_step * 97 + micro_idx)
+                    use_ctx_drop = (
+                        eff_ctx_drop > 0.0
+                        and int(config.linear_attn_ratio) > 0
+                        and block_len >= 16
+                        and float(step_rng.random()) < eff_ctx_drop
+                    )
                     with autocast_context(dev, amp_dtype):
-                        out = train_model(x, affect=aff, targets=y, use_live_memory=False)
+                        if use_ctx_drop:
+                            split_lo = max(4, block_len // 4)
+                            split_hi = max(split_lo + 1, (3 * block_len) // 4)
+                            s_idx = int(step_rng.integers(split_lo, split_hi))
+                            out = model.forward_context_dropout(x, affect=aff, targets=y, split_idx=s_idx)
+                        else:
+                            out = train_model(x, affect=aff, targets=y, use_live_memory=False)
                         loss = out["loss"] / float(grad_accum_n)
+                        if (
+                            model.semantic_head is not None
+                            and eff_contrastive > 0.0
+                            and batch_size >= 2
+                            and micro_idx == 0
+                            and (step % 4 == 0 or step == 1)
+                            and block_len >= 16
+                        ):
+                            span = min(64, max(8, block_len // 2))
+                            shift = max(2, span // 4)
+                            view_a = x[:, :span]
+                            view_b = x[:, shift : shift + span]
+                            if view_b.shape[1] == span:
+                                loss = loss + (eff_contrastive / float(grad_accum_n)) * model.contrastive_loss(
+                                    view_a, view_b
+                                )
                     step_surp = float(out["memory_surprise"].detach().float().item())
                     del out
 
@@ -700,11 +800,15 @@ def train_from_scratch(
                         f"at step {absolute_step} (scale={scale_after}); aborting to avoid wasted compute."
                     )
             else:
-                nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                if is_fsdp and hasattr(train_model, "clip_grad_norm_"):
+                    train_model.clip_grad_norm_(grad_clip)
+                else:
+                    nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
 
             for _blk in model.blocks:
-                _blk.memory.clamp_prior_norms()
+                if _blk.memory is not None:
+                    _blk.memory.clamp_prior_norms()
 
             if pair_loss is not None:
                 if is_ddp:
@@ -909,7 +1013,25 @@ def train_from_scratch(
                     "pretrained_base": None,
                 }
             )
-            saved_path = _save_offline_soul(model, soul_root, tokenizer=tokenizer, extra_meta=meta)
+            saved_path = _save_offline_soul(
+                model,
+                soul_root,
+                tokenizer=tokenizer,
+                extra_meta=meta,
+                train_model=train_model,
+                is_fsdp=is_fsdp,
+                is_master=is_master,
+            )
+        elif is_fsdp:
+            _save_offline_soul(
+                model,
+                soul_root,
+                tokenizer=tokenizer,
+                extra_meta=meta,
+                train_model=train_model,
+                is_fsdp=True,
+                is_master=False,
+            )
 
         if is_ddp:
             dist.barrier()
@@ -937,10 +1059,236 @@ def train_from_scratch(
         cleanup_distributed(is_ddp)
 
 
+def train_coconut_stage(
+    *,
+    corpus_paths: Sequence[str | Path],
+    soul_dir: str | Path,
+    preset: str = "adhara25_reasoner_tiny",
+    steps: int = 100,
+    batch_size: int = 4,
+    seq_len: int = 64,
+    n_thought_steps: int = 4,
+    latent_steps: int | None = None,
+    lr: float = 2e-4,
+    grad_clip: float = 1.0,
+    device: str = "auto",
+    dtype: str = "auto",
+    seed: int = 42,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Stage-2 Coconut Continuous Latent <MEM> Curriculum training on real corpus sequences.
+
+    Replaces mid-sequence bridging tokens with M differentiable continuous latent thought steps
+    (``forward_with_continuous_thought``) and optimizes exact cross-entropy on the answer suffix,
+    training ``thought_proj``, ``latent_core``, and backbone end-to-end.
+    """
+    dev = resolve_device(device)
+    amp_dtype = resolve_autocast_dtype(dtype, dev)
+    torch.manual_seed(int(seed))
+    rng = np.random.default_rng(int(seed))
+    soul_root = Path(soul_dir)
+    soul_root.mkdir(parents=True, exist_ok=True)
+
+    if (soul_root / "soul.pt").is_file():
+        model, tokenizer, meta = AdharaNeuralBrain.load_soul(soul_root, device=dev)
+    else:
+        cfg = NeuralBrainConfig.from_preset(preset)
+        tokenizer = ByteBPETokenizer()
+        model = AdharaNeuralBrain(cfg).to(dev)
+        meta = {"created_from_scratch": True, "preset": cfg.preset}
+
+    samples = list(iter_corpus_samples(corpus_paths, max_samples=4096))
+    if not samples:
+        raise ValueError(f"no corpus samples found for Coconut stage in {list(corpus_paths)}")
+    stream = _encode_samples_to_array(samples, tokenizer, num_workers=1)
+    block_len = max(16, min(int(model.config.max_seq_len), int(seq_len)))
+
+    model.train()
+    opt = make_adamw_optimizer(
+        [p for p in model.parameters() if p.requires_grad], device=dev, lr=float(lr), betas=(0.9, 0.95)
+    )
+    first_loss: float | None = None
+    last_loss = 0.0
+
+    for step_i in range(1, max(1, int(steps)) + 1):
+        x, y, aff = _sample_batch_np(
+            stream,
+            batch_size=batch_size,
+            seq_len=block_len,
+            device=dev,
+            rng=rng,
+            affect_dim=model.config.affect_dim,
+        )
+        split = max(4, min(block_len - 4, block_len // 2))
+        prompt = x[:, :split]
+        ans_in = x[:, split:]
+        ans_tgt = y[:, split:]
+
+        with autocast_context(dev, amp_dtype):
+            pref = model.forward_with_continuous_thought(
+                prompt,
+                n_thought_steps=n_thought_steps,
+                affect=aff,
+                use_live_memory=False,
+                latent_steps=latent_steps,
+            )
+            first_logit = pref["logits"][:, -1:, :]
+            if ans_in.shape[1] > 1:
+                rest = model(
+                    ans_in[:, :-1],
+                    affect=aff,
+                    use_live_memory=False,
+                    past_kv=pref["present_kv"],
+                    isolate_documents=False,
+                    latent_steps=latent_steps,
+                )
+                logits = torch.cat([first_logit, rest["logits"]], dim=1)
+            else:
+                logits = first_logit
+            loss = torch.nn.functional.cross_entropy(
+                logits.float().reshape(-1, logits.shape[-1]),
+                ans_tgt[:, : logits.shape[1]].reshape(-1),
+            )
+
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        opt.step()
+
+        lv = float(loss.detach().item())
+        if first_loss is None:
+            first_loss = lv
+        last_loss = lv
+        if verbose and (step_i == 1 or step_i == steps or step_i % max(1, steps // 5) == 0):
+            print(f"[Adhara2.5 Coconut] step {step_i}/{steps} | loss={lv:.4f} | thought_steps={n_thought_steps}", flush=True)
+
+    meta.update(
+        {
+            "coconut_steps": int(meta.get("coconut_steps", 0)) + int(steps),
+            "coconut_thought_steps": int(n_thought_steps),
+            "coconut_last_loss": round(last_loss, 5),
+        }
+    )
+    saved_path = _save_offline_soul(model, soul_root, tokenizer=tokenizer, extra_meta=meta)
+    return {
+        "stage": "coconut",
+        "soul_path": str(saved_path),
+        "steps_run": int(steps),
+        "n_thought_steps": int(n_thought_steps),
+        "first_loss": round(float(first_loss or 0.0), 5),
+        "last_loss": round(last_loss, 5),
+    }
+
+
+def train_grpo_stage(
+    *,
+    soul_dir: str | Path,
+    corpus_paths: Sequence[str | Path] | None = None,
+    preset: str = "adhara25_reasoner_tiny",
+    steps: int = 20,
+    tasks_per_step: int = 4,
+    group_size: int = 6,
+    n_thought_steps: int = 2,
+    latent_steps: int | None = None,
+    max_new_tokens: int = 16,
+    lr: float = 1e-4,
+    start_level: int = 1,
+    max_level: int = 5,
+    use_onsp: bool = True,
+    device: str = "auto",
+    seed: int = 42,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Stage-3 Dreaming RLVR / GRPO Self-Play with Adaptive Curriculum & optional Sketch-ONSP."""
+    from .neurogenic import OrthogonalNullSpaceProjector
+    from .rlvr import AdaptiveCurriculumProposer, DreamingGRPOTrainer
+    from .sleep_replay import ReplayEpisode, SleepConsolidator, SurpriseReplayBuffer
+
+    dev = resolve_device(device)
+    torch.manual_seed(int(seed))
+    soul_root = Path(soul_dir)
+    soul_root.mkdir(parents=True, exist_ok=True)
+
+    if (soul_root / "soul.pt").is_file():
+        model, tokenizer, meta = AdharaNeuralBrain.load_soul(soul_root, device=dev)
+    else:
+        cfg = NeuralBrainConfig.from_preset(preset)
+        tokenizer = ByteBPETokenizer()
+        model = AdharaNeuralBrain(cfg).to(dev)
+        meta = {"created_from_scratch": True, "preset": cfg.preset}
+
+    onsp: OrthogonalNullSpaceProjector | None = None
+    if use_onsp and corpus_paths:
+        anchor_samples = list(iter_corpus_samples(corpus_paths, max_samples=16))
+        if anchor_samples:
+            eps = [
+                ReplayEpisode(
+                    token_ids=s.encode(tokenizer)[: min(64, model.config.max_seq_len)],
+                    affect=[],
+                    surprise=1.0,
+                    reward=1.0,
+                    source="grpo_anchor",
+                )
+                for s in anchor_samples[:8]
+            ]
+            eps = [e for e in eps if len(e.token_ids) >= 4]
+            if eps:
+                cons = SleepConsolidator(model, SurpriseReplayBuffer(max_episodes=8))
+                onsp = OrthogonalNullSpaceProjector(max_rank=16, ridge=1e-3, strength=0.9)
+                onsp.fit_from_episodes(model, eps, cons._collate, dev)
+
+    proposer = AdaptiveCurriculumProposer(start_level=start_level, max_level=max_level, seed=seed)
+    trainer = DreamingGRPOTrainer(
+        model,
+        decode_fn=lambda ids: tokenizer.decode(ids),
+        lr=float(lr),
+        group_size=int(group_size),
+        n_thought_steps=int(n_thought_steps),
+        latent_steps=latent_steps,
+        max_new_tokens=int(max_new_tokens),
+        onsp=onsp,
+    )
+
+    last_rep: dict[str, Any] = {}
+    mean_rewards: list[float] = []
+    for step_i in range(1, max(1, int(steps)) + 1):
+        batch = proposer.sample_batch(tasks_per_step, encode_fn=lambda s: tokenizer.encode(s, allow_special=False))
+        rep = trainer.dreaming_step(batch, seed=int(seed) + step_i * 31)
+        cur_rep = proposer.record_outcome(float(rep["pass_rate"]))
+        mean_rewards.append(float(rep["mean_reward"]))
+        last_rep = {**rep, "curriculum": cur_rep}
+        if verbose and (step_i == 1 or step_i == steps or step_i % max(1, steps // 5) == 0):
+            print(
+                f"[Adhara2.5 GRPO] step {step_i}/{steps} | lvl={cur_rep['level']} "
+                f"pass={rep['pass_rate']:.2%} reward={rep['mean_reward']:.3f} updated={rep['updated']}",
+                flush=True,
+            )
+
+    meta.update(
+        {
+            "grpo_steps": int(meta.get("grpo_steps", 0)) + int(steps),
+            "grpo_final_level": proposer.level,
+            "grpo_mean_reward": round(sum(mean_rewards) / float(max(1, len(mean_rewards))), 4),
+            "grpo_onsp_used": bool(onsp is not None and onsp.is_fitted),
+        }
+    )
+    saved_path = _save_offline_soul(model, soul_root, tokenizer=tokenizer, extra_meta=meta)
+    return {
+        "stage": "grpo",
+        "soul_path": str(saved_path),
+        "steps_run": int(steps),
+        "final_level": proposer.level,
+        "promotions": proposer.promotions,
+        "onsp_fitted": bool(onsp is not None and onsp.is_fitted),
+        "last_step": last_rep,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Train Project Adhara v4.0 dynamic-memory neural brain from scratch.")
-    p.add_argument("--corpus", nargs="+", required=True, help="Corpus files or directories (.jsonl/.json/.txt).")
-    p.add_argument("--soul-dir", required=True, help="Directory to create or resume a v4.0 soul.")
+    p = argparse.ArgumentParser(description="Train Project Adhara v4.0 / Adhara2.5 dynamic-memory neural brain.")
+    p.add_argument("--stage", default="pretrain", choices=["pretrain", "coconut", "grpo"], help="Training stage.")
+    p.add_argument("--corpus", nargs="+", default=None, help="Corpus files or directories (.jsonl/.json/.txt).")
+    p.add_argument("--soul-dir", required=True, help="Directory to create or resume a soul.")
     p.add_argument("--preset", default="base", choices=sorted(PRESETS), help="Model size preset.")
     p.add_argument("--vocab-size", type=int, default=None, help="Override scratch ByteBPE vocabulary size.")
     p.add_argument("--memory-chunk-size", type=int, default=None, help="Override Titans memory chunk size during training.")
@@ -966,11 +1314,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-think", action="store_true", help="Sample eval prompt using <MEM> internal thinking mode.")
     p.add_argument("--grad-checkpoint", action="store_true", help="Enable activation checkpointing (saves VRAM on 12GB GPUs).")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA.")
+    p.add_argument("--fsdp", action="store_true", help="Enable PyTorch native FSDP FULL_SHARD across multi-GPU.")
+    p.add_argument("--thought-steps", type=int, default=4, help="Continuous latent <MEM> thought steps for coconut/grpo stages.")
+    p.add_argument("--grpo-group-size", type=int, default=6, help="Group rollout size G for --stage grpo.")
+    p.add_argument("--onsp", action="store_true", help="Enable Sketch-ONSP orthogonal null-space protection in --stage grpo.")
     p.add_argument("--patience", type=int, default=0, help="Early-stop after N stale validation evals (0=disabled).")
     p.add_argument("--min-val-delta", type=float, default=0.002, help="Minimum validation loss improvement to reset patience.")
     p.add_argument("--no-restore-best", action="store_true", help="Do not restore best_checkpoint on early stop.")
     p.add_argument("--recall-every", type=int, default=0, help="Train a recall pair every N absolute optimizer steps (0=disabled).")
     p.add_argument("--recall-weight", type=float, default=0.1, help="Multiplier for the mean recall pair loss (0=disabled).")
+    p.add_argument("--context-dropout-prob", type=float, default=None, help="Adhara2.5 Context-Dropout fraction (None uses preset default).")
+    p.add_argument("--contrastive-weight", type=float, default=0.05, help="Weight for self-supervised SemanticHead InfoNCE loss (0=disabled).")
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
     return p
 
@@ -978,6 +1332,45 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> None:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.stage == "coconut":
+        if not args.corpus:
+            parser.error("--corpus is required for --stage coconut")
+        report = train_coconut_stage(
+            corpus_paths=args.corpus,
+            soul_dir=args.soul_dir,
+            preset=args.preset,
+            steps=args.steps,
+            batch_size=args.batch_size,
+            seq_len=args.seq_len or 64,
+            n_thought_steps=args.thought_steps,
+            lr=args.lr,
+            grad_clip=args.grad_clip,
+            device=args.device,
+            dtype=args.dtype,
+            seed=args.seed,
+            verbose=True,
+        )
+        print("[Adhara2.5 Coconut] stage complete:", report)
+        return
+    if args.stage == "grpo":
+        report = train_grpo_stage(
+            soul_dir=args.soul_dir,
+            corpus_paths=args.corpus,
+            preset=args.preset,
+            steps=args.steps,
+            group_size=args.grpo_group_size,
+            n_thought_steps=args.thought_steps,
+            lr=args.lr,
+            use_onsp=bool(args.onsp),
+            device=args.device,
+            seed=args.seed,
+            verbose=True,
+        )
+        print("[Adhara2.5 GRPO] stage complete:", report)
+        return
+
+    if not args.corpus:
+        parser.error("--corpus is required for --stage pretrain")
     try:
         _validate_recall_options(args.recall_every, args.recall_weight)
     except ValueError as exc:
@@ -1010,11 +1403,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         eval_think=args.eval_think,
         grad_checkpoint=args.grad_checkpoint,
         compile_model=args.compile,
+        use_fsdp=args.fsdp,
         patience=args.patience,
         min_val_delta=args.min_val_delta,
         restore_best=not args.no_restore_best,
         recall_every=args.recall_every,
         recall_weight=args.recall_weight,
+        context_dropout_prob=args.context_dropout_prob,
+        contrastive_weight=args.contrastive_weight,
         seed=args.seed,
         verbose=True,
     )

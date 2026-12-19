@@ -137,7 +137,7 @@ def _snapshot(
             )
             response = tokenizer.decode(output["new_token_ids"])
         readings.append(_Reading(first, second, response))
-    return _Snapshot(readings, int(model.blocks[0].memory.live_updates.item()))
+    return _Snapshot(readings, int(model.memory_stats()["total_updates"]))
 
 
 def _compare(scores: Sequence[_CaseScore], reference: Sequence[_CaseScore]) -> dict[str, Any]:
@@ -265,7 +265,8 @@ def _run_lifetime(
     model.eval()
     model.sync_live_memory_from_init()
     for block in model.blocks:
-        block.memory.grown_banks.clear()
+        if block.memory is not None:
+            block.memory.grown_banks.clear()
 
     initial = [(i, probe.initial) for i, probe in enumerate(probes) if probe.initial is not None]
     corrections = [(i, probe.correction) for i, probe in enumerate(probes) if probe.correction is not None]

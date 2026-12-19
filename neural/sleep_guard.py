@@ -16,6 +16,7 @@ import torch.nn.functional as F
 
 from .config import PAD_ID, default_latent_state
 from .model import AdharaNeuralBrain
+from .neurogenic import OrthogonalNullSpaceProjector, consolidate_micro_expert_graph
 from .sleep_replay import PreferenceReplayPair, ReplayEpisode, SleepConsolidator, _NonFiniteSleepUpdate
 
 
@@ -35,52 +36,97 @@ def _cpu_copy(tensor: torch.Tensor) -> torch.Tensor:
 
 
 class _SleepSnapshot:
-    def __init__(self, model: AdharaNeuralBrain) -> None:
+    def __init__(
+        self,
+        model: AdharaNeuralBrain,
+        *,
+        trainable_only: bool = False,
+        include_live_buffers: bool = True,
+    ) -> None:
         self.model = model
+        self.trainable_only = bool(trainable_only)
+        self.mode = "incremental_experts" if self.trainable_only else "full_backbone"
         self.config = copy(model.config)
         self.rope_bucket = model._rope_bucket_len
-        self.parameters = dict(model.named_parameters())
+        self.all_parameters = dict(model.named_parameters())
+
+        if self.trainable_only:
+            expert_param_ids = {
+                id(p)
+                for block in model.blocks
+                for exp in getattr(block.ffn, "micro_experts", ())
+                for p in exp.parameters()
+                if p.requires_grad
+            }
+            self.parameters = {
+                name: param
+                for name, param in self.all_parameters.items()
+                if id(param) in expert_param_ids
+            }
+        else:
+            self.parameters = self.all_parameters
+
         self.weights = {name: _cpu_copy(param) for name, param in self.parameters.items()}
-        self.gradients = [(param, param.grad, param.requires_grad) for param in self.parameters.values()]
+        self.gradients = [(param, param.grad, param.requires_grad) for param in self.all_parameters.values()]
         self.expert_flags = [
             (exp, exp.frozen)
             for block in model.blocks
             for exp in getattr(block.ffn, "micro_experts", ())
         ]
 
-        # Keep the original registrations so a rollback can also undo depth or width growth.
+        # Keep full module registrations only for full-backbone snapshots (structural depth/width undo).
         self.modules = [
-            (module, module._modules.copy(), module._parameters.copy(), module._buffers.copy(), module.training)
+            (
+                module,
+                None if self.trainable_only else module._modules.copy(),
+                None if self.trainable_only else module._parameters.copy(),
+                None if self.trainable_only else module._buffers.copy(),
+                module.training,
+            )
             for module in model.modules()
         ]
-        # RoPE caches are replaced rather than mutated in-place, so their old references suffice.
-        self.buffers = [
-            (buffer, _cpu_copy(buffer)) for name, buffer in model.named_buffers()
-            if name not in ("_rope_cos", "_rope_sin")
-        ]
+        # Snapshot mutable live memory buffers only when needed (skipping frozen buffers in incremental mode).
+        if self.trainable_only and not include_live_buffers:
+            self.buffers: list[tuple[torch.Tensor, torch.Tensor]] = []
+        else:
+            self.buffers = [
+                (buffer, _cpu_copy(buffer)) for name, buffer in model.named_buffers()
+                if name not in ("_rope_cos", "_rope_sin")
+                and (not self.trainable_only or ".live_" in name)
+            ]
 
         self.banks = []
         for block in model.blocks:
             memory = block.memory
-            banks = memory.grown_banks
+            if memory is None:
+                continue
+            banks = getattr(memory, "grown_banks", [])
             entries = [(bank, bank.copy()) for bank in banks]
-            self.banks.append((memory, banks, entries, memory.top_k_banks))
+            self.banks.append((memory, banks, entries, getattr(memory, "top_k_banks", 2)))
             self.buffers.extend(
                 (value, _cpu_copy(value)) for _, entry in entries for value in entry.values()
                 if isinstance(value, torch.Tensor)
             )
 
+        self.snapshot_bytes = sum(t.numel() * t.element_size() for t in self.weights.values()) + sum(
+            v.numel() * v.element_size() for _, v in self.buffers
+        )
+
     @torch.no_grad()
     def rollback(self) -> None:
-        for module, children, parameters, buffers, _ in self.modules:
-            module._modules.clear()
-            module._modules.update(children)
-            module._parameters.clear()
-            module._parameters.update(parameters)
-            module._buffers.clear()
-            module._buffers.update(buffers)
-        vars(self.model.config).update(vars(self.config))
-        self.model._rope_bucket_len = self.rope_bucket
+        if not self.trainable_only:
+            for module, children, parameters, buffers, _ in self.modules:
+                if children is not None:
+                    module._modules.clear()
+                    module._modules.update(children)
+                if parameters is not None:
+                    module._parameters.clear()
+                    module._parameters.update(parameters)
+                if buffers is not None:
+                    module._buffers.clear()
+                    module._buffers.update(buffers)
+            vars(self.model.config).update(vars(self.config))
+            self.model._rope_bucket_len = self.rope_bucket
 
         for memory, banks, entries, top_k in self.banks:
             banks[:] = [bank for bank, _ in entries]
@@ -160,7 +206,9 @@ def _evaluate(
     # A live forward refreshes grown-bank access times. Evaluation must not affect pruning.
     access_times = [
         (bank, bank.get("last_accessed_at"))
-        for block in model.blocks for bank in block.memory.grown_banks
+        for block in model.blocks
+        if block.memory is not None
+        for bank in getattr(block.memory, "grown_banks", ())
     ]
     probe_losses = losses(probes, live=False)
     try:
@@ -189,8 +237,12 @@ def _evaluate(
 @torch.no_grad()
 def _finite_model(model: AdharaNeuralBrain) -> bool:
     grown_tensors = (
-        value for block in model.blocks for bank in block.memory.grown_banks
-        for value in bank.values() if isinstance(value, torch.Tensor)
+        value
+        for block in model.blocks
+        if block.memory is not None
+        for bank in getattr(block.memory, "grown_banks", ())
+        for value in bank.values()
+        if isinstance(value, torch.Tensor)
     )
     for tensor in chain(model.parameters(), model.buffers(), grown_tensors):
         if tensor.is_floating_point() and tensor.numel():
@@ -214,6 +266,13 @@ def guarded_sleep(
     simpo_gamma: float = 0.5,
     simpo_weight: float = 0.35,
     train_experts_only: bool = False,
+    generalization_probes: Sequence[ReplayEpisode] = (),
+    sample_generalization_k: int = 16,
+    orthogonal_nullspace: bool = False,
+    nullspace_rank: int = 32,
+    nullspace_ridge: float = 1e-2,
+    nullspace_strength: float = 0.90,
+    consolidate_graph: bool = False,
 ) -> dict:
     """Try training and pruning under exclusive access to the model and replay buffer.
 
@@ -247,6 +306,14 @@ def guarded_sleep(
         "drift_before_relax": None,
         "drift_after_relax": None,
         "elapsed_s": 0.0,
+        "snapshot_mode": None,
+        "snapshot_bytes": 0,
+        "generalization_probes_checked": 0,
+        "onsp_enabled": bool(orthogonal_nullspace),
+        "onsp_layers_fitted": 0,
+        "onsp_grad_removed_ratio": 0.0,
+        "graph_experts_merged": 0,
+        "graph_experts_pruned": 0,
     }
     if not probes:
         return report
@@ -295,20 +362,73 @@ def guarded_sleep(
 
     now = time.time()
     replay_seed = random.Random().getrandbits(64) if seed is None else seed
+
+    # Hierarchical dynamic regression suite: anchor core probes + rotating generalization sample
+    gen_sampled: list[ReplayEpisode] = []
+    if generalization_probes and int(sample_generalization_k) > 0:
+        valid_gen = [
+            ep for ep in generalization_probes
+            if _valid_episode(ep, tuple(ep.token_ids[-context_len:]), vocab_size)
+            and tuple(ep.token_ids[-context_len:]) not in probe_tokens
+        ]
+        if valid_gen:
+            gen_rng = random.Random(replay_seed + 17)
+            k_gen = min(len(valid_gen), int(sample_generalization_k))
+            gen_sampled = gen_rng.sample(valid_gen, k_gen)
+    all_probes = (*probe_items, *gen_sampled)
+    report["generalization_probes_checked"] = len(gen_sampled)
+
     # The fixed evaluation sample covers the first replay draw, including when anchors share its batch.
     new_examples = staged.sample(batch_size, now=now, rng=random.Random(replay_seed)) if staged.episodes else []
     eval_prefs = [cand for _, cand in pref_pairs_map[: min(8, len(pref_pairs_map))]]
     report["new_eval_count"] = len(new_examples)
 
-    snapshot = _SleepSnapshot(model)
+    has_trainable_experts = bool(train_experts_only) and any(
+        p.requires_grad
+        for blk in model.blocks
+        for exp in getattr(blk.ffn, "micro_experts", ())
+        for p in exp.parameters()
+    )
+    snapshot = _SleepSnapshot(
+        model,
+        trainable_only=has_trainable_experts,
+        include_live_buffers=float(relax_blend) > 0.0,
+    )
+    report["snapshot_mode"] = snapshot.mode
+    report["snapshot_bytes"] = int(snapshot.snapshot_bytes)
     updated_replay: list[tuple[ReplayEpisode, int, bool]] = []
     updated_prefs: list[tuple[PreferenceReplayPair, int, bool]] = []
     try:
         report["before"] = _evaluate(
-            consolidator, probe_items, new_examples, tokenizer=tokenizer, pref_examples=eval_prefs,
+            consolidator, all_probes, new_examples, tokenizer=tokenizer, pref_examples=eval_prefs,
         )
-        for param in snapshot.parameters.values():
+        for param in snapshot.all_parameters.values():
             param.grad = None
+
+        onsp_projector: OrthogonalNullSpaceProjector | None = None
+        if orthogonal_nullspace:
+            # Temporarily mirror train_experts_only grad flags so ONSP only fits active trainable layers
+            temp_saved_flags = None
+            if has_trainable_experts:
+                temp_saved_flags = [(p, p.requires_grad) for p in model.parameters()]
+                model.set_backbone_trainable(False, include_experts=False)
+            try:
+                onsp_projector = OrthogonalNullSpaceProjector(
+                    max_rank=nullspace_rank,
+                    ridge=nullspace_ridge,
+                    strength=nullspace_strength,
+                )
+                fit_info = onsp_projector.fit_from_episodes(
+                    model,
+                    probe_items,
+                    consolidator._collate,
+                    model.tok_emb.weight.device,
+                )
+                report["onsp_layers_fitted"] = int(fit_info["layers_fitted"])
+            finally:
+                if temp_saved_flags is not None:
+                    for p, flag in temp_saved_flags:
+                        p.requires_grad = flag
 
         consolidator.buffer = staged
         try:
@@ -319,6 +439,7 @@ def guarded_sleep(
                     tokenizer=tokenizer, preference_pairs=staged.preference_pairs,
                     simpo_beta=simpo_beta, simpo_gamma=simpo_gamma, simpo_weight=simpo_weight,
                     train_experts_only=train_experts_only,
+                    orthogonal_projector=onsp_projector,
                 )
         finally:
             consolidator.buffer = buffer
@@ -338,7 +459,7 @@ def guarded_sleep(
 
         before = report["before"]
         after = report["after"] = _evaluate(
-            consolidator, probe_items, new_examples, tokenizer=tokenizer, pref_examples=eval_prefs,
+            consolidator, all_probes, new_examples, tokenizer=tokenizer, pref_examples=eval_prefs,
         )
         increase = max(
             end - start for key in ("probe_losses", "live_probe_losses")
@@ -367,6 +488,10 @@ def guarded_sleep(
             original_p.rehearsals = candidate_p.rehearsals
             original_p.consolidated = candidate_p.consolidated
         report.update(accepted=True, reason="accepted", pruned_memory_banks=pruned_count)
+        if consolidate_graph:
+            g_rep = consolidate_micro_expert_graph(model)
+            report["graph_experts_merged"] = int(g_rep["experts_merged"])
+            report["graph_experts_pruned"] = int(g_rep["experts_pruned"])
         return report
     except _NonFiniteSleepUpdate:
         reason = "non_finite_before" if report["before"] is None else "non_finite"

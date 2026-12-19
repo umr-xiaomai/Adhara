@@ -271,7 +271,8 @@ def align_preferences(
                     nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                     optimizer.step()
                 for _blk in model.blocks:
-                    _blk.memory.clamp_prior_norms()
+                    if _blk.memory is not None:
+                        _blk.memory.clamp_prior_norms()
                 optimizer.zero_grad(set_to_none=True)
                 accum_count = 0
                 opt_step += 1
@@ -293,7 +294,8 @@ def align_preferences(
                 nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
             for _blk in model.blocks:
-                _blk.memory.clamp_prior_norms()
+                if _blk.memory is not None:
+                    _blk.memory.clamp_prior_norms()
             optimizer.zero_grad(set_to_none=True)
             accum_count = 0
             opt_step += 1

@@ -320,7 +320,7 @@ class LearningLoop:
             slot.trust_score = decision.trust_after
             slot.blocked_writes += 1
             raise PermissionError(decision.reason)
-        centroid = s.model.encode_text_embedding(s.tokenizer, probe_text)
+        centroid = s.model.encode_text_embedding(s.tokenizer, probe_text, space="hidden")
         report = s.model.grow_micro_experts(
             rank=rank, label=label, centroid=centroid, freeze_existing=freeze_existing,
         )
