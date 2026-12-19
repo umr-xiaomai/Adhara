@@ -2039,20 +2039,29 @@ class AdaptiveCurriculumProposer:
             "promotions": self.promotions,
         }
 
-    def _make_level_task(self, level: int, encode_fn: Callable[[str], list[int]]) -> RLVRTask:
+    def arithmetic_task(
+        self, encode_fn: Callable[[str], list[int]], *, operation: str | None = None,
+    ) -> RLVRTask:
+        """Generate a task for the same operation as an observed knowledge gap."""
+        if operation is not None and operation not in {"+", "-", "*"}:
+            raise ValueError("unsupported practice operation")
         self.total_proposed += 1
+        a, b = self.rng.randint(2, 29), self.rng.randint(2, 19)
+        op = operation or self.rng.choice(["+", "-", "*"])
+        expr = f"{a} {op} {b}"
+        prompt = f"Solve: {expr} = #### "
+        return RLVRTask(
+            prompt_ids=encode_fn(prompt),
+            verifier=self._math_verifier,
+            meta={"expression": expr, "level": 1},
+            prompt_text=prompt,
+        )
+
+    def _make_level_task(self, level: int, encode_fn: Callable[[str], list[int]]) -> RLVRTask:
         lvl = max(1, min(5, int(level)))
         if lvl == 1:
-            a, b = self.rng.randint(2, 29), self.rng.randint(2, 19)
-            op = self.rng.choice(["+", "-", "*"])
-            expr = f"{a} {op} {b}"
-            prompt = f"Solve: {expr} = #### "
-            return RLVRTask(
-                prompt_ids=encode_fn(prompt),
-                verifier=self._math_verifier,
-                meta={"expression": expr, "level": 1},
-                prompt_text=prompt,
-            )
+            return self.arithmetic_task(encode_fn)
+        self.total_proposed += 1
         if lvl == 2:
             a, b, c = self.rng.randint(2, 15), self.rng.randint(2, 12), self.rng.randint(1, 25)
             expr = f"({a} * {b}) + {c}" if self.rng.random() < 0.5 else f"({a} + {b}) * {c}"

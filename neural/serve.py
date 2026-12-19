@@ -43,7 +43,8 @@ from .config import AI_ID, BOS_ID, EOS_ID, MEM_ID, PRESETS, SEP_ID, USER_ID, Neu
 from .continual import adapt_owner
 from .corpus import normalize_record, parse_raw_text
 from .evidence import EvidenceCorruptionError, normalize_question
-from .learning import LearningLoop, create_learning_router, detect_implicit_dissatisfaction
+from .learning import LearningLoop, create_learning_router, detect_implicit_dissatisfaction, explicit_correction
+from .practice import practice_sleep
 from .memory_compiler import MemoryCompiler
 from .model import AdharaNeuralBrain
 from .openai_compat import create_openai_router
@@ -212,6 +213,7 @@ class NeuralSoulSession:
         max_history_tokens: int | None = None,
         online_update_every: int = 0,
         online_experts_only: bool = False,
+        sleep_practice: bool = True,
     ) -> None:
         self.soul_dir = Path(soul_dir)
         self.soul_dir.mkdir(parents=True, exist_ok=True)
@@ -224,6 +226,8 @@ class NeuralSoulSession:
         self.auto_learn_every = max(0, int(auto_learn_every)) if learning_enabled else 0
         self.online_update_every = max(0, int(online_update_every)) if learning_enabled else 0
         self.online_experts_only = bool(online_experts_only)
+        self.sleep_practice = bool(learning_enabled and sleep_practice)
+        self._correction_target: str | None = None
         self.max_history_tokens: int | None = (
             int(max_history_tokens) if (max_history_tokens is not None and int(max_history_tokens) > 0) else None
         )
@@ -441,6 +445,7 @@ class NeuralSoulSession:
                 "auto_learn_every": self.auto_learn_every,
                 "online_update_every": self.online_update_every,
                 "online_experts_only": self.online_experts_only,
+                "sleep_practice": self.sleep_practice,
                 "teaching_turns": self.replay_buffer.teaching_turns,
                 "created_from_scratch": bool(self.meta.get("created_from_scratch", True)),
                 "pretrained_base": self.meta.get("pretrained_base"),
@@ -484,6 +489,9 @@ class NeuralSoulSession:
             now = time.time()
             slot = self.tenant_pool.activate(user_id, self.homeostasis, latent_state=self._latent_state)
             memorize = memorize and self.learning_enabled
+            prior_turn = self._correction_target
+            if slot.user_id == "default":
+                self._correction_target = None
             learning = self.learning.resolve(slot.user_id, text, evidence_mode)
             origin = learning["reply_origin"]
             if origin == "model" and memorize:
@@ -817,6 +825,7 @@ class NeuralSoulSession:
                             now=now,
                         )
                         owner_ep.evidence_key = ep.evidence_key
+                        owner_ep.practice_pending = bool(self.sleep_practice and ep.evidence_key)
                     slot.live_turns += 1
                     self.turn_count += 1
                     slot.append_short_term_turn(
@@ -873,11 +882,31 @@ class NeuralSoulSession:
 
             sleep_report = None
             if write_allowed and slot.user_id == "default":
-                if self.online_update_every:
-                    if slot.live_turns % self.online_update_every == 0:
-                        sleep_report = self._adapt_unlocked()
-                elif self.auto_sleep_every and slot.live_turns % self.auto_sleep_every == 0 and len(self.replay_buffer) >= 4:
-                    sleep_report = self._sleep_unlocked(steps=6, batch_size=4, relax_blend=0.12)
+                correction = None
+                if self.sleep_practice:
+                    answer = explicit_correction(text)
+                    if answer:
+                        result = self.learning.correct_previous(slot, prior_turn, answer, now)
+                        if result.get("learned"):
+                            correction = result["question"]
+                            learning["correction"] = "recorded"
+                        elif result:
+                            learning["correction"] = result["status"]
+                    elif len(text) <= 512 and text.rstrip().endswith(("?", "？")):
+                        self._correction_target = turn_id
+                sleep_due = self.auto_sleep_every and slot.live_turns % self.auto_sleep_every == 0
+                online_due = self.online_update_every and slot.live_turns % self.online_update_every == 0
+                if correction and self.online_update_every:
+                    sleep_report = self._adapt_unlocked(correction_key=correction)
+                elif self.online_update_every and (online_due or (sleep_due and self.sleep_practice)):
+                    sleep_report = self._sleep_unlocked(
+                        steps=6, batch_size=4, relax_blend=0.0, train_experts_only=True,
+                        practice_first=bool(sleep_due), practice_only=not online_due,
+                        turns_since_growth=self._turns_since_growth(),
+                    )
+                elif sleep_due and (len(self.replay_buffer) >= 4 or self.sleep_practice):
+                    sleep_report = self._sleep_unlocked(steps=6, batch_size=4, relax_blend=0.12,
+                                                        train_experts_only=self.online_experts_only)
             if (write_allowed and not (sleep_report or {}).get("accepted")
                     and self.auto_save_every > 0 and self.turn_count % self.auto_save_every == 0):
                 self._save_unlocked()
@@ -1084,11 +1113,14 @@ class NeuralSoulSession:
     def _growth_clock(self) -> int:
         return self.tenant_pool._warm["default"].live_turns + self.replay_buffer.teaching_turns
 
-    def _adapt_unlocked(self, *, correction_key: str | None = None) -> dict[str, Any]:
+    def _turns_since_growth(self) -> int:
         last_growth = int(self.meta.get("last_growth_event", self.meta.get("last_growth_turn", -3)))
+        return self._growth_clock() - last_growth
+
+    def _adapt_unlocked(self, *, correction_key: str | None = None) -> dict[str, Any]:
         return self._sleep_unlocked(
             steps=6, batch_size=4, relax_blend=0.0, train_experts_only=True,
-            turns_since_growth=self._growth_clock() - last_growth, correction_key=correction_key,
+            turns_since_growth=self._turns_since_growth(), correction_key=correction_key,
         )
 
     def _sleep_unlocked(
@@ -1100,6 +1132,8 @@ class NeuralSoulSession:
         train_experts_only: bool = False,
         turns_since_growth: int | None = None,
         correction_key: str | None = None,
+        practice_first: bool = False,
+        practice_only: bool = False,
     ) -> dict[str, Any]:
         if not self.learning_enabled:
             raise PermissionError("learning_disabled")
@@ -1110,16 +1144,31 @@ class NeuralSoulSession:
                     and ep.source in {"human_correction", "positive_feedback", "verified_lab"}]
         probes = [*self._sleep_probes, *retained[-8:]] if self._sleep_probes else []
         baselines = self.meta.get("probe_baselines", {})
-        if turns_since_growth is not None:
+
+        def practice():
+            if not self.sleep_practice:
+                return None
+            attempt = int(self.meta.get("practice_attempts", 0))
+            outcome = practice_sleep(
+                self.consolidator, tokenizer=self.tokenizer, probes=probes, cycle=self.sleep_count,
+                turns_since_growth=self._turns_since_growth(), probe_baselines=baselines,
+                steps=steps, batch_size=batch_size, attempt=attempt,
+            )
+            if outcome:
+                self.meta["practice_attempts"] = attempt + 1
+            return outcome
+
+        report = practice() if practice_first else None
+        if report is None and practice_only:
+            return {"accepted": False, "reason": "no_practice"}
+        if report is None and turns_since_growth is not None:
             report = adapt_owner(
                 self.consolidator, probes=probes, tokenizer=self.tokenizer,
                 cycle=self.sleep_count, turns_since_growth=turns_since_growth,
                 correction_key=correction_key, allow_backbone=not self.online_experts_only,
                 probe_baselines=baselines,
             )
-            if report["experts_added"]:
-                self.meta["last_growth_event"] = self._growth_clock()
-        else:
+        elif report is None:
             report = guarded_sleep(
                 self.consolidator,
                 probes=probes,
@@ -1130,6 +1179,10 @@ class NeuralSoulSession:
                 train_experts_only=train_experts_only,
                 probe_baselines=baselines,
             )
+            if report["reason"] == "no_new_replay":
+                report = practice() or report
+        if report.get("experts_added"):
+            self.meta["last_growth_event"] = self._growth_clock()
         report["stale_removed"] = removed
         report["total_live_params"] = self.model.parameter_summary()["total_live_params"]
         self.learning.last_sleep = report
@@ -1248,6 +1301,7 @@ class NeuralSoulSession:
                     self._turn_order.remove(tid)
             self._last_soft_rejected.pop(uid, None)
             if uid == "default":
+                self._correction_target = None
                 self.replay_buffer.episodes.clear()
                 self.replay_buffer.preference_pairs.clear()
                 self.replay_buffer.teaching_turns = 0
@@ -1255,6 +1309,7 @@ class NeuralSoulSession:
                 self.learning.last_sleep = None
                 self.meta.pop("last_growth_turn", None)
                 self.meta.pop("last_growth_event", None)
+                self.meta.pop("practice_attempts", None)
                 self._save_unlocked()
             return result
 
@@ -1746,6 +1801,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dtype", default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="Serving precision.")
     p.add_argument("--online-memory-steps", type=int, default=3, help="VRAM memory descent steps per turn.")
     p.add_argument("--auto-sleep-every", type=int, default=64, help="Auto sleep consolidation interval (0 disables).")
+    p.add_argument("--no-sleep-practice", action="store_true", help="Disable owner chat lessons and automatic correction parsing.")
     p.add_argument("--online-update-every", type=int, default=0,
                    help="Adapt every N owner turns and on feedback. Explicit corrections can update one FFN matrix.")
     p.add_argument("--online-experts-only", action="store_true",
@@ -1767,6 +1823,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         auto_sleep_every=args.auto_sleep_every,
         online_update_every=args.online_update_every,
         online_experts_only=args.online_experts_only,
+        sleep_practice=not args.no_sleep_practice,
         auto_save_every=args.auto_save_every,
         auto_learn_every=args.auto_learn_every,
     )

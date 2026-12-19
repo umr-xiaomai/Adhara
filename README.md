@@ -118,7 +118,9 @@ python -B -m neural.serve \
   --openwebui-upstream "" --online-update-every 4
 ```
 
-For a personal instance, `--online-update-every 4` trains micro-experts every four admitted owner turns and immediately on accepted corrections, confirmations or teaching. Ordinary turns use only the user's input as a next-token target. The three-event growth cooldown counts owner turns and new teaching or feedback events. Novel, hard-to-predict inputs can trigger growth up to 32 experts per layer. The default is 0. Enabling this mode replaces scheduled sleep.
+For a personal instance, `--online-update-every 4` attempts a micro-expert update every four admitted owner turns and immediately on accepted corrections, confirmations or teaching. Ordinary turns use only the user's input as a next-token target. The three-event growth cooldown counts owner turns and new teaching or feedback events. Novel, hard-to-predict inputs can trigger growth up to 32 experts per layer. The default is 0.
+
+Scheduled sleep defaults to every 64 admitted owner turns. When regular consolidation has no eligible replay, sleep can practice on owner text or generate verified addition, subtraction and multiplication tasks. Practice updates only micro-experts and requires improvement on separate validation inputs. With fast online updates enabled, scheduled sleep prioritizes verified arithmetic and skips text practice. Use `--no-sleep-practice` to disable the new lessons and chat correction parser. Run `python -m neural.eval_continual --chat-sleep` to compare exact matches before chat, after chat and after sleep on independent tasks. Pretraining optionally supports `--transfer-every 32 --transfer-weight 0.1` for paired rule lessons.
 
 Explicit corrections and teaching can also update one existing shared FFN output matrix. The model compares answer gradients in the last two blocks to select a layer. Add `--online-experts-only` to freeze the backbone during automatic updates. Only `default` supplies training data, but the resulting weights are shared. Use a separate model directory for private conversations.
 

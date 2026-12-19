@@ -59,7 +59,7 @@ def _measure(consolidator: SleepConsolidator, episode: ReplayEpisode) -> tuple[f
     model.eval()
     try:
         out = model(x, affect=affect, use_live_memory=False, capture_ffn_layers=layers)
-        if episode.source == "human_correction" and AI_ID in episode.token_ids[-model.config.max_seq_len:]:
+        if episode.source in {"human_correction", "verified_practice"} and AI_ID in episode.token_ids[-model.config.max_seq_len:]:
             y.masked_fill_((x == AI_ID).cumsum(dim=1) == 0, PAD_ID)
         loss = F.cross_entropy(out["logits"][0].float(), y[0], ignore_index=PAD_ID)
         centroids = {}
@@ -84,6 +84,11 @@ def adapt_owner(
     correction_key: str | None = None,
     allow_backbone: bool = False,
     probe_baselines: dict[str, float] | None = None,
+    transfer_probes: tuple[ReplayEpisode, ...] = (),
+    steps: int = 6,
+    batch_size: int = 4,
+    allow_growth: bool = True,
+    require_growth: bool = False,
 ) -> dict[str, Any]:
     """Keep a new expert only if its measured gain survives replay of prior conversations."""
     model = consolidator.model
@@ -111,7 +116,7 @@ def adapt_owner(
         query_vec=centers[len(groups) - 1],
         existing_centroids=[exp.centroid[:exp.routing_dim] for exp in groups[-1]],
         allow_neurogenesis=(
-            turns_since_growth >= controller.min_turns_between_growth
+            allow_growth and turns_since_growth >= controller.min_turns_between_growth
             and all(len(groups[idx]) < controller.max_experts_per_layer for idx in centers)
         ),
     )
@@ -121,6 +126,8 @@ def adapt_owner(
     }
     if decision.action == "skip":
         return dict(skipped, **details, reason=decision.reason)
+    if require_growth and decision.action != "neurogenesis":
+        return dict(skipped, **details, reason="growth_unavailable")
 
     lengths = [len(group) for group in groups]
     flags = [(exp, exp.frozen) for group in groups for exp in group]
@@ -143,10 +150,10 @@ def adapt_owner(
             and tuple(ep.token_ids) not in held_out
         ]
         report = guarded_sleep(
-            consolidator, probes=probes, steps=6, batch_size=4, relax_blend=0.0,
+            consolidator, probes=probes, steps=steps, batch_size=batch_size, relax_blend=0.0,
             train_experts_only=True, tokenizer=tokenizer, generalization_probes=history,
             sample_generalization_k=8, seed=cycle + 1, online_example=sample,
-            ffn_layer=layer, probe_baselines=probe_baselines,
+            ffn_layer=layer, probe_baselines=probe_baselines, transfer_probes=transfer_probes,
         )
         committed = report["accepted"]
         return dict(report, **details, experts_added=added if committed else 0, added_params=params if committed else 0)

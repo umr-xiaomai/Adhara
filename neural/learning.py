@@ -36,6 +36,21 @@ def _implicit_feedback_rules() -> tuple[int, tuple[tuple[str, re.Pattern[str]], 
     return max_chars, compiled
 
 
+@cache
+def _correction_pattern() -> re.Pattern[str] | None:
+    path = Path(__file__).resolve().parents[1] / "config" / "implicit_feedback_rules.json"
+    pattern = json.loads(path.read_text(encoding="utf-8")).get("answer_correction") if path.is_file() else None
+    return re.compile(pattern, re.IGNORECASE) if pattern else None
+
+
+def explicit_correction(text: str) -> str | None:
+    pattern = _correction_pattern()
+    match = pattern.fullmatch(text.strip()) if pattern and len(text) <= 240 else None
+    if not match:
+        return None
+    return next((value.strip() for value in match.groups() if value and value.strip()), None)
+
+
 def detect_implicit_dissatisfaction(text: str) -> str | None:
     """Detect natural conversational pushback signaling the previous model reply missed the mark."""
     cleaned = str(text or "").strip()
@@ -233,6 +248,8 @@ class LearningLoop:
             for buffer in buffers:
                 ep = buffer.add(ids, affect, surprise=surprise, reward=1.0, source=source, pinned=True)
                 ep.evidence_key = key
+                ep.practice_pending = (buffer is s.replay_buffer and source == "human_correction"
+                                       and s.sleep_practice)
             slot.append_short_term_turn(key, answer, tokens=len(ids), surprise=surprise, pinned=True)
         else:
             self.request_gap(slot, key)
@@ -243,6 +260,26 @@ class LearningLoop:
             s.replay_buffer.save(s.soul_dir / "replay_buffer.json")
         return {"ok": True, "learned": bool(stats), "status": result["status"], "question": key,
                 "source": source, "source_id": source_id, "memory": stats}
+
+    def correct_previous(self, slot: UserMemorySlot, turn_id: str | None, answer: str, now: float) -> dict:
+        """Accept an explicit answer replacement only for the immediately preceding owner question."""
+        if slot.user_id != "default" or not turn_id:
+            return {}
+        previous = self.session._turn_records.get(turn_id)
+        if (not previous or previous["user_id"] != slot.user_id or previous["origin"] != "model"
+                or "feedback" in previous or now - previous["created_at"] > 600):
+            return {}
+        question = previous["user_text"]
+        current = self.ledger(slot.user_id).lookup(question)
+        if any(p["recorded_at"] > previous["created_at"] for p in current["provenance"]):
+            return {}
+        try:
+            result = self.learn(slot, question, answer, source="human_correction", source_id=turn_id)
+        except (PermissionError, ValueError):
+            return {"status": "rejected"}
+        if result["learned"]:
+            self.session._last_soft_rejected.pop(slot.user_id, None)
+        return result
 
     def record_preference(
         self,

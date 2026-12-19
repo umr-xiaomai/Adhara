@@ -1,5 +1,6 @@
 {
   "max_chars": 240,
+  "answer_correction": "(?:不对|错了|你答错了)[，,。\\s]+(?:正确答案是|答案应该是|正确答案应该是)[：:\\s]*(?P<answer>[^\\n?？]{1,200}?)\\s*[。]?|(?:wrong|no|incorrect)[,.!\\s]+(?:the )?correct answer is[:\\s]+(?P<english>[^\\n?]{1,200})",
   "rules": [
     {
       "kind": "too_verbose",

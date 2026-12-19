@@ -15,7 +15,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .config import AI_ID, PAD_ID, default_latent_state
+from .config import AI_ID, EOS_ID, PAD_ID, default_latent_state
 from .model import AdharaNeuralBrain
 from .neurogenic import OrthogonalNullSpaceProjector, consolidate_micro_expert_graph
 from .sleep_replay import PreferenceReplayPair, ReplayEpisode, SleepConsolidator, _NonFiniteSleepUpdate
@@ -25,7 +25,7 @@ _TRUSTED_SOURCES = frozenset({
     "verified_lab", "human_correction", "positive_feedback", "live_feed",
     "memory_inject", "forced_memory", "human_teaching",
 })
-ONLINE_SOURCES = _TRUSTED_SOURCES | {"owner_input"}
+ONLINE_SOURCES = _TRUSTED_SOURCES | {"owner_input", "verified_practice"}
 _TRUSTED_PREF_SOURCES = frozenset({
     "human_correction", "explicit_preference", "implicit_correction",
 })
@@ -273,6 +273,32 @@ def _target_loss(consolidator: SleepConsolidator, episode: ReplayEpisode) -> flo
     return loss
 
 
+@torch.no_grad()
+def score_practice(consolidator: SleepConsolidator, items: Sequence[ReplayEpisode]) -> dict:
+    """Cold scoring. A greedy exact match needs every prediction, including the stop token."""
+    model = consolidator.model
+    device = model.tok_emb.weight.device
+    losses, correct = [], []
+    was_training = model.training
+    model.eval()
+    try:
+        for ep in items:
+            x, y, affect = consolidator._collate([ep], device)
+            # Only the answer is scored for questions. Owner text is scored on the
+            # second half so the initial prefix and role token cannot buy a gain.
+            start = ep.token_ids.index(AI_ID) if AI_ID in ep.token_ids else max(1, x.shape[1] // 2)
+            logits = model(x, affect=affect, use_live_memory=False)["logits"][0, start:].float()
+            target = y[0, start:]
+            correct.append(bool(torch.equal(logits.argmax(-1), target)))
+            loss = float(F.cross_entropy(logits, target, ignore_index=EOS_ID))
+            if not math.isfinite(loss):
+                raise _NonFiniteSleepUpdate("non-finite practice loss")
+            losses.append(loss)
+    finally:
+        model.train(was_training)
+    return {"count": len(items), "correct": sum(correct), "exact": correct, "loss": fmean(losses), "losses": losses}
+
+
 def guarded_sleep(
     consolidator: SleepConsolidator,
     *,
@@ -297,6 +323,7 @@ def guarded_sleep(
     online_example: ReplayEpisode | None = None,
     ffn_layer: int | None = None,
     probe_baselines: dict[str, float] | None = None,
+    transfer_probes: Sequence[ReplayEpisode] = (),
 ) -> dict:
     """Try training and pruning under exclusive access to the model and replay buffer.
 
@@ -349,6 +376,21 @@ def guarded_sleep(
     model = consolidator.model
     buffer = consolidator.buffer
     correction = online_example is not None and online_example.source == "human_correction"
+    practice = online_example is not None and online_example.source == "verified_practice"
+    if transfer_probes:
+        if (not train_experts_only or online_example is None or correction or ffn_layer is not None
+                or online_example.source not in {"owner_input", "verified_practice"}
+                or any(ep.source != online_example.source for ep in buffer.episodes)
+                or buffer.preference_pairs or consolidator.anchor_episodes):
+            raise ValueError("transfer probes require an isolated expert update")
+        reserved = {tuple(ep.token_ids) for ep in transfer_probes}
+        if len(reserved) != len(transfer_probes) or any(
+            len(ep.token_ids) > model.config.max_seq_len or not _valid_episode(ep, tuple(ep.token_ids), model.config.vocab_size)
+            for ep in transfer_probes
+        ):
+            return dict(report, reason="invalid_transfer_probes")
+        if any(tuple(ep.token_ids) in reserved for ep in buffer.episodes):
+            return dict(report, reason="transfer_overlap")
     if ffn_layer is not None and not (
         correction and train_experts_only and max(0, len(model.blocks) - 2) <= ffn_layer < len(model.blocks)
         and model.blocks[ffn_layer].ffn.w2.weight.requires_grad
@@ -443,6 +485,8 @@ def guarded_sleep(
         )
         if online_example is not None:
             report["before"]["target_loss"] = _target_loss(consolidator, online_example)
+        if transfer_probes:
+            report["before"]["transfer"] = score_practice(consolidator, transfer_probes)
         for name, param in snapshot.all_parameters.items():
             param.grad = None
             if train_experts_only:
@@ -467,7 +511,7 @@ def guarded_sleep(
                     tokenizer=tokenizer, preference_pairs=staged.preference_pairs,
                     simpo_beta=simpo_beta, simpo_gamma=simpo_gamma, simpo_weight=simpo_weight,
                     # Snapshot membership already defines the exact trainable set for this attempt.
-                    response_only=correction, incremental=train_experts_only,
+                    response_only=correction or practice, incremental=train_experts_only,
                     orthogonal_projector=onsp_projector,
                 )
         finally:
@@ -490,6 +534,13 @@ def guarded_sleep(
         after = report["after"] = _evaluate(
             consolidator, all_probes, new_examples, tokenizer=tokenizer, pref_examples=eval_prefs,
         )
+        if transfer_probes:
+            old = before["transfer"]
+            new = after["transfer"] = score_practice(consolidator, transfer_probes)
+            if any(a and not b for a, b in zip(old["exact"], new["exact"])):
+                return dict(report, reason="transfer_regression")
+            if old["loss"] - new["loss"] <= _MIN_NEW_LOSS_DROP:
+                return dict(report, reason="no_transfer_gain")
         increase = max(
             end - start for key in ("probe_losses", "live_probe_losses")
             for start, end in zip(before[key], after[key])

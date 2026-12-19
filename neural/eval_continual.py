@@ -14,7 +14,9 @@ from pathlib import Path
 import torch
 
 from .learning import TeachRequest
+from .practice import arithmetic_sets
 from .serve import NeuralSoulSession
+from .sleep_guard import score_practice
 
 
 def _pairs(rule: str, held_out: bool) -> list[tuple[str, str]]:
@@ -61,6 +63,56 @@ def _score(session: NeuralSoulSession) -> dict:
     return results
 
 
+def _copy_checkpoint(source: Path, scratch: Path) -> None:
+    shutil.copyfile(source / "soul.pt", scratch / "soul.pt")
+    for name in ("tokenizer.json", "sleep_probes.jsonl", "sleep_anchors.jsonl"):
+        if (source / name).is_file():
+            shutil.copyfile(source / name, scratch / name)
+
+
+def chat_trial(source: Path | None, *, seed: int, device: str = "cpu") -> dict:
+    """Paired cold audit. No ledger, history, online adaptation or live weights during scoring."""
+    torch.manual_seed(seed)
+    with tempfile.TemporaryDirectory(prefix="adhara-chat-") as directory:
+        scratch = Path(directory)
+        if source is not None:
+            _copy_checkpoint(source, scratch)
+        opts = dict(preset="adhara25_tiny", device=device, auto_save_every=0, auto_sleep_every=0)
+        session = NeuralSoulSession(scratch, **opts)
+        audit = []
+        for op in ("+", "-", "*"):
+            _, _, held_out = arithmetic_sets(session.tokenizer, session.model.config, op, seed,
+                                             counts=(0, 0, 8))
+            if len(held_out) != 8:
+                raise ValueError("not enough distinct audit questions")
+            audit.extend(held_out)
+
+        def score():
+            raw = score_practice(session.consolidator, audit)
+            return {k: raw[k] for k in ("count", "correct", "loss")}
+
+        report = {"seed": seed, "random_init": source is None, "baseline": score()}
+        # Operands outside the generator's range. No answers or explicit feedback.
+        for op in ("+", "-", "*"):
+            session.chat(f"How much is 47 {op} 31?", max_new_tokens=8, temperature=0.0,
+                         think=False, evidence_mode="off")
+        report["chat_only"] = score()
+        report["updates"] = []
+        for _ in range(3):
+            attempt = session.sleep(steps=6)
+            report["updates"].append({
+                "topic": attempt.get("practice", {}).get("topic"), "reason": attempt["reason"],
+                "added_params": attempt.get("added_params", 0),
+            })
+        report["after_sleep"] = score()
+        session.save()
+        del session
+        gc.collect()
+        session = NeuralSoulSession(scratch, **opts)
+        report["reload_matches"] = score() == report["after_sleep"]
+        return report
+
+
 def run_trial(source: Path | None, *, seed: int, experts_only: bool, device: str = "cpu") -> dict:
     """Run on a temporary copy without importing the owner's ledger, replay, or chat history."""
     torch.manual_seed(seed)
@@ -69,10 +121,7 @@ def run_trial(source: Path | None, *, seed: int, experts_only: bool, device: str
     with tempfile.TemporaryDirectory(prefix="adhara-rules-") as directory:
         scratch = Path(directory)
         if source is not None:
-            shutil.copyfile(source / "soul.pt", scratch / "soul.pt")
-            for name in ("tokenizer.json", "sleep_probes.jsonl", "sleep_anchors.jsonl"):
-                if (source / name).is_file():
-                    shutil.copyfile(source / name, scratch / name)
+            _copy_checkpoint(source, scratch)
         session = NeuralSoulSession(scratch, **opts)
         result = {
             "seed": seed, "experts_only": experts_only, "random_init": source is None,
@@ -104,12 +153,16 @@ def main() -> None:
     parser.add_argument("--soul-dir", type=Path, help="Source checkpoint. Omit for a random Tiny model.")
     parser.add_argument("--seeds", type=int, nargs="+", default=[52])
     parser.add_argument("--experts-only", action="store_true")
+    parser.add_argument("--chat-sleep", action="store_true", help="Run a cold before/chat/sleep arithmetic audit.")
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda", "npu", "auto"))
     args = parser.parse_args()
     if args.device == "cpu":
         torch.set_num_threads(min(torch.get_num_threads(), 2))
     for seed in args.seeds:
-        report = run_trial(args.soul_dir, seed=seed, experts_only=args.experts_only, device=args.device)
+        if args.chat_sleep:
+            report = chat_trial(args.soul_dir, seed=seed, device=args.device)
+        else:
+            report = run_trial(args.soul_dir, seed=seed, experts_only=args.experts_only, device=args.device)
         print(json.dumps(report, allow_nan=False), flush=True)
 
 

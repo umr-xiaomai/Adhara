@@ -42,6 +42,7 @@ class ReplayEpisode:
     consolidated: bool = False
     token_count: int = 0
     evidence_key: str = ""
+    practice_pending: bool = False
 
     def __post_init__(self) -> None:
         if self.token_count <= 0:

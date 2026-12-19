@@ -443,6 +443,13 @@ def _validate_recall_options(recall_every: int, recall_weight: float) -> None:
         raise ValueError("recall_weight must be finite and non-negative")
 
 
+def _validate_transfer_options(transfer_every: int, transfer_weight: float) -> None:
+    if type(transfer_every) is not int or transfer_every < 0:
+        raise ValueError("transfer_every must be a non-negative integer")
+    if not math.isfinite(transfer_weight) or transfer_weight < 0:
+        raise ValueError("transfer_weight must be finite and non-negative")
+
+
 def _recall_pair_index(absolute_step: int, every: int, rank: int, world_size: int) -> int:
     # Pair kinds cycle by index modulo three. Give each rank a stride coprime to three.
     stride = world_size + (world_size % 3 == 0)
@@ -459,11 +466,13 @@ def _backward_recall_pair(
     amp_dtype: torch.dtype | None,
     scaler: Any,
     weight: float,
+    transfer: bool = False,
 ) -> torch.Tensor:
-    from .recall import encode_recall, recall_loss, recall_pair
+    from .recall import encode_recall, recall_loss, recall_pair, transfer_pair
 
     pair_loss = torch.zeros((), dtype=torch.float32, device=device)
-    for case in recall_pair(pair_index, split="train", seed=seed):
+    generator = transfer_pair if transfer else recall_pair
+    for case in generator(pair_index, seed=seed):
         writes, x, y = encode_recall(case, tokenizer, device)
         with autocast_context(device, amp_dtype):
             out = model(x, recall_writes=writes)
@@ -723,6 +732,8 @@ def train_from_scratch(
     restore_best: bool = True,
     recall_every: int = 0,
     recall_weight: float = 0.1,
+    transfer_every: int = 0,
+    transfer_weight: float = 0.1,
     context_dropout_prob: float | None = None,
     contrastive_weight: float = 0.05,
     seed: int = 42,
@@ -730,7 +741,7 @@ def train_from_scratch(
 ) -> dict[str, Any]:
     """Train Adhara v4.3 from scratch or resume across CUDA, Huawei Ascend NPU, CPU, and multi-card DDP."""
     _validate_recall_options(recall_every, recall_weight)
-    recall_enabled = recall_every > 0 and recall_weight > 0
+    _validate_transfer_options(transfer_every, transfer_weight)
     dev, rank, world_size, local_rank, is_ddp = init_distributed(device)
     is_master = rank == 0
     rank_seed = int(seed) + rank * 9973
@@ -1002,6 +1013,8 @@ def train_from_scratch(
         recall_metrics = {
             "last_recall_loss": meta.get("last_recall_loss"),
             "recall_pairs_seen": int(meta.get("recall_pairs_seen", 0)),
+            "last_transfer_loss": meta.get("last_transfer_loss"),
+            "transfer_pairs_seen": int(meta.get("transfer_pairs_seen", 0)),
         }
         best_val_loss: float = float("inf")
         best_val_step: int = prior_steps
@@ -1038,19 +1051,25 @@ def train_from_scratch(
                 group["lr"] = cur_lr
 
             optimizer.zero_grad(set_to_none=True)
-            pair_loss = None
-            if recall_enabled and absolute_step % recall_every == 0:
+            pair_losses = {}
+            for kind, every, weight in (
+                ("recall", recall_every, recall_weight),
+                ("transfer", transfer_every, transfer_weight),
+            ):
+                if not every or not weight or absolute_step % every:
+                    continue
                 sync_ctx = no_sync_mod.no_sync() if (is_ddp and hasattr(no_sync_mod, "no_sync")) else contextlib.nullcontext()
                 with sync_ctx:
-                    pair_loss = _backward_recall_pair(
+                    pair_losses[kind] = _backward_recall_pair(
                         train_model,
                         tokenizer,
-                        pair_index=_recall_pair_index(absolute_step, recall_every, rank, world_size),
+                        pair_index=_recall_pair_index(absolute_step, every, rank, world_size),
                         seed=seed,
                         device=dev,
                         amp_dtype=amp_dtype,
                         scaler=scaler,
-                        weight=recall_weight,
+                        weight=weight,
+                        transfer=kind == "transfer",
                     )
                 if use_scaler:
                     clear_spurious_npu_overflow(dev, opt_root.parameters())
@@ -1160,12 +1179,12 @@ def train_from_scratch(
                     if _blk.memory is not None:
                         _blk.memory.clamp_prior_norms()
 
-            if pair_loss is not None:
+            for kind, pair_loss in pair_losses.items():
                 if is_ddp:
                     dist.all_reduce(pair_loss, op=dist.ReduceOp.SUM)
                     pair_loss.div_(world_size)
-                recall_metrics["last_recall_loss"] = float(pair_loss.item())
-                recall_metrics["recall_pairs_seen"] += world_size
+                recall_metrics[f"last_{kind}_loss"] = float(pair_loss.item())
+                recall_metrics[f"{kind}_pairs_seen"] += world_size
 
             if is_ddp and (step == 1 or step % max(1, log_every) == 0 or step == steps):
                 stats_t = torch.tensor([accum_loss, accum_surprise], dtype=torch.float32, device=dev)
@@ -1293,8 +1312,13 @@ def train_from_scratch(
                         val_str = f" | val={last_val_loss:.4f}" if val_stream.shape[0] > 0 else ""
                         mem_str = f" | mem={vram_mb:.0f}MB" if is_accelerator(dev) else ""
                         recall_str = ""
+                        if recall_metrics["last_transfer_loss"] is not None:
+                            recall_str += (
+                                f" | last_transfer_loss={recall_metrics['last_transfer_loss']:.4f}"
+                                f" | transfer_pairs_seen={recall_metrics['transfer_pairs_seen']}"
+                            )
                         if recall_metrics["last_recall_loss"] is not None:
-                            recall_str = (
+                            recall_str += (
                                 f" | last_recall_loss={recall_metrics['last_recall_loss']:.4f}"
                                 f" | recall_pairs_seen={recall_metrics['recall_pairs_seen']}"
                             )
@@ -2003,6 +2027,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-restore-best", action="store_true", help="Do not restore best_checkpoint on early stop.")
     p.add_argument("--recall-every", type=int, default=0, help="Train a recall pair every N absolute optimizer steps (0=disabled).")
     p.add_argument("--recall-weight", type=float, default=0.1, help="Multiplier for the mean recall pair loss (0=disabled).")
+    p.add_argument("--transfer-every", type=int, default=0, help="Train on a corrected rule and a fresh query every N steps.")
+    p.add_argument("--transfer-weight", type=float, default=0.1, help="Weight of the transfer objective (0 disables).")
     p.add_argument("--context-dropout-prob", type=float, default=None, help="Adhara2.5 Context-Dropout fraction (None uses preset default).")
     p.add_argument("--contrastive-weight", type=float, default=0.05, help="Weight for self-supervised SemanticHead InfoNCE loss (0=disabled).")
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
@@ -2074,6 +2100,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--corpus is required for --stage pretrain")
     try:
         _validate_recall_options(args.recall_every, args.recall_weight)
+        _validate_transfer_options(args.transfer_every, args.transfer_weight)
     except ValueError as exc:
         parser.error(str(exc))
     report = train_from_scratch(
@@ -2112,6 +2139,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         restore_best=not args.no_restore_best,
         recall_every=args.recall_every,
         recall_weight=args.recall_weight,
+        transfer_every=args.transfer_every,
+        transfer_weight=args.transfer_weight,
         context_dropout_prob=args.context_dropout_prob,
         contrastive_weight=args.contrastive_weight,
         seed=args.seed,
