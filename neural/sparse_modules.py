@@ -19,8 +19,80 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _grad_ckpt
 
 from .config import NeuralBrainConfig
+
+
+def _rms_norm_head(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Per-head RMSNorm over the last dim for QK-Norm stability."""
+    xf = x.float()
+    inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return (xf * inv * weight.float()).to(dtype=x.dtype)
+
+
+def _sliding_window_causal_sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    window_size: int,
+    doc_ids: torch.Tensor | None = None,
+    q_offset: int = 0,
+    dropout_p: float = 0.0,
+) -> torch.Tensor:
+    """Bounded O(L * W) tiled sliding-window causal SDPA that never allocates an (L, L) mask."""
+    bsz, _n_h, t_q, _d_h = q.shape
+    t_k = int(k.shape[2])
+    w = int(window_size)
+    if w <= 0 or w >= t_k:
+        if doc_ids is None and q_offset == 0 and t_q == t_k and t_q > 1 and q.device.type != "npu":
+            return F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p, is_causal=True)
+        if t_q == 1 and doc_ids is None:
+            return F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
+        eff_w = max(1, t_k)
+    else:
+        eff_w = w
+
+    if t_q == 1:
+        k_start = max(0, t_k - eff_w)
+        k_slice = k[:, :, k_start:, :]
+        v_slice = v[:, :, k_start:, :]
+        if doc_ids is None:
+            return F.scaled_dot_product_attention(q, k_slice, v_slice, dropout_p=0.0, is_causal=False)
+        pos_q = q_offset
+        q_doc = doc_ids[:, pos_q : pos_q + 1].unsqueeze(2)  # (B, 1, 1)
+        k_doc = doc_ids[:, k_start:t_k].unsqueeze(1)  # (B, 1, k_len)
+        mask = (q_doc == k_doc).unsqueeze(1)
+        if q.device.type == "npu":
+            mask = torch.zeros(mask.shape, device=q.device, dtype=q.dtype).masked_fill(~mask, -1e4)
+        return F.scaled_dot_product_attention(q, k_slice, v_slice, attn_mask=mask, dropout_p=0.0, is_causal=False)
+
+    q_tile = min(max(64, eff_w), 512)
+    out_chunks: list[torch.Tensor] = []
+    for qs in range(0, t_q, q_tile):
+        qe = min(t_q, qs + q_tile)
+        q_cur = q[:, :, qs:qe, :]
+        pos_start = q_offset + qs
+        pos_end = q_offset + qe
+        k_start = max(0, pos_start - eff_w + 1)
+        k_slice = k[:, :, k_start:pos_end, :]
+        v_slice = v[:, :, k_start:pos_end, :]
+
+        q_pos = torch.arange(pos_start, pos_end, device=q.device).unsqueeze(1)
+        k_pos = torch.arange(k_start, pos_end, device=q.device).unsqueeze(0)
+        dist = q_pos - k_pos
+        mask = ((dist >= 0) & (dist < eff_w)).unsqueeze(0).unsqueeze(0)
+        if doc_ids is not None:
+            q_doc = doc_ids[:, pos_start:pos_end].unsqueeze(2)
+            k_doc = doc_ids[:, k_start:pos_end].unsqueeze(1)
+            mask = mask & (q_doc == k_doc).unsqueeze(1)
+        if q.device.type == "npu":
+            mask = torch.zeros(mask.shape, device=q.device, dtype=q.dtype).masked_fill(~mask, -1e4)
+        out_chunks.append(
+            F.scaled_dot_product_attention(q_cur, k_slice, v_slice, attn_mask=mask, dropout_p=dropout_p, is_causal=False)
+        )
+    return torch.cat(out_chunks, dim=2)
 
 
 def _fused_micro_experts_forward(
@@ -77,6 +149,7 @@ def block_sparse_gqa_attention(
     q_offset: int = 0,
     block_scorer: torch.Tensor | None = None,
     sub_tile: int = 0,
+    branch_alpha: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sub-quadratic O(T * (W + K * B)) causal block-sparse GQA attention without O(T^2) masks.
 
@@ -171,7 +244,12 @@ def block_sparse_gqa_attention(
                 dropout_p=0.0,
                 is_causal=False,
             )
-            return 0.85 * fine_out + 0.15 * comp_out
+            alpha_t = (
+                branch_alpha[:, :, :1, :].to(dtype=fine_out.dtype)
+                if branch_alpha is not None
+                else 0.15
+            )
+            return (1.0 - alpha_t) * fine_out + alpha_t * comp_out
         return fine_out
 
     # Multi-token prefill/training: iterate over fine-grained causal query tiles
@@ -245,8 +323,18 @@ def block_sparse_gqa_attention(
             )
             continue
 
-        # Score strictly-causal tile anchor query (first token of tile -> zero mid-tile future leakage!)
-        q_anchor = q_cur[:, :, :1, :]  # (B, H, 1, Dh)
+        # Strictly causal 4-token anchor ending at tile start (pos_start): zero future leakage & doc-isolated
+        a_start = max(0, qs - 3)
+        q_hist = q[:, :, a_start : qs + 1, :]  # (B, H, a_len, Dh)
+        if doc_ids is not None and q_hist.shape[2] > 1:
+            a_doc = doc_ids[:, q_offset + a_start : pos_start + 1]  # (B, a_len)
+            same_a = (a_doc == doc_ids[:, pos_start : pos_start + 1]).to(dtype=q_hist.dtype)
+            w_a = same_a.view(bsz, 1, -1, 1)
+            q_anchor = (q_hist * w_a).sum(dim=2, keepdim=True) / w_a.sum(dim=2, keepdim=True).clamp(min=1.0)
+        elif q_hist.shape[2] > 1:
+            q_anchor = q_hist.mean(dim=2, keepdim=True)
+        else:
+            q_anchor = q_hist
         scores = (
             torch.matmul(q_anchor, k_summary[:, :, 1:n_hist_blks, :].transpose(-1, -2)).squeeze(2) * scale
         )  # (B, H, n_hist_blks - 1)
@@ -290,6 +378,11 @@ def block_sparse_gqa_attention(
             # Dual-branch NSA++ compressed global summary attention provides smooth exact gradients to block_scorer.
             # When packed <BOS> doc_ids are present, strictly mask out cross-document and mixed-boundary blocks
             # so summary attention guarantees exact 0.0 cross-document leakage!
+            alpha_tile = (
+                branch_alpha[:, :, qs:qe, :].to(dtype=fine_out.dtype)
+                if branch_alpha is not None
+                else 0.15
+            )
             if doc_ids is not None and blk_doc_first is not None and blk_doc_pure is not None:
                 q_doc = doc_ids[:, pos_start:pos_end].unsqueeze(2)  # (B, q_len, 1)
                 c_doc = blk_doc_first[:, :n_hist_blks].unsqueeze(1)  # (B, 1, n_hist_blks)
@@ -314,7 +407,7 @@ def block_sparse_gqa_attention(
                     dropout_p=dropout_p,
                     is_causal=False,
                 )
-                blend = has_any.unsqueeze(1).to(dtype=fine_out.dtype) * 0.15  # (B, 1, q_len, 1)
+                blend = has_any.unsqueeze(1).to(dtype=fine_out.dtype) * alpha_tile
                 fine_out = (1.0 - blend) * fine_out + blend * comp_out
             else:
                 comp_out = F.scaled_dot_product_attention(
@@ -324,7 +417,7 @@ def block_sparse_gqa_attention(
                     dropout_p=dropout_p,
                     is_causal=False,
                 )
-                fine_out = 0.85 * fine_out + 0.15 * comp_out
+                fine_out = (1.0 - alpha_tile) * fine_out + alpha_tile * comp_out
         out_chunks.append(fine_out)
 
     return torch.cat(out_chunks, dim=2)
@@ -386,10 +479,18 @@ class LatentRecurrentCore(nn.Module):
             self.n_kv_heads = int(config.effective_kv_heads)
             self.n_rep = self.n_heads // self.n_kv_heads
             self.head_dim = int(config.head_dim)
+            self.window_size = int(config.effective_latent_window)
+            self.use_qk_norm = bool(getattr(config, "qk_norm", False))
             self.q_dim = self.n_heads * self.head_dim
             self.kv_dim = self.n_kv_heads * self.head_dim
             self.attn_norm_weight = nn.Parameter(torch.ones(self.d_model))
             self.qkv_proj = nn.Linear(self.d_model, self.q_dim + 2 * self.kv_dim, bias=False)
+            if self.use_qk_norm:
+                self.q_norm_weight: nn.Parameter | None = nn.Parameter(torch.ones(self.head_dim))
+                self.k_norm_weight: nn.Parameter | None = nn.Parameter(torch.ones(self.head_dim))
+            else:
+                self.q_norm_weight = None
+                self.k_norm_weight = None
             self.o_proj = nn.Linear(self.d_model, self.d_model, bias=False)
             # Problem-anchor input injection prevents deep loops (k=8..64) from drifting away from the prompt
             self.anchor_gate = nn.Linear(self.d_model * 2, self.d_model, bias=True)
@@ -447,27 +548,32 @@ class LatentRecurrentCore(nn.Module):
             q = q_raw.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
             k = k_raw.view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
             v = v_raw.view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            if self.use_qk_norm and self.q_norm_weight is not None and self.k_norm_weight is not None:
+                q = _rms_norm_head(q, self.q_norm_weight, self.eps)
+                k = _rms_norm_head(k, self.k_norm_weight, self.eps)
             if cos is not None and sin is not None:
                 q = _apply_rope_inline(q, cos, sin)
                 k = _apply_rope_inline(k, cos, sin)
             if step_kv is not None:
                 k = torch.cat([step_kv[0], k], dim=2)
                 v = torch.cat([step_kv[1], v], dim=2)
-            present_step_kv = (k, v)
+            total_k = int(k.shape[2])
+            if self.window_size > 0 and total_k > self.window_size:
+                present_step_kv = (k[:, :, -self.window_size :, :], v[:, :, -self.window_size :, :])
+            else:
+                present_step_kv = (k, v)
 
             k_attn = k.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k
             v_attn = v.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v
 
-            attn_mask: torch.Tensor | None = None
-            use_causal = step_kv is None and seq_len > 1
-            if use_causal and doc_ids is not None:
-                same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)
-                causal = torch.tril(torch.ones((seq_len, seq_len), device=h.device, dtype=torch.bool))
-                attn_mask = (same_doc & causal).unsqueeze(1)
-                use_causal = False
-
-            attn_out = F.scaled_dot_product_attention(
-                q, k_attn, v_attn, attn_mask=attn_mask, dropout_p=0.0, is_causal=use_causal
+            attn_out = _sliding_window_causal_sdpa(
+                q,
+                k_attn,
+                v_attn,
+                window_size=self.window_size,
+                doc_ids=doc_ids if step_kv is None else None,
+                q_offset=total_k - seq_len,
+                dropout_p=0.0,
             )
             attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
             h = h + self.o_proj(attn_out)
@@ -486,6 +592,7 @@ class LatentRecurrentCore(nn.Module):
         steps_override: int | None = None,
         min_steps: int = 1,
         return_kv: bool = False,
+        grad_checkpoint: bool = False,
     ) -> Any:
         """Run adaptive latent recursion and return (refined_hidden, ponder_loss, stats[, step_kvs])."""
         bsz, seq_len, _ = x.shape
@@ -505,18 +612,36 @@ class LatentRecurrentCore(nn.Module):
         steps_executed = 0
         present_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = [] if (self.use_mixer and return_kv) else None
 
+        use_step_ckpt = bool(grad_checkpoint) and self.training and (not return_kv) and torch.is_grad_enabled()
         for k in range(eff_max_steps):
             steps_executed = k + 1
             prev_step_kv = past_kv[k] if (past_kv is not None and k < len(past_kv)) else None
-            h_next, new_step_kv = self._refine_step(
-                h,
-                x_anchor_norm,
-                k,
-                cos=cos,
-                sin=sin,
-                doc_ids=doc_ids,
-                step_kv=prev_step_kv,
-            )
+            if use_step_ckpt:
+                def _ckpt_refine(
+                    h_in: torch.Tensor,
+                    anchor_in: torch.Tensor,
+                    step_i: int = k,
+                    c_in: torch.Tensor | None = cos,
+                    s_in: torch.Tensor | None = sin,
+                    d_in: torch.Tensor | None = doc_ids,
+                ) -> torch.Tensor:
+                    out_step, _ = self._refine_step(
+                        h_in, anchor_in, step_i, cos=c_in, sin=s_in, doc_ids=d_in, step_kv=None
+                    )
+                    return out_step
+
+                h_next = _grad_ckpt(_ckpt_refine, h, x_anchor_norm, use_reentrant=False)
+                new_step_kv = None
+            else:
+                h_next, new_step_kv = self._refine_step(
+                    h,
+                    x_anchor_norm,
+                    k,
+                    cos=cos,
+                    sin=sin,
+                    doc_ids=doc_ids,
+                    step_kv=prev_step_kv,
+                )
             if present_kvs is not None and new_step_kv is not None:
                 present_kvs.append(new_step_kv)
 
@@ -762,6 +887,7 @@ class SparseMoESwiGLU(nn.Module):
         self.aux_loss_weight = float(config.moe_aux_loss_weight)
         self.aux_free_balance = bool(getattr(config, "moe_aux_free_balance", False))
         self.aux_free_bias_lr = 0.01
+        self.routing_decay = float(getattr(config, "micro_expert_routing_decay", 1.0))
 
         # Always-on shared SwiGLU expert preserves core syntax/knowledge stability
         self.w1 = nn.Linear(self.d_model, self.shared_hidden, bias=False)
@@ -921,6 +1047,7 @@ class SparseMoESwiGLU(nn.Module):
             prefix_state=prefix_state,
             doc_ids=doc_ids,
             semantic_head=semantic_head,
+            decay=self.routing_decay,
             out_dtype=base.dtype,
         )
         delta = _fused_micro_experts_forward(x, self.micro_experts, gates)

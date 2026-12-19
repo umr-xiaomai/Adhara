@@ -35,7 +35,8 @@ from .config import (
 # Lightweight Unicode-safe chunk splitter supporting Chinese, English, accented Latin,
 # Cyrillic, Japanese Kana, Korean Hangul, Arabic, numbers, whitespace, and punctuation
 # without any static dictionary.
-_CHUNK_RE = re.compile(
+# Legacy v1 pre-tokenization splitter (kept bit-identical for Adhara2 / old tokenizer.json compat).
+_CHUNK_RE_V1 = re.compile(
     r"[^\S\r\n]+|\r?\n"
     r"|[A-Za-z_\u00c0-\u024f\u0400-\u04ff][A-Za-z0-9_\u00c0-\u024f\u0400-\u04ff']{0,23}"
     r"|[0-9]{1,8}"
@@ -45,6 +46,23 @@ _CHUNK_RE = re.compile(
     r"|[\u0600-\u06ff]{1,16}"
     r"|."
 )
+# Modern v2 pre-tokenization splitter:
+# - Single-digit splitting [0-9] for stronger multi-digit arithmetic & math reasoning
+# - Leading-space-attached English/code identifiers to avoid 1.5x-2x sequence inflation
+# - Longer CJK/Kana/Hangul/Arabic runs to prevent arbitrary 12-char boundary breaks
+_CHUNK_RE_V2 = re.compile(
+    r"\r?\n"
+    r"|[0-9]"
+    r"| ?[A-Za-z_\u00c0-\u024f\u0400-\u04ff][A-Za-z_\u00c0-\u024f\u0400-\u04ff']{0,31}"
+    r"|[\u4e00-\u9fff]{1,64}"
+    r"|[\u3040-\u30ff]{1,64}"
+    r"|[\uac00-\ud7af]{1,64}"
+    r"|[\u0600-\u06ff]{1,64}"
+    r"|[^\S\r\n]+"
+    r"|."
+)
+_CHUNK_RE_MAP = {"v1": _CHUNK_RE_V1, "v2": _CHUNK_RE_V2}
+_CHUNK_RE = _CHUNK_RE_V1
 _SPECIAL_PATTERN = re.compile(
     "(" + "|".join(re.escape(tok) for tok in sorted(SPECIAL_TOKENS, key=len, reverse=True)) + ")"
 )
@@ -53,7 +71,12 @@ _SPECIAL_PATTERN = re.compile(
 class ByteBPETokenizer:
     """Scratch-trainable byte-level BPE tokenizer with full UTF-8 byte fallback."""
 
-    def __init__(self, merges: Sequence[tuple[int, int]] = ()) -> None:
+    def __init__(self, merges: Sequence[tuple[int, int]] = (), *, regex_version: str = "v1") -> None:
+        rv = str(regex_version or "v1").strip().lower()
+        if rv not in _CHUNK_RE_MAP:
+            raise ValueError(f"unsupported tokenizer regex_version={regex_version!r}; expected 'v1' or 'v2'")
+        self.regex_version: str = rv
+        self._chunk_re = _CHUNK_RE_MAP[rv]
         self.merges: list[tuple[int, int]] = []
         self._merge_to_id: dict[tuple[int, int], int] = {}
         self._merge_rank: dict[tuple[int, int], int] = {}
@@ -87,24 +110,26 @@ class ByteBPETokenizer:
         vocab_size: int = 8192,
         min_frequency: int = 2,
         max_chunks: int = 250_000,
+        regex_version: str = "v2",
     ) -> ByteBPETokenizer:
         """Train BPE merge table strictly from scratch on post-natal text corpus."""
         if vocab_size < BASE_VOCAB_SIZE:
             raise ValueError(f"vocab_size must be >= {BASE_VOCAB_SIZE}")
         target_merges = vocab_size - BASE_VOCAB_SIZE
-        tok = cls()
+        tok = cls(regex_version=regex_version)
         if target_merges <= 0:
             return tok
 
         # Count unique pre-tokenized chunks as byte-ID tuples.
         chunk_freq: Counter[bytes] = Counter()
+        chunk_re = tok._chunk_re
         for text in texts:
             if not text:
                 continue
             for piece in _SPECIAL_PATTERN.split(text):
                 if not piece or piece in SPECIAL_TOKENS:
                     continue
-                for match in _CHUNK_RE.finditer(piece):
+                for match in chunk_re.finditer(piece):
                     raw = match.group(0).encode("utf-8")
                     if len(raw) >= 2:
                         chunk_freq[raw] += 1
@@ -237,7 +262,7 @@ class ByteBPETokenizer:
                 ids = merged
 
         result = tuple(ids)
-        if len(self._chunk_cache) < 65536:
+        if len(self._chunk_cache) < 262_144:
             self._chunk_cache[raw] = result
         return result
 
@@ -263,7 +288,7 @@ class ByteBPETokenizer:
             if allow_special and piece in SPECIAL_TOKENS:
                 out.append(SPECIAL_TOKENS[piece])
                 continue
-            for match in _CHUNK_RE.finditer(piece):
+            for match in self._chunk_re.finditer(piece):
                 raw = match.group(0).encode("utf-8")
                 out.extend(self._encode_bytes_chunk(raw))
 
@@ -467,6 +492,7 @@ class ByteBPETokenizer:
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": 1,
+            "regex_version": self.regex_version,
             "base_vocab_size": BASE_VOCAB_SIZE,
             "special_tokens": SPECIAL_TOKENS,
             "merges": [[a, b] for a, b in self.merges],
@@ -475,7 +501,9 @@ class ByteBPETokenizer:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ByteBPETokenizer:
         merges = [(int(a), int(b)) for a, b in data.get("merges", ())]
-        return cls(merges=merges)
+        # Missing regex_version defaults to legacy "v1" for 100% Adhara2 checkpoint compatibility
+        rv = str(data.get("regex_version") or "v1")
+        return cls(merges=merges, regex_version=rv)
 
     def save(self, path: str | Path) -> None:
         Path(path).write_text(

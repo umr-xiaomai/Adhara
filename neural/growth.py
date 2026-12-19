@@ -211,6 +211,14 @@ def _migrate_attn_layer(
 
     if old_a.block_scorer is not None and new_a.block_scorer is not None:
         new_a.block_scorer[: old_a.n_heads].copy_(old_a.block_scorer)
+    if getattr(old_a, "q_norm_weight", None) is not None and getattr(new_a, "q_norm_weight", None) is not None:
+        new_a.q_norm_weight.copy_(old_a.q_norm_weight)
+        new_a.k_norm_weight.copy_(old_a.k_norm_weight)
+    if getattr(old_a, "branch_gate_proj", None) is not None and getattr(new_a, "branch_gate_proj", None) is not None:
+        oh = old_a.n_heads
+        new_a.branch_gate_proj.weight.zero_()
+        new_a.branch_gate_proj.weight[:oh, :d_old].copy_(old_a.branch_gate_proj.weight)
+        new_a.branch_gate_proj.bias[:oh].copy_(old_a.branch_gate_proj.bias)
 
     new_a.o_proj.weight.zero_()
     new_a.o_proj.weight[:d_old, :oq].copy_(old_a.o_proj.weight)
@@ -471,6 +479,12 @@ def grow_d_model(
         new_lc.halting_head.bias.copy_(old_lc.halting_head.bias)
         if old_lc.use_mixer and new_lc.use_mixer:
             new_lc.attn_norm_weight = _expand_rms_weight(old_lc.attn_norm_weight, d_old, d_new, s_norm)
+            if (
+                getattr(old_lc, "q_norm_weight", None) is not None
+                and getattr(new_lc, "q_norm_weight", None) is not None
+            ):
+                new_lc.q_norm_weight.copy_(old_lc.q_norm_weight)
+                new_lc.k_norm_weight.copy_(old_lc.k_norm_weight)
             oq, okv = old_lc.q_dim, old_lc.kv_dim
             nq, nkv = new_lc.q_dim, new_lc.kv_dim
             new_lc.qkv_proj.weight[:oq, :d_old].copy_(old_lc.qkv_proj.weight[:oq, :d_old])

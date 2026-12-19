@@ -641,14 +641,17 @@ def align_soul_bus_cross_gen(
             )
             delta_b = out_b1["logits"].float() - logits_b0.detach()
 
-            denom = delta_a.pow(2).mean().clamp(min=1e-6)
-            rel_write_mse = F.mse_loss(delta_b, delta_a) / denom
-            dir_loss = 1.0 - F.cosine_similarity(delta_b, delta_a, dim=-1).mean()
+            v_common = min(int(delta_a.shape[-1]), int(delta_b.shape[-1]))
+            da_c = delta_a[..., :v_common]
+            db_c = delta_b[..., :v_common]
+            denom = da_c.pow(2).mean().clamp(min=1e-6)
+            rel_write_mse = F.mse_loss(db_c, da_c) / denom
+            dir_loss = 1.0 - F.cosine_similarity(db_c, da_c, dim=-1).mean()
             write_loss = float(write_weight) * (rel_write_mse + 0.5 * dir_loss)
             if float(kl_weight) > 0.0:
-                base_b = logits_b0.detach()
-                p_tgt = F.softmax(base_b + delta_a, dim=-1)
-                log_p_pred = F.log_softmax(base_b + delta_b, dim=-1)
+                base_b = logits_b0[..., :v_common].detach()
+                p_tgt = F.softmax(base_b + da_c, dim=-1)
+                log_p_pred = F.log_softmax(base_b + db_c, dim=-1)
                 kl_loss = F.kl_div(log_p_pred, p_tgt, reduction="batchmean") / float(max(1, seq_len))
                 write_loss = write_loss + float(kl_weight) * kl_loss
 
@@ -677,6 +680,7 @@ def align_soul_bus_cross_gen(
         "common_slots": common_slots,
         "teacher_bus_dim": dim_a,
         "student_bus_dim": dim_b,
+        "vocab_aligned_dim": min(int(teacher.config.vocab_size), int(student.config.vocab_size)),
         "read_loss_before": round(read_before_ridge, 5),
         "read_loss_after": round(read_last, 5),
         "write_loss_before": round(float(write_first or 0.0), 5),

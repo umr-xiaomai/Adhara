@@ -49,6 +49,7 @@ from .sparse_modules import (
     SemanticHead,
     SparseMoESwiGLU,
     _fused_micro_experts_forward,
+    _rms_norm_head,
     block_sparse_gqa_attention,
 )
 from .soul_bus import (
@@ -153,6 +154,7 @@ class CausalSelfAttention(nn.Module):
         self.sparse_top_k = int(config.sparse_attn_top_k)
         self.sparse_local_window = int(config.local_window_size) if int(config.local_window_size) > 0 else 512
         self.sparse_sub_tile = int(getattr(config, "sparse_attn_sub_tile", 0))
+        self.use_qk_norm = bool(getattr(config, "qk_norm", False))
         self.dropout = float(config.dropout)
 
         # Packed QKV projection: [Q (q_dim), K (kv_dim), V (kv_dim)].
@@ -160,12 +162,26 @@ class CausalSelfAttention(nn.Module):
         self.qkv_proj = nn.Linear(self.d_model, self.q_dim + 2 * self.kv_dim, bias=False)
         self.o_proj = nn.Linear(self.d_model, self.d_model, bias=False)
 
-        # Optional Learned NSA++ per-head intra-block salience scorer (only allocated when enabled)
+        if self.use_qk_norm:
+            self.q_norm_weight: nn.Parameter | None = nn.Parameter(torch.ones(self.head_dim))
+            self.k_norm_weight: nn.Parameter | None = nn.Parameter(torch.ones(self.head_dim))
+        else:
+            self.q_norm_weight = None
+            self.k_norm_weight = None
+
+        # Optional Learned NSA++ per-head intra-block salience scorer & dynamic branch gate (only allocated when enabled)
         if self.sparse_block_size > 0 and bool(getattr(config, "sparse_attn_learned_compress", False)):
             self.block_scorer: nn.Parameter | None = nn.Parameter(torch.empty(self.n_heads, self.head_dim))
             nn.init.normal_(self.block_scorer, std=0.02)
+            if bool(getattr(config, "sparse_attn_branch_gate", False)):
+                self.branch_gate_proj: nn.Linear | None = nn.Linear(self.d_model, self.n_heads, bias=True)
+                nn.init.zeros_(self.branch_gate_proj.weight)
+                nn.init.constant_(self.branch_gate_proj.bias, math.log(0.15 / 0.85))
+            else:
+                self.branch_gate_proj = None
         else:
             self.block_scorer = None
+            self.branch_gate_proj = None
 
         nn.init.normal_(self.qkv_proj.weight, std=0.02)
         nn.init.normal_(self.o_proj.weight, std=0.02 / max(1.0, (2.0 * config.n_layers) ** 0.5))
@@ -188,6 +204,11 @@ class CausalSelfAttention(nn.Module):
         k = k_raw.view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)  # (B, H_kv, T, Dh)
         v = v_raw.view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
+        if self.use_qk_norm and self.q_norm_weight is not None and self.k_norm_weight is not None:
+            eps = 1e-6
+            q = _rms_norm_head(q, self.q_norm_weight, eps)
+            k = _rms_norm_head(k, self.k_norm_weight, eps)
+
         q = _apply_rope(q, cos, sin)
         k = _apply_rope(k, cos, sin)
 
@@ -203,6 +224,9 @@ class CausalSelfAttention(nn.Module):
             k_attn = k.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k
             v_attn = v.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v
             q_offset = total_k - seq_len
+            branch_alpha: torch.Tensor | None = None
+            if self.branch_gate_proj is not None:
+                branch_alpha = torch.sigmoid(self.branch_gate_proj(x).float()).transpose(1, 2).unsqueeze(-1)
             attn_out = block_sparse_gqa_attention(
                 q,
                 k_attn,
@@ -215,6 +239,7 @@ class CausalSelfAttention(nn.Module):
                 q_offset=q_offset,
                 block_scorer=self.block_scorer,
                 sub_tile=self.sparse_sub_tile,
+                branch_alpha=branch_alpha,
             )
             out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
             return self.o_proj(out), present_kv
@@ -366,6 +391,7 @@ class SwiGLU(nn.Module):
         # and 100% strict=True compatibility with v4.2/v4.3/v4.4 checkpoints.
         self.micro_experts = nn.ModuleList()
         self.top_k_experts = 2
+        self.routing_decay = float(getattr(config, "micro_expert_routing_decay", 1.0))
 
         nn.init.normal_(self.w1.weight, std=0.02)
         nn.init.normal_(self.w3.weight, std=0.02)
@@ -407,19 +433,84 @@ class SwiGLU(nn.Module):
         return sum(p.numel() for exp in self.micro_experts for p in exp.parameters())
 
     @staticmethod
+    def _ema_segment(
+        x_seg: torch.Tensor,
+        decay: float,
+        *,
+        init_sum: torch.Tensor | None = None,
+        init_w: float | torch.Tensor = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Causal bias-corrected EMA over (B, T, D) via truncated exponential conv1d (exact up to 1e-7)."""
+        bsz, seq_len, dim = x_seg.shape
+        dev = x_seg.device
+        if seq_len == 1 and init_sum is not None:
+            w_prev = (
+                init_w.to(device=dev, dtype=torch.float32)
+                if isinstance(init_w, torch.Tensor)
+                else torch.full((bsz, 1, 1), float(init_w), device=dev, dtype=torch.float32)
+            )
+            s_new = decay * init_sum.to(device=dev, dtype=torch.float32) + x_seg
+            w_new = decay * w_prev + 1.0
+            return s_new / w_new.clamp(min=1e-6), s_new[:, -1:, :].detach(), w_new[:, -1:, :].detach()
+
+        if decay <= 1e-6:
+            k_len = 1
+        else:
+            k_len = min(seq_len, max(1, int(math.ceil(math.log(1e-7) / math.log(decay)))))
+        exps = torch.pow(
+            torch.full((k_len,), decay, device=dev, dtype=torch.float32),
+            torch.arange(k_len - 1, -1, -1, device=dev, dtype=torch.float32),
+        )
+        u = x_seg.transpose(1, 2)  # (B, D, T)
+        if k_len > 1:
+            u_pad = F.pad(u, (k_len - 1, 0))
+            kernel = exps.view(1, 1, k_len).expand(dim, 1, k_len)
+            s_out = F.conv1d(u_pad, kernel, groups=dim).transpose(1, 2)
+            ones_pad = F.pad(torch.ones((1, 1, seq_len), device=dev, dtype=torch.float32), (k_len - 1, 0))
+            w_out = F.conv1d(ones_pad, exps.view(1, 1, k_len)).view(1, seq_len, 1).expand(bsz, -1, -1)
+        else:
+            s_out = x_seg
+            w_out = torch.ones((bsz, seq_len, 1), device=dev, dtype=torch.float32)
+
+        has_init = init_sum is not None and (
+            (isinstance(init_w, torch.Tensor) and bool((init_w > 0).any()))
+            or (not isinstance(init_w, torch.Tensor) and float(init_w) > 0.0)
+        )
+        if has_init:
+            assert init_sum is not None
+            w_prev = (
+                init_w.to(device=dev, dtype=torch.float32)
+                if isinstance(init_w, torch.Tensor)
+                else torch.full((bsz, 1, 1), float(init_w), device=dev, dtype=torch.float32)
+            )
+            t_pow = torch.pow(
+                torch.full((seq_len,), decay, device=dev, dtype=torch.float32),
+                torch.arange(1, seq_len + 1, device=dev, dtype=torch.float32),
+            ).view(1, seq_len, 1)
+            s_out = s_out + init_sum.to(device=dev, dtype=torch.float32) * t_pow
+            w_out = w_out + w_prev * t_pow
+
+        return s_out / w_out.clamp(min=1e-6), s_out[:, -1:, :].detach(), w_out[:, -1:, :].detach()
+
+    @staticmethod
     def _causal_prefix_mean(
         x: torch.Tensor,
         *,
-        prefix_state: tuple[torch.Tensor, int] | None = None,
+        prefix_state: tuple[torch.Tensor, int | float | torch.Tensor] | None = None,
         doc_ids: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, int]]:
-        """Compute strictly causal prefix mean (B, T, D) in FP32 without normalizing."""
+        decay: float = 1.0,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, int | float | torch.Tensor]]:
+        """Compute strictly causal prefix mean or bias-corrected EMA (B, T, D) in FP32."""
         bsz, seq_len, _ = x.shape
         x_f = x.float()
+        eff_decay = float(decay)
+        use_ema = 0.0 < eff_decay < (1.0 - 1e-7)
+
         if doc_ids is not None and prefix_state is None and seq_len > 1:
             if bool((doc_ids[:, -1] != doc_ids[:, 0]).any()):
                 q_rows: list[torch.Tensor] = []
                 last_sums: list[torch.Tensor] = []
+                last_ws: list[torch.Tensor] = []
                 for b in range(bsz):
                     row_x = x_f[b]
                     row_d = doc_ids[b]
@@ -431,24 +522,38 @@ class SwiGLU(nn.Module):
                         while end < seq_len and row_d[end] == d_val:
                             end += 1
                         seg = row_x[start:end]
-                        seg_steps = torch.arange(
-                            1, end - start + 1, device=x.device, dtype=torch.float32
-                        ).unsqueeze(-1)
-                        seg_sum = seg.cumsum(dim=0)
-                        q_b[start:end] = seg_sum / seg_steps
-                        if end == seq_len:
-                            last_sums.append(seg_sum[-1:])
+                        if use_ema:
+                            seg_mean, s_last, w_last = SwiGLU._ema_segment(seg.unsqueeze(0), eff_decay)
+                            q_b[start:end] = seg_mean[0]
+                            if end == seq_len:
+                                last_sums.append(s_last)
+                                last_ws.append(w_last)
+                        else:
+                            seg_steps = torch.arange(
+                                1, end - start + 1, device=x.device, dtype=torch.float32
+                            ).unsqueeze(-1)
+                            seg_sum = seg.cumsum(dim=0)
+                            q_b[start:end] = seg_sum / seg_steps
+                            if end == seq_len:
+                                last_sums.append(seg_sum[-1:].unsqueeze(0))
                         start = end
                     q_rows.append(q_b)
-                return torch.stack(q_rows, dim=0), (torch.stack(last_sums, dim=0).detach(), seq_len)
+                if use_ema:
+                    return torch.stack(q_rows, dim=0), (torch.cat(last_sums, dim=0), torch.cat(last_ws, dim=0))
+                return torch.stack(q_rows, dim=0), (torch.cat(last_sums, dim=0).detach(), seq_len)
+
+        if use_ema:
+            init_s = prefix_state[0] if prefix_state is not None else None
+            init_w: float | torch.Tensor = prefix_state[1] if prefix_state is not None else 0.0
+            mean_ema, s_last, w_last = SwiGLU._ema_segment(x_f, eff_decay, init_sum=init_s, init_w=init_w)
+            return mean_ema, (s_last, w_last)
 
         if prefix_state is not None:
             prev_sum, prev_cnt = prefix_state
+            prev_c = float(prev_cnt.mean().item()) if isinstance(prev_cnt, torch.Tensor) else float(prev_cnt)
             running_sum = prev_sum.to(device=x.device, dtype=torch.float32) + x_f.cumsum(dim=1)
-            steps = torch.arange(1, seq_len + 1, device=x.device, dtype=torch.float32).view(1, seq_len, 1) + float(
-                prev_cnt
-            )
-            new_cnt = int(prev_cnt) + seq_len
+            steps = torch.arange(1, seq_len + 1, device=x.device, dtype=torch.float32).view(1, seq_len, 1) + prev_c
+            new_cnt: int | float = int(prev_c) + seq_len
         else:
             running_sum = x_f.cumsum(dim=1)
             steps = torch.arange(1, seq_len + 1, device=x.device, dtype=torch.float32).view(1, seq_len, 1)
@@ -460,11 +565,14 @@ class SwiGLU(nn.Module):
     def _causal_prefix_query(
         x: torch.Tensor,
         *,
-        prefix_state: tuple[torch.Tensor, int] | None = None,
+        prefix_state: tuple[torch.Tensor, int | float | torch.Tensor] | None = None,
         doc_ids: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, int]]:
-        """Compute strictly causal unit-normalized prefix mean queries (B, T, D)."""
-        mean_h, new_prefix = SwiGLU._causal_prefix_mean(x, prefix_state=prefix_state, doc_ids=doc_ids)
+        decay: float = 1.0,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, int | float | torch.Tensor]]:
+        """Compute strictly causal unit-normalized prefix mean or EMA queries (B, T, D)."""
+        mean_h, new_prefix = SwiGLU._causal_prefix_mean(
+            x, prefix_state=prefix_state, doc_ids=doc_ids, decay=decay
+        )
         return F.normalize(mean_h, p=2.0, dim=-1, eps=1e-6), new_prefix
 
     @staticmethod
@@ -472,13 +580,16 @@ class SwiGLU(nn.Module):
         x: torch.Tensor,
         experts: nn.ModuleList,
         *,
-        prefix_state: tuple[torch.Tensor, int] | None = None,
+        prefix_state: tuple[torch.Tensor, int | float | torch.Tensor] | None = None,
         doc_ids: torch.Tensor | None = None,
         semantic_head: SemanticHead | None = None,
+        decay: float = 1.0,
         out_dtype: torch.dtype,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, int]]:
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, int | float | torch.Tensor]]:
         """Compute strictly causal non-competing per-expert gates in hidden or isotropic SemanticHead space."""
-        mean_h, new_prefix = SwiGLU._causal_prefix_mean(x, prefix_state=prefix_state, doc_ids=doc_ids)
+        mean_h, new_prefix = SwiGLU._causal_prefix_mean(
+            x, prefix_state=prefix_state, doc_ids=doc_ids, decay=decay
+        )
         q_hid = F.normalize(mean_h, p=2.0, dim=-1, eps=1e-6)
         r_dims = [int(getattr(exp, "routing_dim", exp.d_model)) for exp in experts]
         sem_dim = int(semantic_head.out_dim) if semantic_head is not None else -1
@@ -528,6 +639,7 @@ class SwiGLU(nn.Module):
             prefix_state=prefix_state,
             doc_ids=doc_ids,
             semantic_head=semantic_head,
+            decay=self.routing_decay,
             out_dtype=base.dtype,
         )
         delta = _fused_micro_experts_forward(x, self.micro_experts, gates)
@@ -1396,6 +1508,7 @@ class AdharaNeuralBrain(nn.Module):
                         steps_override=latent_steps,
                         min_steps=latent_min_steps,
                         return_kv=False,
+                        grad_checkpoint=use_ckpt,
                     )
 
         if latent_present_kv is not None:
@@ -1430,6 +1543,7 @@ class AdharaNeuralBrain(nn.Module):
         moe_aux_loss = torch.stack(moe_aux_terms).mean() if moe_aux_terms else None
 
         loss = None
+        z_loss_detached: torch.Tensor | None = None
         if targets is not None:
             ce_loss = F.cross_entropy(
                 logits.reshape(-1, logits.shape[-1]),
@@ -1437,6 +1551,14 @@ class AdharaNeuralBrain(nn.Module):
                 ignore_index=PAD_ID,
             )
             loss = ce_loss
+            z_w = float(getattr(self.config, "z_loss_weight", 0.0))
+            if z_w > 0.0:
+                valid_mask = (targets != PAD_ID).float()
+                denom_z = valid_mask.sum().clamp(min=1.0)
+                lse = torch.logsumexp(logits.float(), dim=-1)
+                z_loss = (lse.pow(2) * valid_mask).sum() / denom_z
+                loss = loss + z_w * z_loss
+                z_loss_detached = z_loss.detach()
             if dim > 0 and dim != 4 and predicted_affect is not None and affect_t is not None:
                 state_aux = F.mse_loss(predicted_affect[..., :dim].float(), affect_t.float())
                 gate_reg = (predicted_affect[..., dim:].float() - 0.2).pow(2).mean()
@@ -1453,6 +1575,8 @@ class AdharaNeuralBrain(nn.Module):
             "present_kv": present_kv,
             "predicted_affect": predicted_affect,
         }
+        if z_loss_detached is not None:
+            out["z_loss"] = z_loss_detached
         if moe_aux_loss is not None:
             out["moe_aux_loss"] = moe_aux_loss.detach()
         if latent_stats is not None:
@@ -1562,47 +1686,38 @@ class AdharaNeuralBrain(nn.Module):
         affect: torch.Tensor | Sequence[float] | None = None,
         targets: torch.Tensor,
         split_idx: int | None = None,
+        isolate_documents: bool = True,
     ) -> dict[str, Any]:
         """Context-Dropout training pass: write prefix into DeltaNet state S, hard-evict Attention KV, predict suffix.
 
-        Supports full activation checkpointing across BOTH prefix and suffix passes while preserving
-        exact end-to-end differentiability through linear Gated DeltaNet states ``S``.
+        Strictly isolates packed ``<BOS>`` documents across BOTH prefix and suffix passes and resets
+        carried DeltaNet states whenever ``split_idx`` crosses a document boundary, while supporting
+        full activation checkpointing end-to-end.
         """
         bsz, seq_len = input_ids.shape
         if seq_len < 16 or int(self.config.linear_attn_ratio) <= 0:
-            return self.forward(input_ids, affect=affect, targets=targets, use_live_memory=False)
+            return self.forward(
+                input_ids,
+                affect=affect,
+                targets=targets,
+                use_live_memory=False,
+                isolate_documents=isolate_documents,
+            )
         s_idx = int(split_idx) if split_idx is not None else seq_len // 2
         s_idx = max(4, min(seq_len - 4, s_idx))
 
         use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
-        if not use_ckpt:
-            prefix_out = self.forward(
-                input_ids[:, :s_idx],
-                affect=affect,
-                targets=None,
-                use_live_memory=False,
-                isolate_documents=False,
-            )
-            mem_only_kv: list[Any] = [
-                ("delta", kv[1], None, 0, None)
-                if (isinstance(kv, tuple) and len(kv) >= 4 and kv[0] == "delta")
-                else None
-                for kv in prefix_out["present_kv"]
-            ]
-            suffix_out = self.forward(
-                input_ids[:, s_idx:],
-                affect=affect,
-                targets=targets[:, s_idx:],
-                use_live_memory=False,
-                past_kv=mem_only_kv,
-                isolate_documents=False,
-                position_offset=0,
-            )
-            suffix_out["split_idx"] = s_idx
-            return suffix_out
-
-        # Memory-efficient checkpointed two-pass Context-Dropout (runs 8K-16K comfortably on 12GB GPUs)
         device = input_ids.device
+        doc_ids_full: torch.Tensor | None = None
+        doc_ids_pre: torch.Tensor | None = None
+        doc_ids_suf: torch.Tensor | None = None
+        bridge_same: torch.Tensor | None = None
+        if isolate_documents and seq_len > 1:
+            doc_ids_full = (input_ids == BOS_ID).cumsum(dim=-1)
+            doc_ids_pre = doc_ids_full[:, :s_idx]
+            doc_ids_suf = doc_ids_full[:, s_idx:]
+            bridge_same = (doc_ids_full[:, s_idx] == doc_ids_full[:, s_idx - 1]).view(bsz, 1, 1, 1)
+
         x1 = self.tok_emb(input_ids[:, :s_idx])
         affect_t = self._normalize_affect(affect, bsz, device, x1.dtype)
         affect_emb = self.affect_encoder(affect_t) if (self.affect_encoder is not None and affect_t is not None) else None
@@ -1615,40 +1730,96 @@ class AdharaNeuralBrain(nn.Module):
             if pinned_lc >= 0
             else max(0, (len(self.blocks) // 2) - 1)
         )
+        routing_sem_head = (
+            self.semantic_head
+            if (bool(getattr(self.config, "unified_semantic_routing", False)) and self.semantic_head is not None)
+            else None
+        )
         for idx, block in enumerate(self.blocks):
             if block.is_linear:
-                def _prefix_linear(
-                    h_in: torch.Tensor,
-                    aff_in: torch.Tensor | None,
-                    aff_emb_in: torch.Tensor | None,
-                    blk: AdharaBlock = block,
-                ) -> tuple[torch.Tensor, torch.Tensor]:
-                    h_out, _, kv_out = blk(
-                        h_in, aff_in, aff_emb_in, cos1, sin1, use_live_memory=False, kv_cache=None
-                    )
-                    return h_out, kv_out[1]
+                if use_ckpt:
+                    def _prefix_linear(
+                        h_in: torch.Tensor,
+                        aff_in: torch.Tensor | None,
+                        aff_emb_in: torch.Tensor | None,
+                        blk: AdharaBlock = block,
+                    ) -> tuple[torch.Tensor, torch.Tensor]:
+                        h_out, _, kv_out = blk(
+                            h_in,
+                            aff_in,
+                            aff_emb_in,
+                            cos1,
+                            sin1,
+                            use_live_memory=False,
+                            kv_cache=None,
+                            doc_ids=doc_ids_pre,
+                            semantic_head=routing_sem_head,
+                        )
+                        return h_out, kv_out[1]
 
-                x1, s_state = grad_checkpoint_fn(_prefix_linear, x1, affect_t, affect_emb, use_reentrant=False)
+                    x1, s_state = grad_checkpoint_fn(_prefix_linear, x1, affect_t, affect_emb, use_reentrant=False)
+                else:
+                    x1, _, kv_out = block(
+                        x1,
+                        affect_t,
+                        affect_emb,
+                        cos1,
+                        sin1,
+                        use_live_memory=False,
+                        kv_cache=None,
+                        doc_ids=doc_ids_pre,
+                        semantic_head=routing_sem_head,
+                    )
+                    s_state = kv_out[1]
+                if bridge_same is not None and isinstance(block.memory, GatedDeltaNetLayer):
+                    mask_b = bridge_same.to(device=s_state.device, dtype=s_state.dtype)
+                    s_init_b = block.memory.S_init.to(device=s_state.device, dtype=s_state.dtype).unsqueeze(0).expand(
+                        bsz, -1, -1, -1
+                    )
+                    s_state = mask_b * s_state + (1.0 - mask_b) * s_init_b
                 saved_states.append(s_state)
             else:
-                def _prefix_attn(
-                    h_in: torch.Tensor,
-                    aff_in: torch.Tensor | None,
-                    aff_emb_in: torch.Tensor | None,
-                    blk: AdharaBlock = block,
-                ) -> torch.Tensor:
-                    h_out, _, _ = blk(
-                        h_in, aff_in, aff_emb_in, cos1, sin1, use_live_memory=False, kv_cache=None
-                    )
-                    return h_out
+                if use_ckpt:
+                    def _prefix_attn(
+                        h_in: torch.Tensor,
+                        aff_in: torch.Tensor | None,
+                        aff_emb_in: torch.Tensor | None,
+                        blk: AdharaBlock = block,
+                    ) -> torch.Tensor:
+                        h_out, _, _ = blk(
+                            h_in,
+                            aff_in,
+                            aff_emb_in,
+                            cos1,
+                            sin1,
+                            use_live_memory=False,
+                            kv_cache=None,
+                            doc_ids=doc_ids_pre,
+                            semantic_head=routing_sem_head,
+                        )
+                        return h_out
 
-                x1 = grad_checkpoint_fn(_prefix_attn, x1, affect_t, affect_emb, use_reentrant=False)
+                    x1 = grad_checkpoint_fn(_prefix_attn, x1, affect_t, affect_emb, use_reentrant=False)
+                else:
+                    x1, _, _ = block(
+                        x1,
+                        affect_t,
+                        affect_emb,
+                        cos1,
+                        sin1,
+                        use_live_memory=False,
+                        kv_cache=None,
+                        doc_ids=doc_ids_pre,
+                        semantic_head=routing_sem_head,
+                    )
                 saved_states.append(None)
             if self.latent_core is not None and idx == mid_layer_idx:
-                x1, _, _ = self.latent_core(x1, cos=cos1, sin=sin1)
+                x1, _, _ = self.latent_core(
+                    x1, cos=cos1, sin=sin1, doc_ids=doc_ids_pre, grad_checkpoint=use_ckpt
+                )
         del x1
 
-        # Pass 2: suffix runs strictly from carried DeltaNet states S (all attention KV evicted!)
+        # Pass 2: suffix runs strictly from carried same-doc DeltaNet states S (all attention KV evicted!)
         suf_len = seq_len - s_idx
         x2 = self.tok_emb(input_ids[:, s_idx:])
         cos2, sin2 = self._get_rope(suf_len, 0, device)
@@ -1657,42 +1828,82 @@ class AdharaNeuralBrain(nn.Module):
         latent_stats: dict[str, float] | None = None
         for idx, (block, s_prev) in enumerate(zip(self.blocks, saved_states)):
             if block.is_linear and s_prev is not None:
-                def _suffix_linear(
-                    h_in: torch.Tensor,
-                    aff_in: torch.Tensor | None,
-                    aff_emb_in: torch.Tensor | None,
-                    s_in: torch.Tensor,
-                    blk: AdharaBlock = block,
-                ) -> tuple[torch.Tensor, torch.Tensor]:
-                    h_out, surp_out, _ = blk(
-                        h_in,
-                        aff_in,
-                        aff_emb_in,
+                if use_ckpt:
+                    def _suffix_linear(
+                        h_in: torch.Tensor,
+                        aff_in: torch.Tensor | None,
+                        aff_emb_in: torch.Tensor | None,
+                        s_in: torch.Tensor,
+                        blk: AdharaBlock = block,
+                    ) -> tuple[torch.Tensor, torch.Tensor]:
+                        h_out, surp_out, _ = blk(
+                            h_in,
+                            aff_in,
+                            aff_emb_in,
+                            cos2,
+                            sin2,
+                            use_live_memory=False,
+                            kv_cache=("delta", s_in, None, 0, None),
+                            doc_ids=doc_ids_suf,
+                            semantic_head=routing_sem_head,
+                        )
+                        return h_out, surp_out
+
+                    x2, surp = grad_checkpoint_fn(
+                        _suffix_linear, x2, affect_t, affect_emb, s_prev, use_reentrant=False
+                    )
+                else:
+                    x2, surp, _ = block(
+                        x2,
+                        affect_t,
+                        affect_emb,
                         cos2,
                         sin2,
                         use_live_memory=False,
-                        kv_cache=("delta", s_in, None, 0, None),
+                        kv_cache=("delta", s_prev, None, 0, None),
+                        doc_ids=doc_ids_suf,
+                        semantic_head=routing_sem_head,
                     )
-                    return h_out, surp_out
-
-                x2, surp = grad_checkpoint_fn(_suffix_linear, x2, affect_t, affect_emb, s_prev, use_reentrant=False)
                 surprises.append(surp)
             else:
-                def _suffix_attn(
-                    h_in: torch.Tensor,
-                    aff_in: torch.Tensor | None,
-                    aff_emb_in: torch.Tensor | None,
-                    blk: AdharaBlock = block,
-                ) -> tuple[torch.Tensor, torch.Tensor]:
-                    h_out, surp_out, _ = blk(
-                        h_in, aff_in, aff_emb_in, cos2, sin2, use_live_memory=False, kv_cache=None
-                    )
-                    return h_out, surp_out
+                if use_ckpt:
+                    def _suffix_attn(
+                        h_in: torch.Tensor,
+                        aff_in: torch.Tensor | None,
+                        aff_emb_in: torch.Tensor | None,
+                        blk: AdharaBlock = block,
+                    ) -> tuple[torch.Tensor, torch.Tensor]:
+                        h_out, surp_out, _ = blk(
+                            h_in,
+                            aff_in,
+                            aff_emb_in,
+                            cos2,
+                            sin2,
+                            use_live_memory=False,
+                            kv_cache=None,
+                            doc_ids=doc_ids_suf,
+                            semantic_head=routing_sem_head,
+                        )
+                        return h_out, surp_out
 
-                x2, surp = grad_checkpoint_fn(_suffix_attn, x2, affect_t, affect_emb, use_reentrant=False)
+                    x2, surp = grad_checkpoint_fn(_suffix_attn, x2, affect_t, affect_emb, use_reentrant=False)
+                else:
+                    x2, surp, _ = block(
+                        x2,
+                        affect_t,
+                        affect_emb,
+                        cos2,
+                        sin2,
+                        use_live_memory=False,
+                        kv_cache=None,
+                        doc_ids=doc_ids_suf,
+                        semantic_head=routing_sem_head,
+                    )
                 surprises.append(surp)
             if self.latent_core is not None and idx == mid_layer_idx:
-                x2, latent_ponder_loss, latent_stats = self.latent_core(x2, cos=cos2, sin=sin2)
+                x2, latent_ponder_loss, latent_stats = self.latent_core(
+                    x2, cos=cos2, sin=sin2, doc_ids=doc_ids_suf, grad_checkpoint=use_ckpt
+                )
 
         h_final = self.final_norm(x2)
         logits = self.lm_head(h_final)
@@ -1701,6 +1912,15 @@ class AdharaNeuralBrain(nn.Module):
 
         dim = int(self.config.affect_dim)
         loss = ce_loss
+        z_loss_detached: torch.Tensor | None = None
+        z_w = float(getattr(self.config, "z_loss_weight", 0.0))
+        if z_w > 0.0:
+            valid_mask = (tgt_suf != PAD_ID).float()
+            denom_z = valid_mask.sum().clamp(min=1.0)
+            lse = torch.logsumexp(logits.float(), dim=-1)
+            z_loss = (lse.pow(2) * valid_mask).sum() / denom_z
+            loss = loss + z_w * z_loss
+            z_loss_detached = z_loss.detach()
         if self.affect_head is not None and dim > 0:
             affect_raw = self.affect_head(h_final[:, -1, :])
             if dim == 4:
@@ -1736,6 +1956,8 @@ class AdharaNeuralBrain(nn.Module):
             "predicted_affect": predicted_affect,
             "split_idx": s_idx,
         }
+        if z_loss_detached is not None:
+            cd_out["z_loss"] = z_loss_detached
         if latent_stats is not None:
             cd_out["latent_recur_stats"] = latent_stats
             cd_out["epistemic_uncertainty"] = latent_stats["epistemic_uncertainty"]
@@ -1763,9 +1985,28 @@ class AdharaNeuralBrain(nn.Module):
         pool_b = (h_b * w_b).sum(dim=1) / w_b.sum(dim=1).clamp(min=1.0)
         z_a = self.semantic_head(pool_a)  # (B, D_sem) unit-normalized
         z_b = self.semantic_head(pool_b)  # (B, D_sem) unit-normalized
-        sim = torch.matmul(z_a, z_b.transpose(0, 1)) / max(1e-4, float(temperature))
-        labels = torch.arange(z_a.shape[0], device=z_a.device)
-        return 0.5 * (F.cross_entropy(sim, labels) + F.cross_entropy(sim.transpose(0, 1), labels))
+        labels_offset = 0
+        all_z_a = z_a
+        all_z_b = z_b
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            ws = dist.get_world_size()
+            rk = dist.get_rank()
+            gathered_a = [torch.zeros_like(z_a) for _ in range(ws)]
+            gathered_b = [torch.zeros_like(z_b) for _ in range(ws)]
+            dist.all_gather(gathered_a, z_a.detach())
+            dist.all_gather(gathered_b, z_b.detach())
+            gathered_a[rk] = z_a
+            gathered_b[rk] = z_b
+            all_z_a = torch.cat(gathered_a, dim=0)
+            all_z_b = torch.cat(gathered_b, dim=0)
+            labels_offset = rk * int(z_a.shape[0])
+        temp = max(1e-4, float(temperature))
+        sim_ab = torch.matmul(z_a, all_z_b.transpose(0, 1)) / temp
+        sim_ba = torch.matmul(z_b, all_z_a.transpose(0, 1)) / temp
+        labels = torch.arange(labels_offset, labels_offset + z_a.shape[0], device=z_a.device)
+        return 0.5 * (F.cross_entropy(sim_ab, labels) + F.cross_entropy(sim_ba, labels))
 
     def _default_write_window_size(self) -> int:
         return min(2048, max(1, int(self.config.max_seq_len)))
@@ -2030,6 +2271,9 @@ class AdharaNeuralBrain(nn.Module):
         repetition_penalty: float = 1.12,
         use_live_memory: bool = True,
         stop_token_ids: Sequence[int] = (EOS_ID, USER_ID, SEP_ID),
+        latent_steps: int | None = None,
+        latent_min_steps: int = 1,
+        continuous_thought_steps: int = 0,
     ) -> dict[str, Any]:
         """Pure neural autoregressive generation reading directly from live VRAM memory."""
         was_training = self.training
@@ -2056,13 +2300,32 @@ class AdharaNeuralBrain(nn.Module):
             seen_tokens = set(int(t) for t in ids[0].tolist())
             stopped_reason = "max_new_tokens"
 
-            out = self.forward(ids, affect=affect, use_live_memory=use_live_memory, past_kv=None, logits_tail=1)
+            n_ct = max(0, int(continuous_thought_steps))
+            if n_ct > 0:
+                out = self.forward_with_continuous_thought(
+                    ids,
+                    n_thought_steps=n_ct,
+                    affect=affect,
+                    use_live_memory=use_live_memory,
+                    latent_steps=latent_steps,
+                    latent_min_steps=latent_min_steps,
+                )
+            else:
+                out = self.forward(
+                    ids,
+                    affect=affect,
+                    use_live_memory=use_live_memory,
+                    past_kv=None,
+                    logits_tail=1,
+                    latent_steps=latent_steps,
+                    latent_min_steps=latent_min_steps,
+                )
             past_kv = out["present_kv"]
             logits = out["logits"][:, -1, :]
             predicted_affect = out["predicted_affect"][0].float().tolist()
             memory_surprise = float(out["memory_surprise"].float().item())
 
-            max_gen = max(1, min(int(max_new_tokens), eff_ctx - ids.shape[1]))
+            max_gen = max(1, min(int(max_new_tokens), max(1, eff_ctx - ids.shape[1] - n_ct)))
             for _ in range(max_gen):
                 next_id = self._sample_next_token(
                     logits,
@@ -2085,6 +2348,8 @@ class AdharaNeuralBrain(nn.Module):
                     affect=affect,
                     use_live_memory=use_live_memory,
                     past_kv=past_kv,
+                    latent_steps=latent_steps,
+                    latent_min_steps=latent_min_steps,
                 )
                 past_kv = step_out["present_kv"]
                 logits = step_out["logits"][:, -1, :]
@@ -2116,6 +2381,8 @@ class AdharaNeuralBrain(nn.Module):
         repetition_penalty: float = 1.12,
         use_live_memory: bool = True,
         stop_token_ids: Sequence[int] = (EOS_ID, USER_ID, SEP_ID),
+        latent_steps: int | None = None,
+        latent_min_steps: int = 1,
     ) -> dict[str, Any]:
         """Two-phase single-KV-cache generation: internal <MEM> thought -> <AI> spoken reply."""
         was_training = self.training
@@ -2145,7 +2412,15 @@ class AdharaNeuralBrain(nn.Module):
             reply_ids: list[int] = []
 
             # Prefill prompt ending with <MEM>
-            out = self.forward(ids, affect=affect, use_live_memory=use_live_memory, past_kv=None, logits_tail=1)
+            out = self.forward(
+                ids,
+                affect=affect,
+                use_live_memory=use_live_memory,
+                past_kv=None,
+                logits_tail=1,
+                latent_steps=latent_steps,
+                latent_min_steps=latent_min_steps,
+            )
             past_kv = out["present_kv"]
             logits = out["logits"][:, -1, :]
             predicted_affect = out["predicted_affect"][0].float().tolist()
@@ -2173,13 +2448,27 @@ class AdharaNeuralBrain(nn.Module):
                 cur_len += 1
 
                 next_t = torch.tensor([[next_id]], device=device, dtype=torch.long)
-                step_out = self.forward(next_t, affect=affect, use_live_memory=use_live_memory, past_kv=past_kv)
+                step_out = self.forward(
+                    next_t,
+                    affect=affect,
+                    use_live_memory=use_live_memory,
+                    past_kv=past_kv,
+                    latent_steps=latent_steps,
+                    latent_min_steps=latent_min_steps,
+                )
                 past_kv = step_out["present_kv"]
                 logits = step_out["logits"][:, -1, :]
 
             # Feed atomic <AI> transition token into the same KV cache so reply attends directly to thought
             ai_t = torch.tensor([[AI_ID]], device=device, dtype=torch.long)
-            ai_out = self.forward(ai_t, affect=affect, use_live_memory=use_live_memory, past_kv=past_kv)
+            ai_out = self.forward(
+                ai_t,
+                affect=affect,
+                use_live_memory=use_live_memory,
+                past_kv=past_kv,
+                latent_steps=latent_steps,
+                latent_min_steps=latent_min_steps,
+            )
             past_kv = ai_out["present_kv"]
             logits = ai_out["logits"][:, -1, :]
             cur_len += 1
@@ -2205,7 +2494,14 @@ class AdharaNeuralBrain(nn.Module):
                 seen_reply.add(next_id)
 
                 next_t = torch.tensor([[next_id]], device=device, dtype=torch.long)
-                step_out = self.forward(next_t, affect=affect, use_live_memory=use_live_memory, past_kv=past_kv)
+                step_out = self.forward(
+                    next_t,
+                    affect=affect,
+                    use_live_memory=use_live_memory,
+                    past_kv=past_kv,
+                    latent_steps=latent_steps,
+                    latent_min_steps=latent_min_steps,
+                )
                 past_kv = step_out["present_kv"]
                 logits = step_out["logits"][:, -1, :]
 
@@ -2239,6 +2535,8 @@ class AdharaNeuralBrain(nn.Module):
         use_live_memory: bool = True,
         stop_token_ids: Sequence[int] = (EOS_ID, USER_ID, SEP_ID),
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        latent_steps: int | None = None,
+        latent_min_steps: int = 1,
     ) -> dict[str, Any]:
         """Single-model autonomous generation: the neural network itself decides <MEM> (think) vs <AI> (direct).
 
@@ -2268,7 +2566,15 @@ class AdharaNeuralBrain(nn.Module):
                 ids = ids[:, -max_prompt:]
 
             stop_set = {int(t) for t in stop_token_ids}
-            out = self.forward(ids, affect=affect, use_live_memory=use_live_memory, past_kv=None, logits_tail=1)
+            out = self.forward(
+                ids,
+                affect=affect,
+                use_live_memory=use_live_memory,
+                past_kv=None,
+                logits_tail=1,
+                latent_steps=latent_steps,
+                latent_min_steps=latent_min_steps,
+            )
             past_kv = out["present_kv"]
             decision_logits = out["logits"][:, -1, :].float().squeeze(0)
             predicted_affect = out["predicted_affect"][0].float().tolist()
@@ -2290,7 +2596,14 @@ class AdharaNeuralBrain(nn.Module):
                     on_event({"type": "think_start", "think_probability": think_prob})
                 # Emit <MEM> into KV-cache and think internally until <AI>
                 mem_t = torch.tensor([[MEM_ID]], device=device, dtype=torch.long)
-                mem_out = self.forward(mem_t, affect=affect, use_live_memory=use_live_memory, past_kv=past_kv)
+                mem_out = self.forward(
+                    mem_t,
+                    affect=affect,
+                    use_live_memory=use_live_memory,
+                    past_kv=past_kv,
+                    latent_steps=latent_steps,
+                    latent_min_steps=latent_min_steps,
+                )
                 past_kv = mem_out["present_kv"]
                 logits = mem_out["logits"][:, -1, :]
                 cur_len += 1
@@ -2318,7 +2631,14 @@ class AdharaNeuralBrain(nn.Module):
                         on_event({"type": "think_token", "token_id": next_id})
 
                     next_t = torch.tensor([[next_id]], device=device, dtype=torch.long)
-                    step_out = self.forward(next_t, affect=affect, use_live_memory=use_live_memory, past_kv=past_kv)
+                    step_out = self.forward(
+                        next_t,
+                        affect=affect,
+                        use_live_memory=use_live_memory,
+                        past_kv=past_kv,
+                        latent_steps=latent_steps,
+                        latent_min_steps=latent_min_steps,
+                    )
                     past_kv = step_out["present_kv"]
                     logits = step_out["logits"][:, -1, :]
 
@@ -2327,7 +2647,14 @@ class AdharaNeuralBrain(nn.Module):
 
             # Transition cleanly into spoken reply via <AI> on the same KV-cache
             ai_t = torch.tensor([[AI_ID]], device=device, dtype=torch.long)
-            ai_out = self.forward(ai_t, affect=affect, use_live_memory=use_live_memory, past_kv=past_kv)
+            ai_out = self.forward(
+                ai_t,
+                affect=affect,
+                use_live_memory=use_live_memory,
+                past_kv=past_kv,
+                latent_steps=latent_steps,
+                latent_min_steps=latent_min_steps,
+            )
             past_kv = ai_out["present_kv"]
             logits = ai_out["logits"][:, -1, :]
             cur_len += 1
@@ -2354,7 +2681,14 @@ class AdharaNeuralBrain(nn.Module):
                     on_event({"type": "reply_token", "token_id": next_id})
 
                 next_t = torch.tensor([[next_id]], device=device, dtype=torch.long)
-                step_out = self.forward(next_t, affect=affect, use_live_memory=use_live_memory, past_kv=past_kv)
+                step_out = self.forward(
+                    next_t,
+                    affect=affect,
+                    use_live_memory=use_live_memory,
+                    past_kv=past_kv,
+                    latent_steps=latent_steps,
+                    latent_min_steps=latent_min_steps,
+                )
                 past_kv = step_out["present_kv"]
                 logits = step_out["logits"][:, -1, :]
 

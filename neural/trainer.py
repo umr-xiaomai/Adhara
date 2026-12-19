@@ -42,7 +42,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from .config import AI_ID, BASE_VOCAB_SIZE, EOS_ID, MEM_ID, PAD_ID, PRESETS, NeuralBrainConfig
+from .config import AI_ID, BASE_VOCAB_SIZE, BOS_ID, EOS_ID, MEM_ID, PAD_ID, PRESETS, NeuralBrainConfig
 from .corpus import CorpusSample, iter_corpus_files, iter_corpus_samples
 from .device_utils import (
     autocast_context,
@@ -319,15 +319,24 @@ def _sample_coconut_batch_np(
     frac = max(0.0, min(1.0, float(replace_frac)))
 
     if mem_anchors.size > 0 and stream_len >= seq_len + 2:
-        prompts: list[np.ndarray] = []
-        ans_ins: list[np.ndarray] = []
-        ans_tgts: list[np.ndarray] = []
-        max_tries = max(16, batch_size * 10)
+        raw_hits: list[tuple[int, int, int, int]] = []
+        max_tries = max(16, batch_size * 12)
         for _ in range(max_tries):
-            if len(prompts) >= batch_size:
+            if len(raw_hits) >= batch_size:
                 break
             m = int(mem_anchors[int(rng.integers(0, mem_anchors.size))])
-            if m < prompt_len - 1 or m + 2 >= stream_len:
+            if m < 3 or m + 2 >= stream_len:
+                continue
+            scan_lo = max(0, m - prompt_len + 1)
+            pre = token_stream[scan_lo:m]
+            bos_hits = np.flatnonzero(pre == BOS_ID)
+            eos_hits = np.flatnonzero(pre == EOS_ID)
+            doc_start = scan_lo
+            if bos_hits.size > 0:
+                doc_start = max(doc_start, scan_lo + int(bos_hits[-1]))
+            if eos_hits.size > 0:
+                doc_start = max(doc_start, scan_lo + int(eos_hits[-1]) + 1)
+            if (m - doc_start + 1) < 4:
                 continue
             win_end = min(stream_len, m + 1 + max(seq_len * 2, 128))
             tail = token_stream[m + 1 : win_end]
@@ -335,25 +344,31 @@ def _sample_coconut_batch_np(
             if ai_hits.size == 0:
                 continue
             ai_rel = int(ai_hits[0])
-            eos_hits = np.flatnonzero(tail == EOS_ID)
-            if eos_hits.size > 0 and int(eos_hits[0]) < ai_rel:
+            tail_eos = np.flatnonzero(tail == EOS_ID)
+            if tail_eos.size > 0 and int(tail_eos[0]) < ai_rel:
                 continue
             cot_len = ai_rel
             skip_cot = min(cot_len, int(round(cot_len * frac)))
             ans_start = m + 1 + skip_cot
             if ans_start + ans_len > stream_len:
                 continue
-            p_row = token_stream[m - prompt_len + 1 : m + 1].astype(np.int64, copy=True)
-            a_row = token_stream[ans_start : ans_start + ans_len].astype(np.int64, copy=True)
-            t_row = a_row.copy()
-            a_eos = np.flatnonzero(t_row == EOS_ID)
-            if a_eos.size > 0 and int(a_eos[0]) + 1 < ans_len:
-                t_row[int(a_eos[0]) + 1 :] = PAD_ID
-            prompts.append(p_row)
-            ans_ins.append(a_row[:-1])
-            ans_tgts.append(t_row)
+            raw_hits.append((doc_start, m, ans_start, m - doc_start + 1))
 
-        if prompts:
+        if raw_hits:
+            eff_p = max(4, min(prompt_len, min(h[3] for h in raw_hits)))
+            prompts: list[np.ndarray] = []
+            ans_ins: list[np.ndarray] = []
+            ans_tgts: list[np.ndarray] = []
+            for _ds, m, ans_start, _dl in raw_hits:
+                p_row = token_stream[m - eff_p + 1 : m + 1].astype(np.int64, copy=True)
+                a_row = token_stream[ans_start : ans_start + ans_len].astype(np.int64, copy=True)
+                t_row = a_row.copy()
+                a_eos = np.flatnonzero(t_row == EOS_ID)
+                if a_eos.size > 0 and int(a_eos[0]) + 1 < ans_len:
+                    t_row[int(a_eos[0]) + 1 :] = PAD_ID
+                prompts.append(p_row)
+                ans_ins.append(a_row[:-1])
+                ans_tgts.append(t_row)
             while len(prompts) < batch_size:
                 idx = int(rng.integers(0, len(prompts)))
                 prompts.append(prompts[idx])
@@ -485,6 +500,101 @@ def _save_offline_soul(
     return model.save_soul(soul_dir, tokenizer=tokenizer, extra_meta=extra_meta)
 
 
+def _save_trainer_state(
+    soul_root: Path,
+    optimizer: torch.optim.Optimizer,
+    scaler: Any,
+    rng: np.random.Generator,
+    absolute_step: int,
+    *,
+    fsdp_root: nn.Module | None = None,
+    is_fsdp: bool = False,
+    is_master: bool = True,
+) -> None:
+    """Save optimizer, GradScaler, and RNG state to sidecar trainer_state.pt for lossless resume."""
+    opt_state: Any
+    if is_fsdp and fsdp_root is not None:
+        try:
+            from torch.distributed.fsdp import FullOptimStateDictConfig, FullyShardedDataParallel as FSDP, StateDictType
+
+            with FSDP.state_dict_type(
+                fsdp_root,
+                StateDictType.FULL_STATE_DICT,
+                optim_state_dict_config=FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=True),
+            ):
+                opt_state = FSDP.optim_state_dict(fsdp_root, optimizer)
+        except Exception:
+            return
+    else:
+        opt_state = optimizer.state_dict()
+
+    if not is_master:
+        return
+    payload = {
+        "version": 1,
+        "absolute_step": int(absolute_step),
+        "optimizer": opt_state,
+        "scaler": scaler.state_dict() if (scaler is not None and getattr(scaler, "is_enabled", lambda: False)()) else None,
+        "rng_state": rng.bit_generator.state,
+    }
+    target = soul_root / "trainer_state.pt"
+    tmp = soul_root / "trainer_state.pt.tmp"
+    torch.save(payload, tmp)
+    os.replace(tmp, target)
+
+
+def _load_trainer_state(
+    soul_root: Path,
+    optimizer: torch.optim.Optimizer,
+    scaler: Any,
+    rng: np.random.Generator,
+    *,
+    fsdp_root: nn.Module | None = None,
+    is_fsdp: bool = False,
+    verbose: bool = True,
+    is_master: bool = True,
+) -> bool:
+    """Restore sidecar optimizer/scaler/RNG state on resume when compatible."""
+    path = soul_root / "trainer_state.pt"
+    if not path.is_file():
+        return False
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:
+        try:
+            payload = torch.load(path, map_location="cpu")
+        except Exception as exc:
+            if verbose and is_master:
+                print(f"[Adhara] warning: failed to read trainer_state.pt ({exc}); starting fresh optimizer.", flush=True)
+            return False
+    try:
+        opt_state = payload.get("optimizer")
+        if opt_state is not None:
+            if is_fsdp and fsdp_root is not None:
+                from torch.distributed.fsdp import FullOptimStateDictConfig, FullyShardedDataParallel as FSDP, StateDictType
+
+                with FSDP.state_dict_type(
+                    fsdp_root,
+                    StateDictType.FULL_STATE_DICT,
+                    optim_state_dict_config=FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=False),
+                ):
+                    sharded_opt = FSDP.optim_state_dict_to_load(fsdp_root, optimizer, opt_state)
+                    optimizer.load_state_dict(sharded_opt)
+            else:
+                optimizer.load_state_dict(opt_state)
+        scaler_state = payload.get("scaler")
+        if scaler_state is not None and scaler is not None and getattr(scaler, "is_enabled", lambda: False)():
+            scaler.load_state_dict(scaler_state)
+        rng_state = payload.get("rng_state")
+        if rng_state is not None and not is_fsdp:
+            rng.bit_generator.state = rng_state
+        return True
+    except Exception as exc:
+        if verbose and is_master:
+            print(f"[Adhara] warning: trainer_state.pt incompatible ({exc}); continuing with fresh optimizer.", flush=True)
+        return False
+
+
 def _wrap_fsdp_model(
     model: AdharaNeuralBrain,
     *,
@@ -492,7 +602,7 @@ def _wrap_fsdp_model(
     amp_dtype: torch.dtype | None,
     local_rank: int,
 ) -> tuple[nn.Module, bool]:
-    """Wrap model with PyTorch native FSDP (per-AdharaBlock sharding) for 10B-30B multi-GPU scaling."""
+    """Wrap model with PyTorch native FSDP (per-AdharaBlock sharding) keeping FP32 buffers intact."""
     try:
         import functools
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, MixedPrecision, ShardingStrategy
@@ -500,8 +610,9 @@ def _wrap_fsdp_model(
 
         from .model import AdharaBlock
 
+        # Keep buffers in FP32 so RoPE cos/sin, router_bias, and DeltaNet live_S never lose precision!
         mp = (
-            MixedPrecision(param_dtype=amp_dtype, reduce_dtype=amp_dtype, buffer_dtype=amp_dtype)
+            MixedPrecision(param_dtype=amp_dtype, reduce_dtype=amp_dtype, buffer_dtype=torch.float32)
             if amp_dtype in (torch.bfloat16, torch.float16)
             else None
         )
@@ -542,6 +653,7 @@ def train_from_scratch(
     log_every: int = 50,
     max_samples: int | None = None,
     tokenizer_max_chars: int = 25_000_000,
+    tokenizer_regex: str = "v2",
     num_workers: int = 0,
     val_split: float = 0.02,
     rebuild_cache: bool = False,
@@ -650,6 +762,7 @@ def train_from_scratch(
                         raw_texts,
                         vocab_size=config.vocab_size,
                         min_frequency=2,
+                        regex_version=tokenizer_regex,
                     )
                     tokenizer.save(tok_path)
 
@@ -802,6 +915,19 @@ def train_from_scratch(
         eff_ctx_drop = max(0.0, min(1.0, eff_ctx_drop))
         eff_contrastive = max(0.0, float(contrastive_weight))
         rng = np.random.default_rng(seed + prior_steps + rank * 9973)
+        if resuming:
+            restored_opt = _load_trainer_state(
+                soul_root,
+                optimizer,
+                scaler,
+                rng,
+                fsdp_root=fsdp_root,
+                is_fsdp=is_fsdp,
+                verbose=verbose,
+                is_master=is_master,
+            )
+            if restored_opt and verbose and is_master:
+                print(f"[Adhara] restored sidecar optimizer/scaler/RNG state at step {prior_steps}.", flush=True)
 
         train_model.train()
         first_loss: float | None = None
@@ -890,12 +1016,14 @@ def train_from_scratch(
                         and block_len >= 16
                     ):
                         span = min(64, max(8, block_len // 2))
-                        shift = max(2, span // 4)
-                        view_a = x[:, :span]
-                        view_b = x[:, shift : shift + span]
-                        if view_b.shape[1] == span:
-                            c_views = (view_a, view_b)
-                            c_weight = eff_contrastive
+                        if 2 * span <= block_len:
+                            seg = x[:, : 2 * span]
+                            single_doc = (seg[:, 1:] != BOS_ID).all(dim=1)
+                            if int(single_doc.sum().item()) >= 2:
+                                view_a = x[single_doc, :span]
+                                view_b = x[single_doc, span : 2 * span]
+                                c_views = (view_a, view_b)
+                                c_weight = eff_contrastive
                     with autocast_context(dev, amp_dtype):
                         out = train_model(
                             x,
@@ -1137,6 +1265,16 @@ def train_from_scratch(
                     is_fsdp=is_fsdp,
                     is_master=is_master,
                 )
+                _save_trainer_state(
+                    soul_root,
+                    optimizer,
+                    scaler,
+                    rng,
+                    prior_steps + step,
+                    fsdp_root=fsdp_root,
+                    is_fsdp=is_fsdp,
+                    is_master=is_master,
+                )
 
             stop_flag = 0
             if is_master and patience > 0 and val_stream.shape[0] > 0 and stale_evals >= int(patience):
@@ -1235,6 +1373,16 @@ def train_from_scratch(
                 is_fsdp=is_fsdp,
                 is_master=is_master,
             )
+            _save_trainer_state(
+                soul_root,
+                optimizer,
+                scaler,
+                rng,
+                prior_steps + int(actual_steps),
+                fsdp_root=fsdp_root,
+                is_fsdp=is_fsdp,
+                is_master=is_master,
+            )
         elif is_fsdp:
             _save_offline_soul(
                 model,
@@ -1242,6 +1390,16 @@ def train_from_scratch(
                 tokenizer=tokenizer,
                 extra_meta=meta,
                 train_model=fsdp_root if fsdp_root is not None else train_model,
+                is_fsdp=True,
+                is_master=False,
+            )
+            _save_trainer_state(
+                soul_root,
+                optimizer,
+                scaler,
+                rng,
+                prior_steps + int(actual_steps),
+                fsdp_root=fsdp_root,
                 is_fsdp=True,
                 is_master=False,
             )
@@ -1588,11 +1746,13 @@ def train_grpo_stage(
     external_ratio: float = 1.0,
     use_continuous_thought: bool = False,
     lr: float = 1e-4,
+    kl_beta: float = 0.04,
     start_level: int = 1,
     max_level: int = 5,
     use_onsp: bool = True,
     save_every: int = 0,
     device: str = "auto",
+    dtype: str = "auto",
     seed: int = 42,
     verbose: bool = True,
 ) -> dict[str, Any]:
@@ -1606,6 +1766,7 @@ def train_grpo_stage(
         raise ValueError(f"unsupported grpo_mode={grpo_mode!r}; expected 'single', 'agentic', or 'mixed'")
 
     dev, rank, world_size, local_rank, is_ddp = init_distributed(device)
+    amp_dtype = resolve_autocast_dtype(dtype, dev)
     is_master = rank == 0
     rank_seed = int(seed) + rank * 9973
     random.seed(rank_seed)
@@ -1661,11 +1822,14 @@ def train_grpo_stage(
             decode_fn=lambda ids: tokenizer.decode(ids),
             lr=float(lr),
             group_size=int(group_size),
+            kl_beta=float(kl_beta),
             n_thought_steps=int(n_thought_steps),
             latent_steps=latent_steps,
             max_new_tokens=int(max_new_tokens),
             onsp=onsp,
             sync_ddp=is_ddp,
+            use_ref_kl=True,
+            amp_dtype=amp_dtype,
         )
 
         last_rep: dict[str, Any] = {}
@@ -1792,6 +1956,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log-every", type=int, default=50, help="Logging interval in steps.")
     p.add_argument("--max-samples", type=int, default=None, help="Optional cap on loaded corpus samples.")
     p.add_argument("--tokenizer-max-chars", type=int, default=25_000_000, help="Character budget for scratch BPE training.")
+    p.add_argument("--tokenizer-regex", default="v2", choices=["v1", "v2"], help="Pre-tokenization regex version for new scratch tokenizers.")
     p.add_argument("--num-workers", type=int, default=0, help="Parallel tokenization worker processes (0=auto).")
     p.add_argument("--val-split", type=float, default=0.02, help="Hold-out fraction for validation loss.")
     p.add_argument("--rebuild-cache", action="store_true", help="Force re-tokenizing corpus cache.")
@@ -1809,6 +1974,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grpo-max-new-tokens", type=int, default=64, help="Max generated tokens per turn in GRPO.")
     p.add_argument("--grpo-external-ratio", type=float, default=1.0, help="Fraction of external JSONL tasks per GRPO step.")
     p.add_argument("--grpo-agentic-thought", action="store_true", help="Score continuous <MEM> thoughts inside agentic GRPO.")
+    p.add_argument("--grpo-kl-beta", type=float, default=0.04, help="KL anchor weight against frozen ref policy in --stage grpo.")
     p.add_argument("--onsp", action="store_true", help="Enable Sketch-ONSP orthogonal null-space protection in --stage grpo.")
     p.add_argument("--patience", type=int, default=0, help="Early-stop after N stale validation evals (0=disabled).")
     p.add_argument("--min-val-delta", type=float, default=0.002, help="Minimum validation loss improvement to reset patience.")
@@ -1870,9 +2036,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             external_ratio=args.grpo_external_ratio,
             use_continuous_thought=bool(args.grpo_agentic_thought),
             lr=args.lr,
+            kl_beta=args.grpo_kl_beta,
             use_onsp=bool(args.onsp),
             save_every=args.save_every,
             device=args.device,
+            dtype=args.dtype,
             seed=args.seed,
             verbose=True,
         )
@@ -1906,6 +2074,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         log_every=args.log_every,
         max_samples=args.max_samples,
         tokenizer_max_chars=args.tokenizer_max_chars,
+        tokenizer_regex=args.tokenizer_regex,
         num_workers=args.num_workers,
         val_split=args.val_split,
         rebuild_cache=args.rebuild_cache,

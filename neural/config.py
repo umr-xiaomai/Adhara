@@ -90,8 +90,12 @@ class NeuralBrainConfig:
     sparse_attn_top_k: int = 8  # Historical summary blocks attended alongside sink + local window
     sparse_attn_learned_compress: bool = False  # True => Learned NSA++ per-head salience block compression
     sparse_attn_sub_tile: int = 0  # >0 => fine-grained causal query sub-tile size (0 defaults to block_size)
+    sparse_attn_branch_gate: bool = False  # True => learned per-head dynamic blending of fine vs compressed NSA++
+    qk_norm: bool = False  # True => per-head RMSNorm on Q and K before RoPE for large-scale training stability
+    z_loss_weight: float = 0.0  # >0 (e.g. 1e-4) => LM head log-sum-exp z-loss preventing logit blowup
     latent_recur_steps: int = 0  # >0 (e.g. 4..8) => Universal adaptive-halting latent recurrent reasoning core
     latent_recur_mixer: bool = False  # True => Full-block input-injected causal attention + SwiGLU recurrence
+    latent_recur_window: int = 0  # >0 => bounded sliding window for LatentRecurrentCore (0 => local_window_size or max_seq_len)
     latent_core_layer_idx: int = -1  # <0 => auto (n_layers // 2) - 1; pinned automatically across depth growth
     latent_ponder_weight: float = 0.01  # ACT ponder-cost weight encouraging fast halting on easy tokens
     latent_halt_epsilon: float = 0.01  # ACT cumulative halting threshold (1 - eps)
@@ -99,6 +103,7 @@ class NeuralBrainConfig:
     enable_thought_proj: bool = False  # True => Continuous latent <MEM> thought projector (Coconut-style superposition)
     semantic_head_dim: int = 0  # >0 (e.g. 256) => native isotropic contrastive semantic projection head
     unified_semantic_routing: bool = False  # True => route micro-experts in isotropic SemanticHead space
+    micro_expert_routing_decay: float = 1.0  # 1.0 => cumulative mean; <1.0 (e.g. 0.95) => causal bias-corrected EMA
     moe_num_experts: int = 0  # >0 (e.g. 8) => DeepSeek-style Shared + Top-K Routed Sparse MoE FFN
     moe_top_k: int = 2
     moe_expert_hidden: int = 0  # 0 => auto-derived from ffn_hidden
@@ -147,6 +152,23 @@ class NeuralBrainConfig:
             raise ValueError("soul_bus_dim must be >= 0")
         if self.soul_bus_slots < 1:
             raise ValueError("soul_bus_slots must be >= 1")
+        if self.z_loss_weight < 0.0:
+            raise ValueError("z_loss_weight must be >= 0.0")
+        if not (0.0 < float(self.micro_expert_routing_decay) <= 1.0):
+            raise ValueError(
+                f"micro_expert_routing_decay must be in (0.0, 1.0], got {self.micro_expert_routing_decay}"
+            )
+        if self.latent_recur_window < 0:
+            raise ValueError("latent_recur_window must be >= 0")
+
+    @property
+    def effective_latent_window(self) -> int:
+        """Bounded sliding-window size for LatentRecurrentCore causal attention (prevents O(L^2) masks)."""
+        if int(self.latent_recur_window) > 0:
+            return int(self.latent_recur_window)
+        if int(self.local_window_size) > 0:
+            return int(self.local_window_size)
+        return int(self.max_seq_len)
 
     @property
     def effective_kv_heads(self) -> int:
@@ -224,6 +246,8 @@ class NeuralBrainConfig:
                     else min(int(context_len), int(self.local_window_size))
                 )
                 total += eff_len * kv_per_tok_layer
+        if int(self.latent_recur_steps) > 0 and bool(self.latent_recur_mixer):
+            total += int(self.latent_recur_steps) * min(int(context_len), self.effective_latent_window) * kv_per_tok_layer
         return total
 
     @property
@@ -597,6 +621,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "sparse_attn_top_k": 16,
         "sparse_attn_learned_compress": True,
         "sparse_attn_sub_tile": 64,
+        "sparse_attn_branch_gate": True,
+        "qk_norm": True,
+        "z_loss_weight": 1e-4,
         "latent_recur_steps": 4,
         "latent_recur_mixer": True,
         "latent_ponder_weight": 0.01,
@@ -604,6 +631,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "enable_thought_proj": True,
         "semantic_head_dim": 256,
         "unified_semantic_routing": True,
+        "micro_expert_routing_decay": 0.95,
         "context_dropout_prob": 0.25,
         "soul_bus_dim": 256,
         "soul_bus_slots": 4,
@@ -634,6 +662,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "sparse_attn_top_k": 16,
         "sparse_attn_learned_compress": True,
         "sparse_attn_sub_tile": 64,
+        "sparse_attn_branch_gate": True,
+        "qk_norm": True,
+        "z_loss_weight": 1e-4,
         "latent_recur_steps": 6,
         "latent_recur_mixer": True,
         "latent_ponder_weight": 0.01,
@@ -641,6 +672,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "enable_thought_proj": True,
         "semantic_head_dim": 256,
         "unified_semantic_routing": True,
+        "micro_expert_routing_decay": 0.95,
         "moe_num_experts": 16,
         "moe_top_k": 2,
         "moe_expert_hidden": 1024,
@@ -674,8 +706,12 @@ PRESETS: dict[str, dict[str, Any]] = {
         "delta_conv_kernel": 4,
         "sparse_attn_block_size": 64,
         "sparse_attn_top_k": 24,
+        "tie_embeddings": False,
         "sparse_attn_learned_compress": True,
         "sparse_attn_sub_tile": 64,
+        "sparse_attn_branch_gate": True,
+        "qk_norm": True,
+        "z_loss_weight": 1e-4,
         "latent_recur_steps": 8,
         "latent_recur_mixer": True,
         "latent_ponder_weight": 0.01,
@@ -683,6 +719,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "enable_thought_proj": True,
         "semantic_head_dim": 512,
         "unified_semantic_routing": True,
+        "micro_expert_routing_decay": 0.95,
         "moe_num_experts": 32,
         "moe_top_k": 2,
         "moe_expert_hidden": 1024,

@@ -454,6 +454,9 @@ class NeuralSoulSession:
         recent_turns: Sequence[tuple[str, str]] | None = None,
         on_stream_event: Callable[[dict[str, Any]], None] | None = None,
         user_id: str | None = None,
+        latent_steps: int | None = None,
+        continuous_thought_steps: int = 0,
+        search_candidates: int = 0,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         with self._lock:
@@ -545,12 +548,52 @@ class NeuralSoulSession:
             thought = ""
             chose_to_think = False
             think_probability = 0.0
+            search_telemetry: dict[str, Any] | None = None
 
             if origin != "model":
                 direct_reply = learning.pop("answer", "")
                 gen = {"new_token_ids": [], "memory_surprise": 0.0, "stopped_reason": origin}
                 if direct_reply and on_stream_event is not None:
                     on_stream_event({"type": "reply_delta", "text": direct_reply})
+            elif int(search_candidates) > 1:
+                prompt_ids = self.tokenizer.encode_conversation_prompt(
+                    prompt_user_text,
+                    recent_turns=echo_turns or None,
+                    anchor_turns=anchor_turns or None,
+                    autonomous=False,
+                    start_thinking=False,
+                    max_history_tokens=history_token_budget,
+                )
+                s_res = self.model.reason_with_search(
+                    prompt_ids,
+                    decode_fn=lambda ids: self.tokenizer.decode(ids, skip_special=True),
+                    num_candidates=int(search_candidates),
+                    max_new_tokens=max_new_tokens,
+                    n_thought_steps=max(0, int(continuous_thought_steps)),
+                    latent_steps=latent_steps,
+                    temperature=max(0.1, float(temperature)),
+                    top_k=top_k,
+                    stop_token_ids=(EOS_ID, USER_ID, SEP_ID),
+                )
+                best_cand = s_res.best
+                gen = {
+                    "new_token_ids": list(best_cand.token_ids),
+                    "memory_surprise": 0.0,
+                    "stopped_reason": "search_best",
+                    "predicted_affect": [],
+                }
+                search_telemetry = {
+                    "candidates": len(s_res.candidates),
+                    "backtracks_triggered": int(s_res.backtracks_triggered),
+                    "thought_steps": int(s_res.thought_steps),
+                    "latent_steps_used": (int(s_res.latent_steps_used) if s_res.latent_steps_used is not None else None),
+                    "best_score": round(float(best_cand.combined_score), 4),
+                    "best_value_score": round(float(best_cand.value_score), 4),
+                }
+                if on_stream_event is not None:
+                    dec_r = self.tokenizer.decode(gen["new_token_ids"], skip_special=True)
+                    if dec_r:
+                        on_stream_event({"type": "reply_delta", "text": dec_r})
             elif think == "auto":
                 prompt_ids = self.tokenizer.encode_conversation_prompt(
                     prompt_user_text,
@@ -595,6 +638,7 @@ class NeuralSoulSession:
                     use_live_memory=True,
                     stop_token_ids=(EOS_ID, USER_ID, SEP_ID),
                     on_event=_bridge_event if on_stream_event is not None else None,
+                    latent_steps=latent_steps,
                 )
                 if on_stream_event is not None:
                     rem_reply = reply_dec.flush()
@@ -625,6 +669,7 @@ class NeuralSoulSession:
                     repetition_penalty=repetition_penalty,
                     use_live_memory=True,
                     stop_token_ids=(EOS_ID, USER_ID, SEP_ID),
+                    latent_steps=latent_steps,
                 )
                 chose_to_think = True
                 think_probability = 1.0
@@ -656,6 +701,8 @@ class NeuralSoulSession:
                     repetition_penalty=repetition_penalty,
                     use_live_memory=True,
                     stop_token_ids=(EOS_ID, USER_ID, SEP_ID),
+                    latent_steps=latent_steps,
+                    continuous_thought_steps=max(0, int(continuous_thought_steps)),
                 )
                 if on_stream_event is not None:
                     dec_r = self.tokenizer.decode(gen["new_token_ids"], skip_special=True)
@@ -840,6 +887,7 @@ class NeuralSoulSession:
                 },
                 "homeostasis": self.homeostasis_dict(),
                 "auto_sleep": sleep_report,
+                "search": search_telemetry,
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
 
