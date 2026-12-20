@@ -48,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--dtype", type=str, default="auto")
     parser.add_argument("--grad-ckpt", action="store_true")
+    parser.add_argument("--randomized-steps", action="store_true", help="Sample routing depth dynamically during training")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-samples", type=int, default=0)
     args = parser.parse_args(argv)
@@ -75,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
         gradient_checkpointing=args.grad_ckpt,
         expansion_steps=_parse_int_tuple(args.expansion_steps),
         freeze_oldest_after_pages=(args.freeze_after if args.freeze_after > 0 else None),
+        randomized_steps=args.randomized_steps,
         seed=args.seed,
     )
 

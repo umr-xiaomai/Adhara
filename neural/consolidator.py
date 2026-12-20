@@ -20,6 +20,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from .config import PAD_ID
 from .model import AdharaSRG
 from .unit_pool import UnitPage
 
@@ -46,28 +47,33 @@ def _sequence_loss(
     pairs: list[tuple[list[int], list[int]]],
     device: torch.device,
 ) -> torch.Tensor:
-    if not pairs:
-        return torch.zeros((), device=device, dtype=torch.float32)
-    losses: list[torch.Tensor] = []
+    """Batched padded cross-entropy over target answer spans only (prompt & pad masked -100)."""
+    valid_items: list[tuple[list[int], int, list[int]]] = []
     for prompt_ids, answer_ids in pairs:
         if not answer_ids:
             continue
         full = list(prompt_ids) + list(answer_ids)
         if len(full) < 2:
             continue
-        inp = torch.tensor([full[:-1]], device=device, dtype=torch.long)
-        tgt = torch.full((1, len(full) - 1), -100, device=device, dtype=torch.long)
-        ans_start = max(0, len(prompt_ids) - 1)
-        for offset, tok in enumerate(answer_ids):
-            pos = ans_start + offset
-            if 0 <= pos < tgt.shape[1]:
-                tgt[0, pos] = int(tok)
-        out = model(inp, targets=tgt, update_stats=False, use_cache=False)
-        if out["ce_loss"] is not None:
-            losses.append(out["ce_loss"])
-    if not losses:
+        valid_items.append((full, max(0, len(prompt_ids) - 1), list(answer_ids)))
+    if not valid_items:
         return torch.zeros((), device=device, dtype=torch.float32)
-    return torch.stack(losses).mean()
+
+    bsz = len(valid_items)
+    max_in = max(len(full) - 1 for full, _, _ in valid_items)
+    inp = torch.full((bsz, max_in), PAD_ID, device=device, dtype=torch.long)
+    tgt = torch.full((bsz, max_in), -100, device=device, dtype=torch.long)
+    for b, (full, ans_start, ans_ids) in enumerate(valid_items):
+        seq_in = full[:-1]
+        inp[b, : len(seq_in)] = torch.tensor(seq_in, device=device, dtype=torch.long)
+        for off, tok in enumerate(ans_ids):
+            pos = ans_start + off
+            if 0 <= pos < max_in:
+                tgt[b, pos] = int(tok)
+
+    out = model(inp, targets=tgt, update_stats=False, use_cache=False)
+    ce = out["ce_loss"]
+    return ce if ce is not None else torch.zeros((), device=device, dtype=torch.float32)
 
 
 @torch.no_grad()
@@ -90,18 +96,22 @@ class OfflineConsolidator:
     def __init__(
         self,
         *,
-        lr: float = 4e-3,
-        steps: int = 16,
+        lr: float = 1e-2,
+        steps: int = 90,
+        target_correction_loss: float = 0.05,
         retention_weight: float = 0.5,
         max_retention_degradation: float = 0.08,
-        split_top_locked: int = 4,
+        split_top_locked: int | None = None,
+        child_bias_boost: float = 0.25,
         enable_recycling: bool = False,
     ) -> None:
         self.lr = float(lr)
         self.steps = int(steps)
+        self.target_correction_loss = float(target_correction_loss)
         self.retention_weight = float(retention_weight)
         self.max_retention_degradation = float(max_retention_degradation)
-        self.split_top_locked = max(0, int(split_top_locked))
+        self.split_top_locked = None if split_top_locked is None else max(0, int(split_top_locked))
+        self.child_bias_boost = float(child_bias_boost)
         self.enable_recycling = bool(enable_recycling)
 
     @staticmethod
@@ -282,10 +292,17 @@ class OfflineConsolidator:
                     w_pg.V.data[wl_i].zero_()
                     w_pg.E.data[wl_i].zero_()
 
-        # Targeted SSE on top conflicting locked units oriented deterministically toward target_route
+        # Adaptive majority split coverage: split ~2/3 of active locked Top-K seats on the
+        # conflicting trajectory so newly spawned children hold majority vote over overfitted
+        # old memories while frozen parents continue protecting untouched neighboring knowledge.
+        n_to_split = (
+            max(4, (model.unit_pool.top_k * 2 + 2) // 3)
+            if self.split_top_locked is None
+            else int(self.split_top_locked)
+        )
         split_children: list[int] = []
-        if self.split_top_locked > 0 and conflicting_locked:
-            to_split = conflicting_locked[: self.split_top_locked]
+        if n_to_split > 0 and conflicting_locked:
+            to_split = conflicting_locked[:n_to_split]
             split_pairs = model.unit_pool.split_expand(
                 to_split,
                 target_writable=False,
@@ -293,6 +310,11 @@ class OfflineConsolidator:
                 steer_direction=target_route,
             )
             split_children = [child for _, child in split_pairs]
+            if self.child_bias_boost > 0.0 and split_children:
+                with torch.no_grad():
+                    for c_gid in split_children:
+                        cp, cl = divmod(c_gid, model.unit_pool.page_size)
+                        model.unit_pool.pages[cp].balance_bias[cl] += self.child_bias_boost
 
         editable_ids = sorted(set(target_writable + split_children))
 
@@ -344,6 +366,8 @@ class OfflineConsolidator:
                         total_loss.backward()
                         torch.nn.utils.clip_grad_norm_(opt_params, 1.0)
                         optimizer.step()
+                    if self.target_correction_loss > 0.0 and float(loss_corr.detach().item()) <= self.target_correction_loss:
+                        break
         finally:
             for h in hooks:
                 h.remove()

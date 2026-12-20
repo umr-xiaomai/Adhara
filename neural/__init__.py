@@ -25,6 +25,7 @@ from .trainer import (
     EpisodicMetaSample,
     ExpansionTrainConfig,
     ExpansionTrainReport,
+    sync_optimizer_after_expansion,
     train_episodic_correction_meta,
     train_with_expansion,
 )

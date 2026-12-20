@@ -192,11 +192,12 @@ class AdharaSRG(nn.Module):
         doc_ids: torch.Tensor | None,
         step_cache: dict[str, Any] | None,
         *,
+        n_steps_active: int,
         ablate_transitions: bool,
         update_stats: bool,
         slot_overrides: dict[int, dict[str, torch.Tensor]] | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any], torch.Tensor, torch.Tensor]:
-        scale = 1.0 / math.sqrt(max(1.0, float(self.config.n_steps)))
+        scale = 1.0 / math.sqrt(max(1.0, float(n_steps_active)))
 
         dx_seq, dr_seq, next_op_damp, new_step_cache, op_ids = self.sequence_ops.forward_step(
             x,
@@ -219,7 +220,9 @@ class AdharaSRG(nn.Module):
             slot_overrides=slot_overrides,
         )
 
-        dx_res = self.residual_core(x)
+        # Scale steady residual core consistently with active routing depth for clean step extrapolation
+        depth_ratio = math.sqrt(float(self.config.n_steps) / max(1.0, float(n_steps_active)))
+        dx_res = self.residual_core(x) * depth_ratio
         x_next = x + scale * (dx_seq + dx_pool) + dx_res
 
         alpha_r = float(self.config.routing_momentum)
@@ -333,6 +336,7 @@ class AdharaSRG(nn.Module):
                             pos_coords,
                             doc_ids,
                             None,
+                            n_steps_active=n_steps,
                             ablate_transitions=ablate_transitions,
                             update_stats=False,
                             slot_overrides=None,
@@ -357,6 +361,7 @@ class AdharaSRG(nn.Module):
                     pos_coords,
                     doc_ids,
                     s_cache,
+                    n_steps_active=n_steps,
                     ablate_transitions=ablate_transitions,
                     update_stats=do_stats,
                     slot_overrides=slot_overrides,

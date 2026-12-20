@@ -15,6 +15,7 @@ from neural.trainer import (
     ExpansionTrainConfig,
     pack_token_stream,
     sample_packed_batch,
+    sync_optimizer_after_expansion,
     train_with_expansion,
 )
 
@@ -133,6 +134,9 @@ def test_progressive_sse_pretrain_and_three_arm_baselines():
         expansion_steps=(10, 18),
         expansion_split_count=None,
         freeze_oldest_after_pages=4,
+        randomized_steps=True,
+        min_train_steps=3,
+        max_train_steps=6,
         seed=42,
     )
     rep = train_with_expansion(model, stream, tcfg)
@@ -143,6 +147,19 @@ def test_progressive_sse_pretrain_and_three_arm_baselines():
     assert rep.final_params["total_params"] > rep.initial_params["total_params"]
     assert rep.final_params["active_unique_params"] == rep.initial_params["active_unique_params"]
     assert rep.final_params["int8_frozen_pages"] >= 1
+
+    # Verify sync_optimizer_after_expansion preserves existing AdamW moments on surviving parameters
+    opt0 = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
+    rng0 = random.Random(3)
+    bx0, by0 = sample_packed_batch(stream, 2, 32, rng0, torch.device("cpu"))
+    opt0.zero_grad(set_to_none=True)
+    model(bx0, targets=by0)["loss"].backward()
+    opt0.step()
+    old_emb_m = opt0.state[model.tok_emb.weight]["exp_avg"].clone()
+    model.unit_pool.grow_page(n_split=8)
+    opt1 = sync_optimizer_after_expansion(opt0, model, device=torch.device("cpu"), lr=1e-3, weight_decay=0.05)
+    assert model.tok_emb.weight in opt1.state
+    assert torch.equal(opt1.state[model.tok_emb.weight]["exp_avg"], old_emb_m)
 
     rng = random.Random(7)
     bx, by = sample_packed_batch(stream, 2, 32, rng, torch.device("cpu"))

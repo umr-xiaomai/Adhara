@@ -166,11 +166,12 @@ def test_offline_consolidation_anti_resurfacing_and_cold_subprocess(tmp_path: Pa
         (tok.encode_chat_turn("yellow gate", ai_text=None, add_bos=True, add_eos=False), tok.encode("south", allow_special=False) + [EOS_ID]),
     ]
     consolidator = OfflineConsolidator(
-        lr=8e-3,
-        steps=45,
+        lr=1e-2,
+        steps=80,
+        target_correction_loss=0.05,
         retention_weight=1.0,
         max_retention_degradation=0.15,
-        split_top_locked=4,
+        split_top_locked=None,
     )
     crep = consolidator.consolidate(
         model,

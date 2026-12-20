@@ -44,6 +44,9 @@ class ExpansionTrainConfig:
     expansion_steps: tuple[int, ...] = ()
     expansion_split_count: int | None = None
     freeze_oldest_after_pages: int | None = None
+    randomized_steps: bool = False
+    min_train_steps: int | None = None
+    max_train_steps: int | None = None
     log_every: int = 20
 
 
@@ -148,6 +151,36 @@ def sample_packed_batch(
     return x, y
 
 
+def sync_optimizer_after_expansion(
+    old_optimizer: torch.optim.Optimizer,
+    model: AdharaSRG,
+    *,
+    device: torch.device,
+    lr: float,
+    weight_decay: float,
+) -> torch.optim.Optimizer:
+    """Rebuild optimizer after SSE page growth or INT8 freeze while preserving existing AdamW moments."""
+    saved_state: dict[int, dict[str, Any]] = {}
+    for p, st in old_optimizer.state.items():
+        if p.requires_grad:
+            saved_state[id(p)] = {
+                k: (v.clone() if isinstance(v, torch.Tensor) else v)
+                for k, v in st.items()
+            }
+
+    new_opt = make_adamw_optimizer(
+        _build_param_groups(model, weight_decay),
+        device=device,
+        lr=lr,
+    )
+    for group in new_opt.param_groups:
+        for p in group["params"]:
+            st = saved_state.get(id(p))
+            if st is not None:
+                new_opt.state[p] = st
+    return new_opt
+
+
 def train_with_expansion(
     model: AdharaSRG,
     token_stream: torch.Tensor,
@@ -186,10 +219,16 @@ def train_with_expansion(
 
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
+        steps_ov: int | None = None
+        if train_cfg.randomized_steps:
+            lo_s = max(2, train_cfg.min_train_steps or (model.config.n_steps - 2))
+            hi_s = min(model.config.max_steps, train_cfg.max_train_steps or (model.config.n_steps + 2))
+            if hi_s >= lo_s:
+                steps_ov = rng.randint(lo_s, hi_s)
         for _ in range(max(1, train_cfg.grad_accum)):
             x, y = sample_packed_batch(token_stream, train_cfg.batch_size, train_cfg.seq_len, rng, device)
             with autocast_context(device, amp_dtype):
-                out = model(x, targets=y, update_stats=True, use_cache=False)
+                out = model(x, targets=y, steps_override=steps_ov, update_stats=True, use_cache=False)
                 loss = out["loss"] / float(max(1, train_cfg.grad_accum))
             scaler.scale(loss).backward()
             step_loss += float(loss.detach().item())
@@ -226,10 +265,12 @@ def train_with_expansion(
                 post_rep = model.parameter_report()
 
             model.train()
-            optimizer = make_adamw_optimizer(
-                _build_param_groups(model, train_cfg.weight_decay),
+            optimizer = sync_optimizer_after_expansion(
+                optimizer,
+                model,
                 device=device,
                 lr=lr,
+                weight_decay=train_cfg.weight_decay,
             )
             expansion_events.append(
                 {
