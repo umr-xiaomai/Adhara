@@ -22,7 +22,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .config import PAD_ID
+from .config import EOS_ID, PAD_ID
 from .model import AdharaSRG
 from .unit_pool import UnitPage
 
@@ -46,6 +46,7 @@ class UpdateReport:
     divergence_kl: float
     muted_correction_loss: float | None = None
     muted_retention_loss: float | None = None
+    edited_transitions: list[int] | None = None
 
 
 def _sequence_loss(
@@ -111,6 +112,7 @@ class OfflineUpdater:
         split_top_locked: int | None = None,
         child_bias_boost: float = 0.25,
         enable_recycling: bool = False,
+        local_transition: bool = True,
     ) -> None:
         self.lr = float(lr)
         self.steps = int(steps)
@@ -125,6 +127,7 @@ class OfflineUpdater:
         self.split_top_locked = None if split_top_locked is None else max(0, int(split_top_locked))
         self.child_bias_boost = float(child_bias_boost)
         self.enable_recycling = bool(enable_recycling)
+        self.local_transition = local_transition
 
     @staticmethod
     def _capture_full_snapshot(model: AdharaSRG) -> dict[str, Any]:
@@ -241,6 +244,38 @@ class OfflineUpdater:
             model.train()
         return [g for _, g in writable_hits], [g for _, g in locked_hits], divergence_kl, per_unit_steer
 
+    @torch.no_grad()
+    def _edit_emission(self, model: AdharaSRG, prompt: list[int], token: int) -> list[int]:
+        """Minimum-norm correction of a single aligned read, with keys and content fixed.
+
+        For output r = sum(E_i h_i), use dE_i = (target - r) h_i^T / sum ||h_i||^2.
+        Here h_i includes the actual dispatch weight. No auxiliary prompts are used.
+        """
+        pool = model.unit_pool
+        device = model.tok_emb.weight.device
+        ids = torch.tensor([prompt], device=device)
+        state, _, _ = model.aligned(model.tok_emb(ids), model.infer_doc_ids(ids), model.config.n_steps, None)
+        state = state[:, -1:]
+        features = model.unit_in_norm(state)
+        damping = torch.zeros((1, 1, pool.total_slots), device=device)
+        _, emitted, _, indices, gates = pool.forward_step(features, state, damping)
+        r = emitted[0, 0].float()
+        target = F.normalize(model.tok_emb.weight[token].float(), dim=0) * r.norm().clamp_min(1e-5)
+        rows = []
+        for gid, gate in zip(indices.flatten().tolist(), gates.flatten()):
+            p, i = divmod(gid, pool.page_size)
+            page = pool.pages[p]
+            if page.is_int8_frozen or page.writable_mask[i]:
+                continue
+            x = features[0, 0]
+            h = F.normalize(F.silu(page.G[i] @ x) * (page.U[i] @ x), dim=0, eps=1e-6)
+            rows.append((gid, page.E[i], h.float() * gate.float()))
+        if rows:
+            denom = sum(h.square().sum() for _, _, h in rows).clamp_min(1e-8)
+            for _, matrix, h in rows:
+                matrix.add_(torch.outer(target - r, h).div_(denom).to(matrix.dtype))
+        return [gid for gid, _, _ in rows]
+
     def _optimize(
         self, model: AdharaSRG, editable_ids: list[int], corrections: Pairs,
         protection: Pairs, device: torch.device,
@@ -331,47 +366,61 @@ class OfflineUpdater:
             model.eval()
             pre_corr = _eval_sequence_loss(model, correction_pairs, device)
             pre_ret = _eval_sequence_loss(model, validation, device) if validation else 0.0
-            detected, locked, div_kl, direction = self._locate_active_units_and_divergence(
-                model, correction_pairs, baseline_slot_snap, device,
-            )
-            writable = set(pool.writable_slot_ids().tolist())
-            targets = list(dict.fromkeys(
-                gid for gid in [*(touched_slot_ids or []), *detected] if gid in writable
-            ))
-            promoted, replenished = [], []
-            if promote_slots and targets:
-                info = pool.promote_slots(targets, replenish=replenish_slots)
-                promoted, replenished = info["promoted"], info["replenished"]
+            local = (self.local_transition and model.aligned is not None and not protection
+                     and baseline_slot_snap is None and not touched_slot_ids
+                     and len(correction_pairs) == 1 and len(correction_pairs[0][1]) == 2
+                     and correction_pairs[0][1][-1] == EOS_ID and self.steps > 0)
+            transitions = []
+            if local:
+                div_kl = 0.0
+                promoted, replenished, children, targets = [], [], [], []
+                remaining = pool.snapshot_writable_slots()
+                self._mute(model, remaining)
+                q, a = correction_pairs[0]
+                transitions = self._edit_emission(model, q, a[0])
+                editable = transitions
+            else:
+                detected, locked, div_kl, direction = self._locate_active_units_and_divergence(
+                    model, correction_pairs, baseline_slot_snap, device,
+                )
+                writable = set(pool.writable_slot_ids().tolist())
+                targets = list(dict.fromkeys(
+                    gid for gid in [*(touched_slot_ids or []), *detected] if gid in writable
+                ))
+                promoted, replenished = [], []
+                if promote_slots and targets:
+                    info = pool.promote_slots(targets, replenish=replenish_slots)
+                    promoted, replenished = info["promoted"], info["replenished"]
 
-            remaining = pool.snapshot_writable_slots()
-            # Keep editable rows available for tuning, then mute those too for
-            # the independent check and restore their *updated* values for live use.
-            if not promote_slots:
-                for gid in targets:
-                    remaining.pop(gid, None)
-            self._mute(model, remaining)
+                remaining = pool.snapshot_writable_slots()
+                # Keep editable rows available for tuning, then mute those too for
+                # the independent check and restore their *updated* values for live use.
+                if not promote_slots:
+                    for gid in targets:
+                        remaining.pop(gid, None)
+                self._mute(model, remaining)
 
-            limit = self.split_top_locked
-            if limit is None:
-                limit = max(4, (pool.top_k * 2 + 2) // 3)
-            parents = []
-            for gid in locked:
-                if len(parents) == limit:
-                    break
-                p, i = divmod(gid, pool.page_size)
-                page = pool.pages[p]
-                if page.active_mask[i] and not page.writable_mask[i] and page.paired_global_id[i] < 0:
-                    parents.append(gid)
-            pairs = pool.split_expand(
-                parents, increment_parent_lock=0.5, steer_direction=direction,
-                protected_ids=set(promoted),
-            )
-            children = [child for _, child in pairs]
-            for gid in children:
-                p, i = divmod(gid, pool.page_size)
-                pool.pages[p].balance_bias[i] += self.child_bias_boost
-            editable = (promoted if promote_slots else targets) + children
-            self._optimize(model, editable, correction_pairs, protection, device)
+                limit = self.split_top_locked
+                if limit is None:
+                    limit = max(4, (pool.top_k * 2 + 2) // 3)
+                parents = []
+                for gid in locked:
+                    if len(parents) == limit:
+                        break
+                    p, i = divmod(gid, pool.page_size)
+                    page = pool.pages[p]
+                    if page.active_mask[i] and not page.writable_mask[i] and page.paired_global_id[i] < 0:
+                        parents.append(gid)
+                pairs = pool.split_expand(
+                    parents, increment_parent_lock=0.5, steer_direction=direction,
+                    protected_ids=set(promoted),
+                )
+                children = [child for _, child in pairs]
+                for gid in children:
+                    p, i = divmod(gid, pool.page_size)
+                    pool.pages[p].balance_bias[i] += self.child_bias_boost
+                editable = (promoted if promote_slots else targets) + children
+                self._optimize(model, editable, correction_pairs, protection, device)
             model.eval()
             recycled = pool.recycle_unused_units(protected=set(editable)) if self.enable_recycling else 0
             if not promote_slots:
@@ -388,6 +437,8 @@ class OfflineUpdater:
             reason = ""
             if not all(map(math.isfinite, (pre_corr, pre_ret, muted_corr, muted_ret, live_corr, live_ret))):
                 reason = "non_finite_loss_rollback"
+            elif local and not transitions:
+                reason = "no_editable_transition_rollback"
             elif pre_corr - max(muted_corr, live_corr) <= self.min_correction_improvement:
                 reason = "no_correction_improvement_rollback"
             elif validation and max(muted_ret, live_ret) - pre_ret > self.max_retention_degradation:
@@ -397,12 +448,13 @@ class OfflineUpdater:
                 model._pending_ckpt_stats = pending
 
             return UpdateReport(
-                accepted=not reason, reason=reason or "updated_and_promoted",
+                accepted=not reason, reason=reason or ("transition_updated" if local else "updated_and_promoted"),
                 pre_correction_loss=pre_corr, post_correction_loss=live_corr,
                 pre_retention_loss=pre_ret, post_retention_loss=live_ret,
                 retention_delta=live_ret - pre_ret, split_children=[] if reason else children,
                 promoted_slots=[] if reason else promoted, replenished_slots=[] if reason else replenished,
                 recycled_units=0 if reason else recycled, num_pages_after=pool.num_pages,
+                edited_transitions=[] if reason else transitions,
                 divergence_kl=div_kl, muted_correction_loss=muted_corr, muted_retention_loss=muted_ret,
             )
         except Exception:

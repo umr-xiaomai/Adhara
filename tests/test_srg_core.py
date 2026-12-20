@@ -61,8 +61,6 @@ def test_ast_zero_external_llm_and_zero_hardcoded_cjk():
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 if id(node) in docstrings:
                     continue
-                if path.name == "corpus.py" and node.value in {"\u95ee", "\u7b54", "\u52a9\u624b", "\u7528\u6237", "\uff1a"}:
-                    continue
                 if any("\u4e00" <= c <= "\u9fff" for c in node.value):
                     cjk_violations.append(f"{path.name}:{node.lineno}: {node.value!r}")
 
@@ -277,3 +275,10 @@ def test_checkpoint_statistics_once_per_step_and_backward(monkeypatch):
         assert len(calls) == cfg.n_steps
         assert not model._pending_ckpt_stats
         assert all(not torch.equal(a, b) for a, b in zip(before, tracked))
+
+
+def test_localized_training_labels():
+    from adhara_core.corpus import parse_raw_text
+
+    assert parse_raw_text("用户：x\n助手：y")[0].turns == [("x", "y")]
+    assert parse_raw_text("问：a\n答：b")[0].turns == [("a", "b")]

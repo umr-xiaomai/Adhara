@@ -4,7 +4,7 @@
 
 Adhara-SRG 是用 PyTorch 从零训练的自回归语言模型。每个 Token 可以在多步计算中选择不同的序列算子和计算单元。单元的内容输出 `V` 更新当前表示，转移输出 `E` 影响下一步选路。
 
-默认聊天只用当前输入和模型状态生成回答。启用写入后，模型根据本轮用户输入计算候选权重，先用原权重回答，再提交修改。写入保留在当前进程中，跨进程使用需要主动导出。离线纠错需要单独调用更新器。服务目前没有自动调度、自动保存或多用户权重隔离。
+聊天只用本轮输入和模型权重生成回答。启用写入后，模型先回答，再根据本轮用户输入修改可写槽。服务支持确认纠错、闲置更新和自动保存。普通聊天产生的候选不会自动充当训练答案。
 
 ## 安装和运行
 
@@ -47,11 +47,59 @@ bash scripts/run_0.1b_to_0.3b.sh /path/to/corpus /path/to/out_dir
 
 `SRGRuntime` 读取到标志为假或缺少标志的旧权重时，默认关闭写入并提示。普通请求传 `allow_write=true` 也无法解锁。只有操作者显式指定 `--force-online-write` 才能允许实验性写入。`--no-write` 和单次请求的 `allow_write=false` 始终有效。`GET /api/status` 返回训练和写入状态。单次命令行对话结束后不会自动保存。
 
-## 跨事实迁移盲测
+## 确认纠错和后台更新
+
+`guard.jsonl` 和 `corrections.jsonl` 每行各放一条 `{"question":"...","answer":"..."}`。前者是独立的验收题，后者是已确认纠错。两者的问题必须分开。下面的 HTTP 请求用于运行中的服务，最后一条命令演示独立的批量更新。
+
+~~~bash
+python -m adhara_core.serve --model-dir work/model --checkpoint-dir work/live --retention-file guard.jsonl --serve --auto-update-interval 60
+curl -X POST http://127.0.0.1:8000/api/chat -H "Content-Type: application/json" -d '{"message":"Which route is open?"}'
+curl -X POST http://127.0.0.1:8000/v1/feedback -H "Content-Type: application/json" -d '{"question":"Which route is open?","answer":"west"}'
+curl -X POST http://127.0.0.1:8000/v1/update/run
+python -m adhara_core.serve --model-dir work/model --checkpoint-dir work/offline --retention-file guard.jsonl --update-run --feedback-file corrections.jsonl
+~~~
+
+- 服务监听本机 8000 端口，一个实例共享一套权重。普通聊天只在允许写入且实际写槽时记录用户输入、写入强度和槽数。候选和已确认纠错各有独立的内存队列。模型生成时无法访问这两个队列。
+- `/v1/feedback` 表示操作者明确确认答案。手动触发一次处理一条。闲置调度默认关闭，开启后每隔指定秒数检查一次。队列不会跨进程保存。用 `GET /api/status` 查看数量、版本和最近结果。
+- 后台从上次提交的可写槽状态开始，在副本上更新。验收同时检查损失、纠错的完整生成结果和原来答对的保留题。通过后原子发布并切换模型。未确认的临时槽不会随新权重落盘。拒绝时丢弃该次纠错，遇到并发写入或运行异常时保留队首待重试。重启时把 `--model-dir` 指向已发布目录。
+
+## 两跳组合盲测 · compositional_v2
+
+~~~bash
+for seed in 42 43 44; do
+  python -B scripts/bench_transfer.py --protocol compositional_v2 --variant baseline --seed "$seed" --device cpu
+  python -B scripts/bench_transfer.py --protocol compositional_v2 --edits 25 --track both --device cuda --seed "$seed" --update-rule both
+done
+~~~
+
+默认协议使用 48 组独立训练实体和 35 组留出实体。训练组学习原子关系和组合题。留出组只学习原子关系。改写问法的完整句型在两组训练数据中均未出现。训练显式监督路由深度，纠错只提供一条“证 → 新门”。两种留出问法改前各达到 80% 才执行修改。
+
+- `--edits 1|5|25` 使用相同序列的前缀。最多可设为 100，留出规模会随需要增加，始终保留至少 10 组对照。每轮清零可写行，独立 CPU 子进程只收到便携权重和问题，贪心生成最多 10 个 Token，按整串完全匹配计分。
+- A 不传保留样本。B 只在更新前后验收其余已学原子前提，包括此前已通过的修改。两条轨道共用同一初始权重。默认 `--update-rule local` 对命中的锁定单元做最小范数的秩一修正。`both` 额外从同一初始权重运行 CPU 上的旧 SSE 更新器。
+- 每个实验的 `report.json` 保存全部预测、逐轮指标、更新报告和关键轮次的路由轨迹与消融。对照保持率只统计改前答对且尚未修改的直接、推论与改写题。旧答案命中统计这三类已修改题。末列表示首条修改的直接和推论同时答对的种子数。
+
+在 RTX 3080 Ti 上训练和纠错，PyTorch 2.13.0+cu132，种子 42、43、44。原架构改前推论和改写在 CPU 上为 1/105、0/105，在 GPU 上为 1/105、1/105，均未通过门禁。GPU 基线中有 100 组能单独答对两条前提，这些组的推论和改写仍各只有 1/100。启用对齐路由并配合分阶段训练后，两项均为 105/105。现有预设默认关闭对齐路由。
+
+| 轨道 | 轮次 | 验收通过 | 直接 | 推论 | 改写 | 命中旧答案 | 对照保持 | 首条两题均对 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A | 1 | 3/3 | 3/3 | 3/3 | 3/3 | 0/9 | 306/306 | 3/3 |
+| A | 5 | 15/15 | 15/15 | 15/15 | 15/15 | 0/45 | 270/270 | 3/3 |
+| A | 25 | 75/75 | 75/75 | 75/75 | 75/75 | 0/225 | 90/90 | 3/3 |
+| B | 1 | 3/3 | 3/3 | 3/3 | 3/3 | 0/9 | 306/306 | 3/3 |
+| B | 5 | 15/15 | 15/15 | 15/15 | 15/15 | 0/45 | 270/270 | 3/3 |
+| B | 25 | 75/75 | 75/75 | 75/75 | 75/75 | 0/225 | 90/90 | 3/3 |
+
+第 25 轮，旧 SSE 方案在 A、B 上的推论分别为 1/75、27/75，对照保持为 2/90、75/90。局部修正在两轨上成绩相同，B 未触发拒绝。只切断中间传递时，改前直接题仍为 105/105，推论降至 1/105。
+
+另用相同的改前权重在 CPU 上运行两种更新规则。局部修正的 150 轮逐题结果与 GPU 一致。三种子分别独立重训 1 次和 5 次修改的实验，逐题答案与 25 次长跑的相应轮次一致。种子 42 的 5 次重训中，每轨有 3 轮命中的单元集合发生变化。
+
+这项实验限于单 Token 实体、固定两跳、每个输入只有一个后继的合成任务。训练用过独立实体的组合示例，留出实体没有组合监督。追加的种子 45、46、47 在第 5 轮两条轨道的推论各为 5/5、5/5、4/5。种子 47 有一题输出了中间属性。自然对话中的多词实体、多关系和长期迁移仍需另测。详见[逐种子结果与消融](ARCHITECTURE.md#6-compositional_v2)。
+
+## 历史对照 · premises_only_v1
 
 ```bash
-python scripts/bench_transfer.py --mode single-edit --seed 42
-python scripts/bench_transfer.py --mode multi-edit --seed 42
+python scripts/bench_transfer.py --protocol premises_only_v1 --mode single-edit --seed 42
+python scripts/bench_transfer.py --protocol premises_only_v1 --mode multi-edit --seed 42
 ```
 
 脚本随机分配十组人名、通行证和出口。预训练只教“人持有什么证”和“证走哪个门”。每次纠错只监督一条通行证规则，更新器拿不到人物对应的出口题、留出反馈或重试机会。实验评估有监督离线纠错之后的零直接监督推论，未使用在线写入头。
@@ -76,7 +124,7 @@ python scripts/bench_transfer.py --mode multi-edit --seed 42
 | 单次修改 | 3/3 | 3/3 | 2/3 | 1/3 | 0/9 | 24/25 |
 | 顺序修改五次 | 15/15 | 11/15 | 0/15 | 1/15 | 6/45 | 9/13 |
 
-连续修改组在修改前的人物推论也只答对 1/15。下一项实验应先在独立规则族验证模型能组合两条前提，再单独测试规则被修改后能否沿用这个能力。
+连续修改组在修改前的人物推论也只答对 1/15。新版协议将改前能力和修改后的迁移分开计分。
 
 ## WikiText-103 四模型对比
 
@@ -127,7 +175,7 @@ flowchart TD
     UnitPool -.->|"高方差父单元非零克隆 + Paired Exclusion"| SSE["Subspace Split Expansion (SSE) & Page INT8 Freeze"]
     SSE -.->|"页数受限，Top-K 预算固定"| UnitPool
 
-    UnitPool -.->|"定向定向 SSE + 0 梯度掩码 + promote_slots"| Updater["OfflineUpdater + RetentionGuard 原子回滚"]
+    UnitPool -.->|"定向 SSE + 0 梯度掩码 + promote_slots"| Updater["OfflineUpdater + RetentionGuard 原子回滚"]
     Updater -.->|"保留集退化超阈值则逐位逐页回滚"| UnitPool
 ```
 
@@ -167,7 +215,7 @@ $$r_t^{(s+1)} = \operatorname{Norm}\!\Big(\alpha_r r_t^{(s)} + \Delta r_{t,\text
 | [adhara_core/trainer.py](adhara_core/trainer.py) | `train_with_expansion`、`sync_optimizer_after_expansion`、`train_episodic_correction_meta` |
 | [adhara_core/audit.py](adhara_core/audit.py) | `anatomy_report`、`transition_ablation_report`、`topology_report`、`cold_subprocess_eval` |
 | [adhara_core/baselines.py](adhara_core/baselines.py) | 同 Token 预算对照组 `BaselineDenseTransformer` 与 `BaselineLayeredMoE` |
-| [adhara_core/serve.py](adhara_core/serve.py) | 零历史、零正则 CLI 与 FastAPI 推理运行时 |
-| [scripts/bench_transfer.py](scripts/bench_transfer.py) | 仅监督前提的独立冷重启盲测 |
+| [adhara_core/serve.py](adhara_core/serve.py) | 单轮推理、确认反馈、后台更新和原子发布 |
+| [scripts/bench_transfer.py](scripts/bench_transfer.py) | 两跳组合盲测和历史前提对照 |
 | [scripts/bench_three_arm.py](scripts/bench_three_arm.py) | 留出集三模型对比与可选动态扩容组 |
 | [tests/](tests/) | 路由、训练、更新、基准和源码约束测试 |

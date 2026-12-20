@@ -4,7 +4,7 @@
 
 Adhara-SRG is a PyTorch language model with recurrent routing, writable parameters and bounded capacity growth. A token can select different sequence operators and compute units at each step. An active unit contributes both a content update (`V`) and a routing update (`E`). The model uses a byte-level BPE tokenizer trained from scratch.
 
-The runtime generates from the current question and the model state. After generation, the runtime can commit a candidate computed from user tokens alone. Online edits change the running instance. Export it explicitly to preserve changes. Offline corrections require a separate call with supervised premise pairs. The service does not automatically schedule updates or isolate users.
+The runtime generates from the current question and model weights. A permitted online write uses only the user input and commits after generation. The service supports explicit corrections, idle updates and atomic saving. Unconfirmed chat signals never become supervised answers.
 
 ## Run locally
 
@@ -45,11 +45,59 @@ bash scripts/run_0.1b_to_0.3b.sh /path/to/corpus /path/to/out_dir
 
 `SRGRuntime` disables writes for missing or false training metadata and prints a warning. A request can disable writes but cannot bypass that restriction. The operator can explicitly allow experiments with `--force-online-write`. `GET /api/status` shows both flags. The CLI runs one prompt and exits without saving changes.
 
-## Check transfer without teaching the conclusion
+## Confirmed feedback and idle updates
+
+Both `guard.jsonl` and `corrections.jsonl` contain one `{"question":"...","answer":"..."}` per line. Supply independent validation prompts in the guard file. Use the HTTP calls while the service is running. The last command illustrates a separate batch job.
+
+~~~bash
+python -m adhara_core.serve --model-dir work/model --checkpoint-dir work/live --retention-file guard.jsonl --serve --auto-update-interval 60
+curl -X POST http://127.0.0.1:8000/api/chat -H "Content-Type: application/json" -d '{"message":"Which route is open?"}'
+curl -X POST http://127.0.0.1:8000/v1/feedback -H "Content-Type: application/json" -d '{"question":"Which route is open?","answer":"west"}'
+curl -X POST http://127.0.0.1:8000/v1/update/run
+python -m adhara_core.serve --model-dir work/model --checkpoint-dir work/offline --retention-file guard.jsonl --update-run --feedback-file corrections.jsonl
+~~~
+
+- One instance shares one model and binds to loopback. A chat that actually writes records the user text, peak gate and slot count. Separate in-process queues hold signals and confirmed corrections. Neither queue is available to model generation.
+- `/v1/feedback` supplies an operator-confirmed answer. Each manual run consumes one correction. The optional scheduler checks for idle time at the configured interval in seconds. It defaults to off. `GET /api/status` exposes queue counts, revision and last result. Pending items are volatile.
+- A private copy restores the last committed slots before training. Publication requires lower correction loss, validation within tolerance, exact correction decoding and preservation of previously correct holdout responses. Publication resets transient slots. A rejected correction leaves the live instance unchanged. Exceptions and conflicting online writes leave the item pending. To resume, set `--model-dir` to the published directory.
+
+## Blind composition with compositional_v2
+
+~~~bash
+for seed in 42 43 44; do
+  python -B scripts/bench_transfer.py --protocol compositional_v2 --variant baseline --seed "$seed" --device cpu
+  python -B scripts/bench_transfer.py --protocol compositional_v2 --edits 25 --track both --device cuda --seed "$seed" --update-rule both
+done
+~~~
+
+The default protocol trains on 48 independent families with premise and composition examples. Another 35 families have premise supervision only. The full paraphrase template is held out globally. Training includes depth labels. Only one pass-to-gate premise reaches each correction. Before editing, each held-out composition phrasing must independently score at least 80%.
+
+- Use `--edits 1`, `5` or `25` for prefixes of the same stream. The limit is 100 with at least ten unedited controls. Every round clears writable rows. A new CPU process receives a portable checkpoint and questions, then generates up to ten tokens greedily. Scoring uses exact decoded strings.
+- Track A has no retention samples. B validates against the remaining atomic premises and previously accepted revisions without training on them. Both start from identical weights. The default `--update-rule local` makes minimum-norm rank-one changes to selected locked transitions. The `both` option adds a CPU SSE reference using the same initial checkpoint.
+- Each `report.json` includes predictions, update logs, per-round counts and milestone traces with ablations. Control retention counts previously correct direct, composed and rephrased answers on still unedited families. Old hits count the three prompt types on edited families. The last column counts seeds retaining both the direct and inference answers for the first edit.
+
+The original four-step baseline scored 1/105 inference and 0/105 paraphrase on CPU, and 1/105 on each on GPU. Neither passed the pre-edit gate. On GPU, both premises were correct for 100 families, yet each composition phrasing scored only 1/100 on this subset. The opt-in aligned configuration with staged training scored 105/105 on each. Existing presets keep alignment off by default. Results below pool seeds 42, 43 and 44, with training and local updates on an RTX 3080 Ti using PyTorch 2.13.0+cu132.
+
+| Track | Round | Accepted | Direct | Inference | Paraphrase | Old hits | Controls retained | Both first answers |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A | 1 | 3/3 | 3/3 | 3/3 | 3/3 | 0/9 | 306/306 | 3/3 |
+| A | 5 | 15/15 | 15/15 | 15/15 | 15/15 | 0/45 | 270/270 | 3/3 |
+| A | 25 | 75/75 | 75/75 | 75/75 | 75/75 | 0/225 | 90/90 | 3/3 |
+| B | 1 | 3/3 | 3/3 | 3/3 | 3/3 | 0/9 | 306/306 | 3/3 |
+| B | 5 | 15/15 | 15/15 | 15/15 | 15/15 | 0/45 | 270/270 | 3/3 |
+| B | 25 | 75/75 | 75/75 | 75/75 | 75/75 | 0/225 | 90/90 | 3/3 |
+
+At 25 edits, the SSE reference scored 1/75 and 27/75 on inference for A and B, retaining 2/90 and 75/90 controls. The local update achieved identical scores in both tracks. No guard rejection was needed. Cutting only the intermediate signal preserved 105/105 pre-edit direct answers while inference fell to 1/105.
+
+Both rules also ran on CPU from the same pre-edit checkpoints. Local updates reproduced all 150 GPU rounds on CPU. Independent one- and five-edit retraining runs reproduced every answer in the corresponding prefixes of the 25-edit runs. In the five-edit rerun for seed 42, the selected unit sets differed in three rounds per track.
+
+This synthetic experiment uses single-token names, two hops and one successor per source. Only disjoint training families receive composition labels. Additional seeds 45, 46 and 47 scored 5/5, 5/5 and 4/5 on inference after five edits in each track. Seed 47 sometimes emitted the intermediate attribute. Multi-token names, competing relations and sustained natural dialogue remain open. See [per-seed results and ablations](ARCHITECTURE.md#6-compositional_v2).
+
+## Historical control with premises_only_v1
 
 ```bash
-python scripts/bench_transfer.py --mode single-edit --seed 42
-python scripts/bench_transfer.py --mode multi-edit --seed 42
+python scripts/bench_transfer.py --protocol premises_only_v1 --mode single-edit --seed 42
+python scripts/bench_transfer.py --protocol premises_only_v1 --mode multi-edit --seed 42
 ```
 
 Ten randomized families supply only person → pass and pass → gate training pairs. Each offline edit supplies one pass → gate target. The updater receives no person → gate target, validation feedback or retries. Two independent processes score copied checkpoints before and after the edit sequence. All remaining writable rows are zeroed in those copies. Scoring uses exact greedy decoded answers. See `work/transfer/<mode>-42/report.json` for prompts, predictions, update outcomes and denominators.
@@ -70,7 +118,7 @@ Repeating with seeds 43 and 44 gives the following pooled counts across all thre
 | Single edit | 3/3 | 3/3 | 2/3 | 1/3 | 0/9 | 24/25 |
 | Five sequential edits | 15/15 | 11/15 | 0/15 | 1/15 | 6/45 | 9/13 |
 
-Before the sequential edits, inference accuracy on the affected people was only 1/15. A follow-up experiment should establish baseline composition on separate families before testing transfer after editing.
+Before the sequential edits, inference accuracy on the affected people was only 1/15. The new protocol measures composition before editing and transfer afterward.
 
 ## Compare language modeling on held-out data
 
@@ -156,11 +204,11 @@ Earlier RTX 3080 Ti measurements are preserved in [ARCHITECTURE.md](ARCHITECTURE
 | [adhara_core/audit.py](adhara_core/audit.py) | `anatomy_report`, `transition_ablation_report`, `topology_report`, `cold_subprocess_eval` |
 | [adhara_core/baselines.py](adhara_core/baselines.py) | `BaselineDenseTransformer` and `BaselineLayeredMoE` for held-out comparisons |
 | [adhara_core/tokenizer.py](adhara_core/tokenizer.py) & [adhara_core/corpus.py](adhara_core/corpus.py) | From-scratch zero-regex `ByteBPETokenizer` and packed corpus loader |
-| [adhara_core/serve.py](adhara_core/serve.py) | History-free CLI and FastAPI runtime (`SRGRuntime`, `/api/status`, `/api/chat`) |
+| [adhara_core/serve.py](adhara_core/serve.py) | Single-turn serving, confirmed feedback, idle updates and atomic publication |
 | [adhara_core/device_utils.py](adhara_core/device_utils.py) & [adhara_core/numerics.py](adhara_core/numerics.py) | Accelerator abstraction (CUDA/CPU/NPU), autocast, AdamW helpers, and numerical utilities |
 | [scripts/train_srg.py](scripts/train_srg.py) & [scripts/run_0.1b_to_0.3b.sh](scripts/run_0.1b_to_0.3b.sh) | Pretraining and meta-training entrypoints |
 | [scripts/verify_audit.py](scripts/verify_audit.py) | Inspect route traces and activation counts |
-| [scripts/bench_transfer.py](scripts/bench_transfer.py) | Cold, premise-only transfer evaluation |
+| [scripts/bench_transfer.py](scripts/bench_transfer.py) | Cold composition and premise-only benchmarks |
 | [scripts/bench_three_arm.py](scripts/bench_three_arm.py) | Held-out comparison with optional live expansion |
 | [tests/](tests/) | Regression tests for routing, updates, training, benchmarks and source policy |
 | [LICENSE](LICENSE) | Project license |

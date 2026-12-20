@@ -81,6 +81,7 @@ class SRGConfig:
     top_k_writable: int = 2
 
     # Self-routing & Subspace Split Expansion (SSE) dynamics
+    aligned_routing: bool = False
     routing_temp: float = 0.25
     routing_momentum: float = 0.70
     revisit_decay: float = 0.50
@@ -104,6 +105,8 @@ class SRGConfig:
     preset_name: str = "verify_0.1b"
 
     def __post_init__(self) -> None:
+        if self.aligned_routing and (self.d_routing != self.d_model or not self.tie_embeddings):
+            raise ValueError("aligned routing requires tied embeddings and d_routing == d_model")
         if self.vocab_size < BASE_VOCAB_SIZE:
             raise ValueError(f"vocab_size must be >= {BASE_VOCAB_SIZE}, got {self.vocab_size}")
         if self.d_model % self.attn_heads != 0:

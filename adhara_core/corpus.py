@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -166,6 +167,15 @@ def normalize_record(item: Mapping[str, Any]) -> list[CorpusSample]:
     return []
 
 
+@cache
+def _corpus_roles() -> tuple[set[str], set[str]]:
+    """Load optional localized input labels only while parsing training text."""
+    path = Path(__file__).resolve().parents[1] / "config" / "corpus_roles.json"
+    aliases = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    return ({"q", "user", "human", *aliases.get("question", [])},
+            {"a", "ai", "assistant", "gpt", *aliases.get("answer", [])})
+
+
 def parse_raw_text(raw_text: str) -> list[CorpusSample]:
     """Parse JSONL, JSON array, Q:/A: blocks, or plain reading paragraphs."""
     stripped = raw_text.strip()
@@ -194,6 +204,7 @@ def parse_raw_text(raw_text: str) -> list[CorpusSample]:
                 samples.append(CorpusSample(kind="text", turns=[], text=joined))
             para_lines.clear()
 
+    question_roles, answer_roles = _corpus_roles()
     for line in stripped.splitlines():
         s = line.strip()
         if not s:
@@ -212,11 +223,11 @@ def parse_raw_text(raw_text: str) -> list[CorpusSample]:
         pos = next((i for i, ch in enumerate(s) if ch in ":："), len(s))
         head, sep, body = s[:pos], s[pos:pos + 1], s[pos + 1:]
         role = head.strip().casefold() if sep and body.strip() else ""
-        if role in {"q", "\u95ee", "\u7528\u6237", "user", "human"}:
+        if role in question_roles:
             _flush_para()
             pending_q = body.strip()
             continue
-        if role in {"a", "\u7b54", "\u52a9\u624b", "ai", "assistant", "gpt"} and pending_q is not None:
+        if role in answer_roles and pending_q is not None:
             ans = body.strip()
             if ans:
                 samples.append(CorpusSample(kind="turns", turns=[(pending_q, ans)]))

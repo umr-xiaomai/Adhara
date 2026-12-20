@@ -69,6 +69,8 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
     seq = model.sequence_ops
     shared = [model.routing_init, model.residual_core, model.unit_in_norm,
               model.final_norm, seq.in_norm, seq.latent_down]
+    if model.aligned is not None:
+        shared.append(model.aligned)
     base = sum(p.numel() for module in shared for p in module.parameters()) + seq.op_keys.numel()
     base += (model.tok_emb.weight.numel() if model.lm_head is None
              else model.d_model + model.lm_head.weight.numel())
@@ -88,6 +90,9 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
         "peak_including_all_keys": int(including_keys.max().item()),
         "routing_scores_per_token_per_step": scored,
         "routing_dot_flops_per_token_per_step": 2 * scored * model.d_routing,
+        "aligned_vocab_dot_flops_per_token": (
+            2 * model.vocab_size * model.d_model * (2 * trace["steps"] - 1) if model.aligned is not None else 0
+        ),
     }
 
 

@@ -131,6 +131,45 @@ class OnlineSlotWriteHead(nn.Module):
         }
 
 
+class AlignedRouter(nn.Module):
+    """Learn a causal source distribution and a mixture over routing depths."""
+
+    def __init__(self, cfg: SRGConfig):
+        super().__init__()
+        self.salience = nn.Linear(cfg.d_model, 1, bias=False)
+        self.depth = nn.Linear(cfg.d_model, cfg.max_steps)
+        self.read = nn.Linear(cfg.d_model, 1)
+        nn.init.zeros_(self.read.weight)
+        nn.init.zeros_(self.read.bias)
+        nn.init.zeros_(self.salience.weight)
+        nn.init.zeros_(self.depth.weight)
+        nn.init.zeros_(self.depth.bias)
+
+    def forward(self, x, docs, steps, previous):
+        tokens = F.normalize(x.float(), dim=-1).to(x.dtype)
+        all_tokens, all_docs = tokens, docs
+        if previous is not None:
+            all_tokens = torch.cat([previous[0], tokens], 1)
+            all_docs = torch.cat([previous[1], docs], 1)
+        length = all_tokens.shape[1]
+        causal = torch.ones(x.size(1), length, dtype=torch.bool, device=x.device).tril(length - x.size(1))
+        valid = (docs[:, :, None] == all_docs[:, None, :]) & causal
+        scale = math.sqrt(x.size(-1))
+        scores = self.salience(all_tokens * scale).transpose(1, 2).float()
+        attention = scores.masked_fill(~valid, float("-inf")).softmax(-1)
+        source = F.normalize(attention @ all_tokens.float(), dim=-1)
+        context = valid.float() @ all_tokens.float() / valid.sum(-1, keepdim=True)
+        read = self.read(tokens * scale).float().sigmoid()
+        depth = self.depth(context.to(x.dtype) * scale)[..., :steps].float().softmax(-1)
+        weights = torch.cat([1 - read, read * depth], -1)
+        return source.to(x.dtype), weights, (all_tokens, all_docs)
+
+    @staticmethod
+    def transition(state, basis):
+        probs = (40 * F.linear(state, basis)).softmax(-1)
+        return F.normalize(probs @ basis, dim=-1)
+
+
 class AdharaSRG(nn.Module):
     """Adhara-SRG (Self-Routing Graph) Foundation Model."""
 
@@ -147,8 +186,12 @@ class AdharaSRG(nn.Module):
         self.tok_emb = nn.Embedding(self.vocab_size, self.d_model)
         nn.init.normal_(self.tok_emb.weight, std=0.02)
 
-        self.routing_init = nn.Linear(self.d_model, self.d_routing, bias=False)
-        nn.init.normal_(self.routing_init.weight, std=0.04)
+        self.aligned = AlignedRouter(config) if config.aligned_routing else None
+        if self.aligned is None:
+            self.routing_init = nn.Linear(self.d_model, self.d_routing, bias=False)
+            nn.init.normal_(self.routing_init.weight, std=0.04)
+        else:
+            self.routing_init = nn.Identity()
 
         self.residual_core = ResidualCore(self.d_model, config.residual_ff_dim, config.n_steps, config.norm_eps)
         self.unit_in_norm = RMSNorm(self.d_model, eps=config.norm_eps)
@@ -210,7 +253,9 @@ class AdharaSRG(nn.Module):
             update_balance=update_stats,
         )
 
-        x_for_pool = self.unit_in_norm(x + dx_seq * scale)
+        # Direct and recurrent reads must use the same features and keys.
+        source = routing_state if self.aligned is not None else x + dx_seq * scale
+        x_for_pool = self.unit_in_norm(source)
         dx_pool, dr_pool, next_unit_damp, unit_ids, _ = self.unit_pool.forward_step(
             x_for_pool,
             routing_state,
@@ -227,7 +272,7 @@ class AdharaSRG(nn.Module):
 
         alpha_r = float(self.config.routing_momentum)
         r_raw = alpha_r * routing_state.float() + dr_seq.float() + dr_pool.float()
-        r_next = F.normalize(r_raw, p=2.0, dim=-1, eps=1e-6).to(x.dtype)
+        r_next = dr_pool if self.aligned is not None else F.normalize(r_raw, dim=-1, eps=1e-6).to(x.dtype)
         return x_next, r_next, next_op_damp, next_unit_damp, new_step_cache, op_ids, unit_ids
 
     @torch.no_grad()
@@ -256,6 +301,7 @@ class AdharaSRG(nn.Module):
         use_cache: bool = False,
         adaptive_halt: bool = False,
         ablate_transitions: bool = False,
+        ablate_feedback: bool = False,
         record_trace: bool = False,
         update_stats: bool | None = None,
         slot_overrides: dict[int, dict[str, torch.Tensor]] | None = None,
@@ -283,7 +329,6 @@ class AdharaSRG(nn.Module):
             doc_ids = self.infer_doc_ids(input_ids, prev_last_doc=prev_last_doc)
 
         x = self.tok_emb(input_ids)
-        routing_state = F.normalize(self.routing_init(x).float(), p=2.0, dim=-1, eps=1e-6).to(x.dtype)
 
         op_damping = torch.zeros((bsz, seq_len, self.sequence_ops.n_total), device=device, dtype=torch.float32)
         unit_damping = torch.zeros((bsz, seq_len, self.unit_pool.total_slots), device=device, dtype=torch.float32)
@@ -291,6 +336,32 @@ class AdharaSRG(nn.Module):
         n_steps = int(steps_override) if steps_override is not None else int(self.config.n_steps)
         n_steps = max(1, min(n_steps, int(self.config.max_steps)))
         do_stats = self.training if update_stats is None else bool(update_stats)
+
+        route_cache = None
+        readout = x.new_zeros(())
+        if self.aligned is None:
+            routing_state = F.normalize(self.routing_init(x).float(), dim=-1, eps=1e-6).to(x.dtype)
+        else:
+            routing_state, weights, route_cache = self.aligned(
+                x, doc_ids, n_steps, kv_cache.get("route") if kv_cache else None,
+            )
+            basis = F.normalize(self.tok_emb.weight.float(), dim=-1)
+
+        emissions = []
+
+        def advance(delta, accum, step):
+            if self.aligned is None:
+                return delta, accum
+            emission = F.normalize(delta.float(), dim=-1, eps=1e-6)
+            if return_hidden and not use_ckpt:
+                emissions.append(emission)
+            # Component 0 abstains, leaving the ordinary residual logits alone.
+            accum = accum + weights[..., step + 1:step + 2] * emission
+            if step + 1 == n_steps:
+                return emission.to(delta.dtype), accum
+            # Isolate propagation from direct readout in the causal audit.
+            feedback = torch.zeros_like(emission) if ablate_feedback else emission
+            return self.aligned.transition(feedback, basis).to(delta.dtype), accum
 
         prev_steps_cache: list[dict[str, Any] | None] = (
             kv_cache.get("steps", [None] * n_steps) if kv_cache is not None else [None] * n_steps
@@ -325,14 +396,15 @@ class AdharaSRG(nn.Module):
                     r_in: torch.Tensor,
                     od_in: torch.Tensor,
                     ud_in: torch.Tensor,
+                    accum: torch.Tensor,
                     _start: int = start_s,
                     _end: int = end_s,
                     _seen: list[bool] = seen,
-                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                ) -> tuple[torch.Tensor, ...]:
                     xc, rc, od, ud = x_in, r_in, od_in, ud_in
                     is_initial_pass = not _seen[0]
                     _seen[0] = True
-                    for _ in range(_start, _end):
+                    for step in range(_start, _end):
                         xc, rc_next, od, ud, _, op_ids, unit_ids = self._run_step(
                             xc,
                             rc,
@@ -348,11 +420,11 @@ class AdharaSRG(nn.Module):
                         )
                         if do_stats and is_initial_pass:
                             self._pending_ckpt_stats.append((rc.detach(), op_ids.detach(), unit_ids.detach()))
-                        rc = rc_next
-                    return xc, rc, od, ud
+                        rc, accum = advance(rc_next, accum, step)
+                    return xc, rc, od, ud, accum
 
-                x, routing_state, op_damping, unit_damping = grad_checkpoint(
-                    _seg_fn, x, routing_state, op_damping, unit_damping, use_reentrant=False
+                x, routing_state, op_damping, unit_damping, readout = grad_checkpoint(
+                    _seg_fn, x, routing_state, op_damping, unit_damping, readout, use_reentrant=False
                 )
                 steps_executed = end_s
         else:
@@ -373,6 +445,7 @@ class AdharaSRG(nn.Module):
                     update_stats=do_stats,
                     slot_overrides=slot_overrides,
                 )
+                routing_state, readout = advance(routing_state, readout, s)
                 steps_executed = s + 1
                 if use_cache:
                     next_steps_cache.append(new_sc)
@@ -386,6 +459,8 @@ class AdharaSRG(nn.Module):
                         break
 
         logits = self._compute_logits(x)
+        if self.aligned is not None:
+            logits = weights[..., :1].to(logits.dtype) * logits + 30 * F.linear(readout, basis).to(logits.dtype)
 
         loss: torch.Tensor | None = None
         ce_loss: torch.Tensor | None = None
@@ -414,14 +489,20 @@ class AdharaSRG(nn.Module):
                 "past_len": past_len + seq_len,
                 "last_doc_id": doc_ids[:, -1].detach(),
                 "steps": next_steps_cache,
+                "route": route_cache,
             }
         if return_hidden:
             out["hidden"] = x
             out["routing_state"] = routing_state
+            if emissions:
+                out["emissions"] = torch.stack(emissions, dim=2)
+                out["depth_weights"] = weights
         if record_trace:
             out["trace"] = self._summarize_trace(trace_ops, trace_units)
             if trace_routes:
                 out["trace"]["route_tensor"] = torch.stack(trace_routes)
+                if self.aligned is not None:
+                    out["trace"]["depth_weights"] = weights.detach().cpu()
         return out
 
     @staticmethod
@@ -682,6 +763,7 @@ class AdharaSRG(nn.Module):
         res_params = sum(p.numel() for p in self.residual_core.parameters())
         aux_params = (
             sum(p.numel() for p in self.routing_init.parameters())
+            + (sum(p.numel() for p in self.aligned.parameters()) if self.aligned is not None else 0)
             + sum(p.numel() for p in self.unit_in_norm.parameters())
             + sum(p.numel() for p in self.write_head.parameters())
             + sum(p.numel() for p in self.halt_head.parameters())
