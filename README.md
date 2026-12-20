@@ -1,12 +1,12 @@
 # Project Adhara (`Adhara-SRG` — Self-Routing Graph, v3.0)
 
-[中文文档](README_ZH.md) | [Architecture Overview](ARCHITECTURE.md) | [Full Specification](docs/ADHARA_SRG_SPEC.md) | [Project History (ZH)](docs/ADHARA_HISTORY_ZH.md)
+[中文文档](README_ZH.md) | [Architecture Overview](ARCHITECTURE.md) | [Contributing](CONTRIBUTING.md)
 
 **Adhara-SRG (v3.0, commit `f827885`)** is a pure-PyTorch, **layerless, self-routed, progressively expandable neural foundation architecture** built strictly from scratch — zero pretrained weights, zero external LLM or tokenizer libraries, zero first-party regular expressions, zero lookup tables, and zero dialogue-history cheating.
 
 Instead of stacking rigid `Layer 0 .. L-1` Transformer or MoE blocks with static parameter matrices, `Adhara-SRG` places autonomous attention/recurrence sequence operators (`SequenceOpPool`) and contiguous paged compute units (`PagedUnitPool`) inside one shared hyperspherical `routing_state` space. Every active unit emits both a residual state update and an explicit **routing transition projection (`E_i h_i`)** that steers which operators and units execute at the next routing step. Capacity grows dynamically at **constant active parameters per token** via non-zero **Subspace Split Expansion (SSE)**, and online continual updates live inside the same pool via Dual-State (`writable_mask` + `lock_factor`) slots and guarded offline parameter updates.
 
-> **Legacy Generations**: Previous layered architectures (`Adhara 2` and `Adhara 2.5`) remain permanently archived under git tags `v2`, `v2.5`, branch `release/adhara2`, and [docs/ADHARA_HISTORY_ZH.md](docs/ADHARA_HISTORY_ZH.md).
+> **Legacy Generations**: Previous layered architectures (`Adhara 2` and `Adhara 2.5`) remain permanently archived under git tags `v2`, `v2.5`, and branch `release/adhara2`.
 
 ---
 
@@ -242,8 +242,7 @@ python -m adhara_core.serve --model-dir /path/to/out_dir --prompt "Explain self-
 | --- | --- |
 | [README_ZH.md](README_ZH.md) | Chinese project overview and verified benchmark summary |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System architecture overview, Mermaid dataflow, and measured-vs-target ledger |
-| [docs/ADHARA_SRG_SPEC.md](docs/ADHARA_SRG_SPEC.md) | Complete mathematical specification of Adhara-SRG v3.0 |
-| [docs/ADHARA_HISTORY_ZH.md](docs/ADHARA_HISTORY_ZH.md) | Archived development record for legacy Adhara 2 / 2.5 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution rules, pure-PyTorch guardrails, and PR checklist |
 | [adhara_core/config.py](adhara_core/config.py) | `SRGConfig`, special tokens, presets (`tiny`, `small`, `verify_0.1b`, `scale_10b`), parameter accounting |
 | [adhara_core/sequence_ops.py](adhara_core/sequence_ops.py) | `RMSNorm`, 3D `M-RoPE`, `LatentAttnOp`, `DeltaRecurrentOp`, `SequenceOpPool`, `SharedLatentKV` |
 | [adhara_core/unit_pool.py](adhara_core/unit_pool.py) | `UnitPage`, `PagedUnitPool`, Bucketed Grouped-BMM, Vectorized `Paired Exclusion`, Dual-State quota, SSE & INT8 freeze |

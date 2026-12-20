@@ -1,7 +1,6 @@
 # Adhara-SRG Architecture Overview (v3.0)
 
-> Complete mathematical and algorithmic specification: [docs/ADHARA_SRG_SPEC.md](docs/ADHARA_SRG_SPEC.md)
-> Bilingual overview: [README.md](README.md) | [README_ZH.md](README_ZH.md) | Legacy archive notes: [docs/ADHARA_HISTORY_ZH.md](docs/ADHARA_HISTORY_ZH.md)
+> Bilingual overview: [README.md](README.md) | [README_ZH.md](README_ZH.md) | [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## 1. Replacing the Rigid Transformer Stack
 

@@ -1,10 +1,10 @@
 # Project Adhara（`Adhara-SRG` — Self-Routing Graph, v3.0）
 
-[English](README.md) | [架构总览](ARCHITECTURE.md) | [完整数学规格书](docs/ADHARA_SRG_SPEC.md) | [项目历史与演进](docs/ADHARA_HISTORY_ZH.md)
+[English](README.md) | [架构总览](ARCHITECTURE.md) | [参与贡献](CONTRIBUTING.md)
 
 **Adhara-SRG（v3.0，commit `f827885`）** 是一套从零构建、纯 PyTorch 实现的 **无层叠自主路由图（Self-Routing Graph）与可在线非零扩容基础架构**。项目严格遵守零预训练权重、零外部大模型与分词器库、零第一方正则表达式、零内置规则/知识表、默认零对话历史的工程底线。
 
-> **历史版本说明**：基于传统分层结构的经典 `Adhara 2` 与 `Adhara 2.5` 均已完整归档于 Git 标签 `v2`、`v2.5`、分支 `release/adhara2` 以及 [docs/ADHARA_HISTORY_ZH.md](docs/ADHARA_HISTORY_ZH.md)。当前主干为彻底移除固定层叠结构的 v3.0 新架构。
+> **历史版本说明**：基于传统分层结构的经典 `Adhara 2` 与 `Adhara 2.5` 均已完整归档于 Git 标签 `v2`、`v2.5` 及分支 `release/adhara2`。当前主干为彻底移除固定层叠结构的 v3.0 新架构。
 
 ---
 
@@ -249,8 +249,7 @@ python -m adhara_core.serve --model-dir /path/to/out_dir --prompt "Hello" --no-w
 | --- | --- |
 | [README.md](README.md) | 英文主文档 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 架构总览、模块映射与实测摘要 |
-| [docs/ADHARA_SRG_SPEC.md](docs/ADHARA_SRG_SPEC.md) | Adhara-SRG v3.0 完整数学公式与机制规格书 |
-| [docs/ADHARA_HISTORY_ZH.md](docs/ADHARA_HISTORY_ZH.md) | Adhara 2 / 2.5 历史演进与实测边界留档 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 贡献规范、纯 PyTorch 零作弊红线与提交清单 |
 | [adhara_core/config.py](adhara_core/config.py) | `SRGConfig`、结构特殊 Token 与预设规模（`tiny` / `small` / `verify_0.1b` / `scale_10b`） |
 | [adhara_core/sequence_ops.py](adhara_core/sequence_ops.py) | `SequenceOpPool`、`LatentAttnOp`（3D M-RoPE + `SharedLatentKV`）、`DeltaRecurrentOp`（WY Gated DeltaNet） |
 | [adhara_core/unit_pool.py](adhara_core/unit_pool.py) | `PagedUnitPool`、`UnitPage`、1/2 桶分组 BMM、向量化 `Paired Exclusion`、`split_expand` / `grow_page`、`freeze_page_int8`、双态槽位操作 |
