@@ -66,8 +66,8 @@ class ExpansionTrainReport:
     final_loss: float
     loss_history: list[float] = field(default_factory=list)
     expansion_events: list[dict[str, Any]] = field(default_factory=list)
-    initial_params: dict[str, int] = field(default_factory=dict)
-    final_params: dict[str, int] = field(default_factory=dict)
+    initial_params: dict[str, int | str] = field(default_factory=dict)
+    final_params: dict[str, int | str] = field(default_factory=dict)
 
 
 def _cosine_lr(step: int, total_steps: int, max_lr: float, min_lr: float, warmup: int) -> float:
@@ -239,6 +239,7 @@ def train_with_expansion(
                 out = model(x, targets=y, steps_override=steps_ov, update_stats=True, use_cache=False)
                 loss = out["loss"] / float(max(1, train_cfg.grad_accum))
             scaler.scale(loss).backward()
+            model._flush_pending_ckpt_stats()
             step_loss += float(loss.detach().item())
 
         scaler.unscale_(optimizer)
@@ -331,6 +332,10 @@ def train_episodic_correction_meta(
     """End-to-end dual-state meta-training: single-turn user utterance -> writable slot Delta -> cold QA."""
     if not samples:
         raise ValueError("samples must be non-empty")
+    if steps < 1 or batch_size < 1 or not math.isfinite(lr) or lr <= 0.0:
+        raise ValueError("meta steps, batch size and learning rate must be positive")
+    if not any(s.should_write and s.teach_ids and s.query_prompt_ids and s.answer_ids for s in samples):
+        raise ValueError("meta-training requires at least one supervised write")
     device = resolve_device(device_arg)
     rng = random.Random(seed)
     torch.manual_seed(seed)
@@ -345,6 +350,7 @@ def train_episodic_correction_meta(
 
     losses: list[float] = []
     sample_pool = list(samples)
+    trained_steps = 0
     order: list[EpisodicMetaSample] = []
     for _ in range(steps):
         batch: list[EpisodicMetaSample] = []
@@ -383,8 +389,11 @@ def train_episodic_correction_meta(
 
         out = model(inp, targets=tgt, update_stats=False, use_cache=False, slot_overrides=overrides)
         loss = out["ce_loss"]
-        if loss is None or not torch.isfinite(loss):
+        has_targets = bool((tgt != -100).any())
+        if not has_targets:
             loss = torch.zeros((), device=device, dtype=torch.float32)
+        elif loss is None or not torch.isfinite(loss):
+            raise FloatingPointError("non-finite supervised meta loss")
 
         if margin_weight > 0.0:
             margin_terms: list[torch.Tensor] = []
@@ -405,12 +414,26 @@ def train_episodic_correction_meta(
             suppress_loss = obs["slot_betas"][no_write_mask].pow(2).mean()
             loss = loss + no_write_penalty * suppress_loss
 
+        if not loss.requires_grad:
+            continue
         loss.backward()
-        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        # A mixed batch can train beta suppression alone. Require a gradient
+        # through a write target, which only answer supervision can produce.
+        head_gradient = has_targets and any(
+            proj.weight.grad is not None and bool(proj.weight.grad.count_nonzero())
+            for proj in (model.write_head.value_proj, model.write_head.transition_proj)
+        )
         optimizer.step()
+        if head_gradient:
+            trained_steps += 1
         losses.append(float(loss.detach().item()))
 
+    if trained_steps == 0:
+        raise RuntimeError("no supervised gradient reached the online write head")
+    model.online_write_trained = True
     return {
+        "write_head_steps": trained_steps,
         "steps": steps,
         "initial_loss": losses[0] if losses else 0.0,
         "final_loss": losses[-1] if losses else 0.0,
@@ -432,6 +455,7 @@ def save_training_checkpoint(
     torch.save(
         {
             "format": "adhara_srg_train_ckpt_v3",
+            "online_write_trained": model.online_write_trained,
             "step": int(step),
             "config": model.config.to_dict(),
             "num_pages": model.unit_pool.num_pages,

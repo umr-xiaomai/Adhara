@@ -44,6 +44,54 @@ def anatomy_report(model: AdharaSRG) -> dict[str, Any]:
 
 
 @torch.no_grad()
+def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[str, int | float]:
+    """Count distinct weights on each token's realized path at nominal depth.
+
+    All-key scoring is reported separately. Counts describe logical dispatch,
+    not padded kernels, cached history, or bytes read by the accelerator.
+    """
+    if input_ids.ndim != 2 or not input_ids.numel():
+        raise ValueError("expected nonempty [batch, length] token IDs")
+    was_training = model.training
+    try:
+        model.eval()
+        out = model(input_ids.to(model.tok_emb.weight.device), record_trace=True, update_stats=False)
+    finally:
+        model.train(was_training)
+    trace = out["trace"]
+    # Each row corresponds to one token, across every step and Top-K seat.
+    def paths(name: str) -> torch.Tensor:
+        return trace[name].permute(1, 2, 0, 3).reshape(input_ids.numel(), -1)
+
+    units = paths("unit_tensor").sort(dim=1).values
+    unique = 1 + (units[:, 1:] != units[:, :-1]).sum(dim=1)
+    ops = paths("seq_op_tensor")
+    seq = model.sequence_ops
+    shared = [model.routing_init, model.residual_core, model.unit_in_norm,
+              model.final_norm, seq.in_norm, seq.latent_down]
+    base = sum(p.numel() for module in shared for p in module.parameters()) + seq.op_keys.numel()
+    base += (model.tok_emb.weight.numel() if model.lm_head is None
+             else model.d_model + model.lm_head.weight.numel())
+    counts = base + unique * model.config.params_per_unit
+    for idx, op in enumerate([*seq.attn_ops, *seq.delta_ops]):
+        counts += (ops == idx).any(dim=1).long() * sum(p.numel() for p in op.parameters())
+    pool_keys = model.unit_pool.total_slots
+    scored = pool_keys + seq.n_total
+    including_keys = counts + (pool_keys - unique) * model.d_routing
+    return {
+        "tokens": input_ids.numel(), "steps": trace["steps"],
+        "mean_active_params": counts.double().mean().item(),
+        "peak_active_params": int(counts.max().item()),
+        "mean_unique_units": unique.double().mean().item(),
+        "peak_unique_units": int(unique.max().item()),
+        "mean_including_all_keys": including_keys.double().mean().item(),
+        "peak_including_all_keys": int(including_keys.max().item()),
+        "routing_scores_per_token_per_step": scored,
+        "routing_dot_flops_per_token_per_step": 2 * scored * model.d_routing,
+    }
+
+
+@torch.no_grad()
 def transition_ablation_report(
     model: AdharaSRG,
     input_ids: torch.Tensor,
@@ -161,10 +209,10 @@ def cold_subprocess_eval(
         ]
     )
     proc = subprocess.run(
-        [sys.executable, "-c", code, str(Path(model_dir).resolve()), json.dumps(prompts), str(int(max_new_tokens))],
+        [sys.executable, "-B", "-X", "utf8", "-c", code, str(Path(model_dir).resolve()), json.dumps(prompts), str(int(max_new_tokens))],
         cwd=str(repo_root),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=True,
         timeout=120,
     )

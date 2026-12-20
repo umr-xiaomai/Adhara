@@ -18,6 +18,7 @@ Implements:
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any
 
 import torch
@@ -222,6 +223,7 @@ class PagedUnitPool(nn.Module):
         self.d_routing = int(config.d_routing)
         self.unit_rank = int(config.unit_rank)
         self.page_size = int(config.page_size)
+        self.max_pages = int(config.max_pages)
         self.top_k = int(config.top_k_units)
         self.top_k_writable = max(0, int(config.top_k_writable))
         self.routing_temp = float(config.routing_temp)
@@ -597,8 +599,10 @@ class PagedUnitPool(nn.Module):
                 new_axis = F.normalize(new_axis, p=2.0, dim=-1, eps=1e-6)
                 page.variance_axis.copy_(torch.where(p_hit.unsqueeze(-1), new_axis, page.variance_axis))
 
-    def _allocate_empty_slots(self, count: int) -> list[int]:
-        """Return inactive slots across unfrozen pages or append new UnitPage(s) as needed."""
+    def _allocate_empty_slots(self, count: int, *, protected: set[int]) -> list[int]:
+        """Allocate a bounded prefix. Never recycle a source of this operation."""
+        if count <= 0:
+            return []
         free_ids: list[int] = []
         for p_idx, page in enumerate(self.pages):
             if page.is_int8_frozen:
@@ -611,7 +615,7 @@ class PagedUnitPool(nn.Module):
 
         device = self.pages[0].k_in.device
         dtype = self.pages[0].k_in.dtype
-        while len(free_ids) < count:
+        while len(free_ids) < count and self.num_pages < self.max_pages:
             new_page = UnitPage(
                 self.page_size,
                 self.d_model,
@@ -627,6 +631,20 @@ class PagedUnitPool(nn.Module):
                 free_ids.append(new_page_idx * self.page_size + l_idx)
                 if len(free_ids) >= count:
                     break
+        if len(free_ids) < count:
+            self.recycle_unused_units(
+                keep_min_active=self.top_k, protected=protected, limit=count - len(free_ids)
+            )
+            free_ids = [
+                p * self.page_size + i
+                for p, page in enumerate(self.pages) if not page.is_int8_frozen
+                for i in torch.nonzero(~page.active_mask, as_tuple=False).flatten().tolist()
+            ][:count]
+            if len(free_ids) < count:
+                warnings.warn(
+                    f"max_pages={self.max_pages} reached, allocated {len(free_ids)} of {count} slots",
+                    RuntimeWarning, stacklevel=2,
+                )
         return free_ids
 
     @torch.no_grad()
@@ -638,6 +656,7 @@ class PagedUnitPool(nn.Module):
         target_writable: bool = False,
         increment_parent_lock: float = 0.0,
         steer_direction: torch.Tensor | dict[int, torch.Tensor] | None = None,
+        protected_ids: set[int] | None = None,
     ) -> list[tuple[int, int]]:
         """Execute Subspace Split Expansion (SSE) on selected parent units.
 
@@ -667,7 +686,7 @@ class PagedUnitPool(nn.Module):
         if not valid_parents:
             return []
 
-        child_ids = self._allocate_empty_slots(len(valid_parents))
+        child_ids = self._allocate_empty_slots(len(valid_parents), protected=seen | (protected_ids or set()))
         pairs: list[tuple[int, int]] = []
         for parent_gid, child_gid in zip(valid_parents, child_ids):
             pp_idx, pl_idx = divmod(parent_gid, self.page_size)
@@ -756,6 +775,8 @@ class PagedUnitPool(nn.Module):
         )
         return {
             "split_count": len(pairs),
+            "requested_count": target,
+            "unfilled_count": target - len(pairs),
             "num_pages": self.num_pages,
             "active_units": self.active_unit_count(),
             "pairs": pairs,
@@ -975,21 +996,27 @@ class PagedUnitPool(nn.Module):
     @torch.no_grad()
     def promote_slots(self, global_ids: list[int], *, replenish: bool = True) -> dict[str, Any]:
         """Lock validated writable slots in place as permanent foundation units and replenish fresh slots."""
-        promoted: list[int] = []
-        for gid in global_ids:
+        eligible: list[int] = []
+        for gid in dict.fromkeys(global_ids):
             if gid < 0 or gid >= self.total_slots:
                 continue
             p_idx, l_idx = divmod(gid, self.page_size)
             page = self.pages[p_idx]
             if not bool(page.active_mask[l_idx].item()) or not bool(page.writable_mask[l_idx].item()):
                 continue
-            page.writable_mask[l_idx] = False
-            page.lock_factor[l_idx] = 1.0
-            promoted.append(gid)
+            eligible.append(gid)
+
+        # Reserve replacements before changing any masks. A full pool must
+        # preserve the write quota even when only some requests can be served.
+        new_slots = self._allocate_empty_slots(len(eligible), protected=set(eligible)) if replenish else []
+        promoted = eligible[:len(new_slots)] if replenish else eligible
+        for gid in promoted:
+            p_idx, l_idx = divmod(gid, self.page_size)
+            self.pages[p_idx].writable_mask[l_idx] = False
+            self.pages[p_idx].lock_factor[l_idx] = 1.0
 
         replenished: list[int] = []
         if replenish and promoted:
-            new_slots = self._allocate_empty_slots(len(promoted))
             for src_gid, dst_gid in zip(promoted, new_slots):
                 sp_idx, sl_idx = divmod(src_gid, self.page_size)
                 dp_idx, dl_idx = divmod(dst_gid, self.page_size)
@@ -1010,22 +1037,35 @@ class PagedUnitPool(nn.Module):
                 d_page.lock_factor[dl_idx] = 0.0
                 d_page.balance_bias[dl_idx] = 0.0
                 d_page.usage_ema[dl_idx] = 0.05
+                d_page.variance_ema[dl_idx] = 0.0
+                axis = torch.randn_like(new_k)
+                axis = axis - (axis * new_k).sum() * new_k
+                d_page.variance_axis[dl_idx].copy_(F.normalize(axis, dim=-1))
                 d_page.paired_global_id[dl_idx] = -1
                 replenished.append(dst_gid)
 
-        return {"promoted": promoted, "replenished": replenished, "num_pages": self.num_pages}
+        return {
+            "promoted": promoted, "replenished": replenished,
+            "unfilled_count": len(eligible) - len(promoted), "num_pages": self.num_pages,
+        }
 
     @torch.no_grad()
-    def recycle_unused_units(self, *, usage_threshold: float = 1e-4, keep_min_active: int = 16) -> int:
+    def recycle_unused_units(
+        self, *, usage_threshold: float = 1e-4, keep_min_active: int = 16,
+        protected: set[int] | None = None, limit: int | None = None,
+    ) -> int:
         """Recycle long-unused locked units to reclaim page slots."""
         total_active = self.active_unit_count()
+        keep_min_active = max(keep_min_active, self.top_k)
         recycled = 0
-        for page in self.pages:
+        for p_idx, page in enumerate(self.pages):
             if page.is_int8_frozen:
                 continue
             for l_idx in range(self.page_size):
-                if total_active - recycled <= keep_min_active:
+                if total_active - recycled <= keep_min_active or (limit is not None and recycled >= limit):
                     return recycled
+                if protected and p_idx * self.page_size + l_idx in protected:
+                    continue
                 if not bool(page.active_mask[l_idx].item()) or bool(page.writable_mask[l_idx].item()):
                     continue
                 if float(page.usage_ema[l_idx].item()) < usage_threshold and float(page.lock_factor[l_idx].item()) >= 0.8:

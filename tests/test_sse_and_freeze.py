@@ -167,3 +167,56 @@ def test_progressive_sse_pretrain_and_three_arm_baselines():
     moe = BaselineLayeredMoE(vocab_size=tok.vocab_size, d_model=128, n_layers=2, n_heads=4, experts_per_layer=8, expert_rank=16, top_k=2)
     assert torch.isfinite(dense(bx, targets=by)["loss"])
     assert torch.isfinite(moe(bx, targets=by)["loss"])
+
+
+def test_page_cap_across_all_allocators_and_recycling():
+    import pytest
+
+    cfg = SRGConfig.from_preset("tiny", init_pages=1, max_pages=1, writable_slots=4)
+    pool = AdharaSRG(cfg).unit_pool
+    ids = pool.writable_slot_ids().tolist()
+    for _ in range(2):
+        with pytest.warns(RuntimeWarning):
+            assert pool.grow_page()["split_count"] == 0
+        with pytest.warns(RuntimeWarning):
+            assert pool.split_expand([0, 1]) == []
+        with pytest.warns(RuntimeWarning):
+            assert pool.promote_slots(ids)["promoted"] == []
+        assert pool.num_pages == cfg.max_pages
+        assert pool.writable_slot_ids().tolist() == ids
+    page = pool.pages[0]
+    page.lock_factor[3] = 1
+    page.usage_ema[3] = 0
+    with pytest.warns(RuntimeWarning):
+        info = pool.promote_slots(ids)
+    assert info["promoted"] == [ids[0]]
+    assert info["replenished"] == [3]
+    assert len(pool.writable_slot_ids()) == len(ids)
+    assert pool.num_pages == 1
+    page.lock_factor[4] = 1
+    page.usage_ema[4] = 0
+    assert pool.split_expand([1]) == [(1, 4)]
+    assert pool.num_pages == 1
+
+
+def test_measured_active_params_counts_token_paths():
+    from adhara_core.audit import measured_active_params
+
+    torch.manual_seed(515)
+    cfg = SRGConfig.from_preset("tiny", n_steps=4)
+    model = AdharaSRG(cfg)
+    x = torch.randint(8, cfg.vocab_size, (2, 6))
+    report = model.parameter_report()
+    measured = measured_active_params(model, x)
+    assert model.training
+    assert report["active_unique_params_kind"] == "configured_upper_bound"
+    assert 0 < measured["mean_active_params"] <= measured["peak_active_params"] <= report["active_unique_params"]
+    assert measured["peak_active_params"] <= measured["peak_including_all_keys"] <= report["total_params"]
+    trace = model.eval()(x, record_trace=True, update_stats=False)["trace"]["unit_tensor"]
+    counts = [trace[:, b, t].unique().numel() for b in range(2) for t in range(6)]
+    assert measured["mean_unique_units"] == sum(counts) / len(counts)
+    assert measured["peak_unique_units"] == max(counts)
+    assert measured["routing_scores_per_token_per_step"] == cfg.n_seq_ops + cfg.init_pages * cfg.page_size
+    model.unit_pool.grow_page()
+    grown = measured_active_params(model, x)
+    assert grown["routing_dot_flops_per_token_per_step"] > measured["routing_dot_flops_per_token_per_step"]

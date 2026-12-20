@@ -1,25 +1,15 @@
-# Adhara-SRG Architecture Overview (v3.0)
+# Adhara-SRG architecture
 
-> Bilingual overview: [README.md](README.md) | [README_ZH.md](README_ZH.md) | [CONTRIBUTING.md](CONTRIBUTING.md)
+[English](README.md) · [中文](README_ZH.md) · [Contributing](CONTRIBUTING.md)
 
-## 1. Replacing the Rigid Transformer Stack
+## 1. Execution and state
 
-Traditional Transformers and layered MoEs lock computation into a fixed stack (`Layer 0 -> ... -> Layer L-1`) with per-layer isolated KV caches, static parameter capacity, and cold-start growth. **`Adhara-SRG` (Self-Routing Graph, v3.0)** eliminates the layer stack altogether and executes token representations through one unified spherical self-routing compute graph.
+[AdharaSRG](adhara_core/model.py) reuses the same sequence operators and paged compute units over multiple routing steps. A token carries a hidden vector and a normalized routing vector. Every step selects sequence operators, then compute units. The selected units emit residual content updates and routing transitions. Both paths influence the next step.
 
-### Module & File Map
-
-| Component | File | Role |
-| --- | --- | --- |
-| `SRGConfig` | [adhara_core/config.py](adhara_core/config.py) | Presets (`tiny`, `small`, `verify_0.1b`, `scale_10b`), special tokens (`0..7`), exact per-unit/per-page parameter accounting |
-| `SequenceOpPool` | [adhara_core/sequence_ops.py](adhara_core/sequence_ops.py) | Layerless `LatentAttnOp` (3D M-RoPE causal attention + QK-Norm + sparse-query fast path) and `DeltaRecurrentOp` (chunkwise WY Gated DeltaNet) sharing one per-step `SharedLatentKV` bus |
-| `PagedUnitPool` & `UnitPage` | [adhara_core/unit_pool.py](adhara_core/unit_pool.py) | Contiguous paged units, state-transition routing (`E_i`), O(1) GPU-vectorized `Paired Exclusion` + coupled `Revisit Damping`, Dual-State Guaranteed Read Quota (`top_k_writable`), 1/2-bucket Token-Sorted Grouped-BMM, `Subspace Split Expansion (SSE)`, `Page INT8 Freeze` |
-| `AdharaSRG` & `OnlineSlotWriteHead` | [adhara_core/model.py](adhara_core/model.py) | Layerless dynamic step loop (`1/sqrt(n_steps_active)` scaling), `ResidualCore`, checkpoint-safe deferred `_pending_ckpt_stats`, user-only end-conditioned multi-slot Delta writer (background sink `m=0`), portable pure-weight checkpoint I/O (`adhara_srg_v3`) |
-| `OfflineUpdater` & `UpdateReport` | [adhara_core/updater.py](adhara_core/updater.py) | Guarded offline parameter updates: batched `_sequence_loss`, answer-span per-unit `steer_direction`, promote-before-sparse-tuning, muted remaining writable slots, adaptive 2/3 majority-seat SSE, exact per-unit zero-gradient masks, early stopping, atomic `RetentionGuard` rollback |
-| `train_with_expansion` | [adhara_core/trainer.py](adhara_core/trainer.py) | Progressive SSE pretraining, `sync_optimizer_after_expansion` (moment-preserving AdamW rebuild), `randomized_steps` depth training, differentiable `train_episodic_correction_meta` |
-| `audit` & `baselines` | [adhara_core/audit.py](adhara_core/audit.py), [adhara_core/baselines.py](adhara_core/baselines.py) | `anatomy_report`, `transition_ablation_report` (`E_i -> 0`), `topology_report`, `cold_subprocess_eval`, matched `BaselineDenseTransformer` & `BaselineLayeredMoE` |
-| Tokenizer & Runtime | [adhara_core/tokenizer.py](adhara_core/tokenizer.py), [adhara_core/serve.py](adhara_core/serve.py) | Scratch `ByteBPETokenizer` (lossless UTF-8 fallback, zero regex), history-free CLI/FastAPI `SRGRuntime` |
-
----
+- [SequenceOpPool](adhara_core/sequence_ops.py) shares a latent KV projection within a routing step. Causal attention uses M-RoPE. Gated DeltaNet uses a recurrent state and short convolution. Packed documents use `<BOS>` boundaries. Decode retains per-step attention and recurrent states within one generation.
+- [PagedUnitPool](adhara_core/unit_pool.py) uses normalized SwiGLU activations. It gathers selected weights by page and groups tokens by unit. Each unit contains a routing key, `U/G` inputs, a content matrix `V` and a routing matrix `E`. Paired units compete for a seat until their keys diverge. The output gate normalizes over the chosen units.
+- [Audit](adhara_core/audit.py) records selected operator and unit IDs. `ablate_transitions=True` disables both unit and sequence transitions. The reported change rate compares ranked positions and can include reordering.
+- [Runtime](adhara_core/serve.py) accepts one user message. The write head sees user tokens only. A permitted candidate updates `k_in`, `V` and `E` after generation. The request cannot enable writes on an untrained runtime. The CLI operator can set `--force-online-write`. Training metadata defaults to false for older checkpoints.
 
 ## 2. Layerless Execution Graph
 
@@ -34,7 +24,7 @@ flowchart TD
         KV --> SOP["SequenceOpPool (Top-K_seq over LatentAttnOp + DeltaRecurrentOp)"]
         SOP --> UNORM["unit_in_norm(x^(s) + dx_seq / sqrt(S_active))"]
         UNORM --> POOL["PagedUnitPool.forward_step()"]
-        POOL --> PE["O(1) GPU Paired Exclusion + Coupled Revisit Damping"]
+        POOL --> PE["Vectorized Paired Exclusion + Coupled Revisit Damping"]
         PE --> QUOTA["Dual-State Quota: top_k_locked + top_k_writable"]
         QUOTA --> BMM["Bucketed Token-Sorted Grouped-BMM (1 weight fetch / active unit)"]
         BMM --> SUM["x^(s+1) = x^(s) + (dx_seq + dx_pool)/sqrt(S_active) + dx_res"]
@@ -44,131 +34,114 @@ flowchart TD
         RUPD --> LOOP
     end
 
-    SUM --> HALT["Optional Adaptive Halt, final_norm + LM Head Logits"]
+    SUM --> HALT["final_norm + LM Head Logits"]
 
     subgraph CONTINUAL["Unified Dual-State Continual Learning & Capacity Growth"]
         USER["User-Only Turn (Replies Excluded)"] --> WH["OnlineSlotWriteHead (End-Conditioned + Sink Slot m=0)"]
-        WH --> WSLOT["Delta Write on Writable Slots (V_i, E_i, k_i)"]
+        WH --> WSLOT["Authorized Delta Write on Writable Slots (V_i, E_i, k_i)"]
         WSLOT -.->|"Shares Same Pool"| POOL
-        WSLOT --> UPD["OfflineUpdater.update() (Promote-First + Mute Writable + 2/3 Majority SSE)"]
-        UPD --> GUARD["Atomic RetentionGuard (Bit-Exact Rollback on Regression)"]
+        LABELS["Explicit correction pairs"] --> UPD["OfflineUpdater.update() (Promotion + targeted SSE + masked optimization)"]
+        UPD --> GUARD["Atomic RetentionGuard (Muted and live checks)"]
         TRAIN["train_with_expansion (grow_page + sync_optimizer_after_expansion)"] --> SSE["UnitPage SSE Growth / freeze_page_int8()"]
-        GUARD --> SSE
+        GUARD -->|"Accepted edits"| POOL
         SSE -.->|"Appends / Freezes Pages"| POOL
     end
 ```
 
----
+## 3. Training and update contracts
 
-## 3. Core Engineering & Algorithmic Mechanisms (v3.0)
+### 3.1 Depth and checkpoint statistics
 
-### 3.1 `verify_0.1b` Reference Architecture ([adhara_core/config.py](adhara_core/config.py))
+`verify_0.1b` uses width 512, routing and latent widths 64, 16 steps, six attention operators, two recurrent operators, one sequence choice and 32 compute seats including two writable seats per step. `--randomized-steps` varies training depth. `steps_override` changes the requested inference budget. Optional `adaptive_halt` is confined to uncached evaluation. Normal generation uses the step budget.
 
-`SRGConfig.from_preset("verify_0.1b")` defines the primary public verification scale:
+Each non-reentrant checkpoint segment binds its own first-entry flag. Only the original forward queues detached pre-selection routes and IDs. Backward recomputation reads unchanged routing biases. `train_with_expansion` flushes after each backward, before the optimizer step. For direct calls, flush after backward or let the next forward drain the queue. The buffers are `usage_ema`, `balance_bias`, `variance_ema` and `variance_axis`. Inline and deferred paths each account for one observation per step. Deferred updates can produce different within-forward routes.
 
-- **Dimensions**: `vocab_size=32768` (weight-tied), `d_model=512`, `d_routing=64`, `d_kv_latent=64`, `unit_rank=32`, `residual_ff_dim=192`, `max_seq_len=2048`.
-- **Dynamic Routing Depth**: `n_steps=16` (`max_steps=24`, `checkpoint_steps_per_segment=4`).
-- **Autonomous `SequenceOpPool`**: `6 LatentAttnOp + 2 DeltaRecurrentOp` (`attn_heads=8`, `delta_heads=8`, `delta_chunk_size=64`, `delta_conv_kernel=4`, `top_k_seq_ops=1`), sharing one `d_kv_latent=64` bus per step so every attention operator observes full prior context without multiplying KV cache size. `LatentAttnOp` also uses a sparse-query fast path whenever `0 < max_active_tokens <= seq_len // 2`.
-- **Unified `PagedUnitPool`**: `page_size=512` (`51,264` params/unit, `26.25M` params/page), `top_k_units=32`, `top_k_writable=2`, `writable_slots=128`.
-- **Exact Constant-Active Capacity Scaling**:
-  - `3 pages` (`1,536` units): **`102.58M`** (`102,584,514`) total / **`50.09M`** (`50,090,178`) active unique (`57.05M` active compute).
-  - `4 pages` (`2,048` units): **`128.83M`** (`128,831,682`) total / **`50.09M`** active unique.
-  - `11 pages` (`5,632` units): **`312.56M`** (`312,561,858`) total / **`50.09M`** active unique (**`+0` active parameters**).
+### 3.2 Supervised writer training
 
-### 3.2 High-Efficiency `PagedUnitPool` Execution ([adhara_core/unit_pool.py](adhara_core/unit_pool.py))
+`scripts/train_srg.py --stage all` runs language pretraining and `train_episodic_correction_meta`. `--stage pretrain` skips the latter. `--stage meta --model-dir PATH` loads an existing portable checkpoint. Explicit `--meta-file` rows contain `teach`, `query`, `answer` and optional `distractor` and `should_write`. A teaching turn produces a differentiable slot overlay. The answer loss is computed on a separate prompt without history. A negative episode penalizes the write gates. Training updates all trainable parameters and sets `online_write_trained` only after supervised writer gradients. `model.pt` carries this flag. The in-memory update path and the writer training path are tested separately.
 
-1. **Bucketed Token-Sorted Grouped-BMM**:
-   - *Why it exists*: Naive per-assignment weight gathering creates `(N_tok * K, r, d)` duplicated weight copies inside PyTorch autograd saved tensors, triggering ~40–60× VRAM blow-up and OOM on 12 GB GPUs.
-   - *How it works*: Inside `PagedUnitPool.forward_step()`, token assignments landing on each `UnitPage` are counted (`torch.bincount`) and sorted by local unit ID (`torch.argsort`), then split into 1 or 2 adaptive cardinality buckets (`(1, max_cnt)` if `max_cnt <= 48`, else `(1, 32)` and `(33, max_cnt)`). Each unique active unit's `(U, G, V, E)` tensors are fetched **at most once** per page (`page.fetch_weights`), executed via `torch.bmm`, and accumulated back via `index_add_`. This brings 3-page `102.58M` BF16 training down to `4.20 GB` peak VRAM (`bs=2`, `seq_len=512`).
-2. **Vectorized O(1) GPU `Paired Exclusion` + Coupled `Revisit Damping`**:
-   - Eliminates Python `.item()` loops over split twin pairs in `forward_step()`. All active twin checks (`cos_pairs > pair_cos_threshold`), coupled revisit damping (`max(u_a, u_b)`), deterministic exclusion masking (only the closer twin enters Top-K; lower global ID breaks ties), and post-divergence auto-unbinding (`paired_global_id -> -1` when `not torch.is_grad_enabled()`) run in O(1) vectorized GPU tensor operations regardless of page count.
-3. **Dual-State Guaranteed Read Quota (`top_k_writable`)**:
-   - Inside `PagedUnitPool.forward_step()`, the fixed `k_eff` Top-K budget is partitioned into `k_w = min(top_k_writable, n_writable_act, max(0, k_eff - 1))` writable seats and `k_l = min(k_eff - k_w, n_locked_act)` locked seats, running separate `torch.topk` calls and concatenating `[top_l, top_w]`. Online writable-slot memories therefore stay reachable even after locked foundation capacity grows from 3 to 11+ pages, with zero increase in active compute.
+### 3.3 Bounded growth and activation accounting
 
-### 3.3 Training Stability, Depth Extrapolation & Optimizer Continuity ([adhara_core/model.py](adhara_core/model.py), [adhara_core/trainer.py](adhara_core/trainer.py))
+Each page holds `page_size` contiguous units. A split copies trained matrices and perturbs the two keys along an orthogonal variance axis or the mean of the input routes that selected the parent on answer tokens. A requested split count is a ceiling. Already paired units cannot split again until detached. Training preserves AdamW state for surviving parameters across page additions or INT8 freezing.
 
-1. **Checkpoint-Safe Deferred `balance_bias` Updates (`_pending_ckpt_stats`)**:
-   - Under `gradient_checkpointing=True` (`use_reentrant=False`, `checkpoint_steps_per_segment=4`), in-place router buffer updates during a checkpointed segment would alter Top-K routing between the initial forward pass and backward recomputation. `AdharaSRG` disables inline stat updates inside `_seg_fn`, queues detached `(routing_state, op_ids, unit_ids)` only on the initial no-grad pass (`_pending_ckpt_stats`), and flushes both `SequenceOpPool.apply_balance_update()` and `PagedUnitPool._update_balance_and_variance_axes()` at the start of the next non-inference `forward()` call via `_flush_pending_ckpt_stats()`.
-2. **Dynamic `1/sqrt(n_steps_active)` Residual Scaling + `randomized_steps` Training**:
-   - `AdharaSRG._run_step()` scales sequence/unit deltas by `1 / sqrt(n_steps_active)` and rescales `ResidualCore` by `sqrt(config.n_steps / n_steps_active)` so all residual branches share a unified `1 / sqrt(n_steps_active)` variance scale at any active depth.
-   - `ExpansionTrainConfig.randomized_steps=True` (CLI `--randomized-steps` in [scripts/train_srg.py](scripts/train_srg.py)) samples `steps_override` per step uniformly in `[max(2, min_train_steps or n_steps - 2), min(max_steps, max_train_steps or n_steps + 2)]`, keeping the graph calibrated for test-time depth extrapolation and adaptive halting.
-3. **Momentum-Preserving SSE Expansion (`sync_optimizer_after_expansion`)**:
-   - After `grow_page()` appends a new `UnitPage` or `freeze_page_int8()` releases an old page's float weights, `sync_optimizer_after_expansion()` rebuilds AdamW parameter groups while cloning and restoring existing AdamW state (`exp_avg`, `exp_avg_sq`, `step`) by parameter identity `id(p)` for all surviving trainable parameters. Newly appended page parameters initialize fresh moments without wiping optimizer state across the rest of the model.
+Growth, directed splits and replenishment share a bounded allocator. It reuses free rows on unfrozen pages, appends up to `max_pages` and can recycle low-usage locked rows at capacity. Shortages produce a warning and partial allocation. Promotion reserves replacements first so a full pool cannot accidentally exhaust its writable quota. Loading a checkpoint outside its configured page bounds fails.
 
-### 3.4 `OfflineUpdater` v3.0 Upgrades ([adhara_core/updater.py](adhara_core/updater.py))
+For the reference vocabulary, three pages allocate about 102.58M parameters and eleven pages about 312.56M. The nominal dispatch upper bound is 50.09M in both layouts. The larger `scale_10b` preset projects 11.01B to 17.15B. These estimates depend on vocabulary and depth.
 
-To permanently integrate single-turn user corrections into locked foundation units without old-error resurfacing or forgetting, `OfflineUpdater.update()` executes:
+`parameter_report` reports allocated parameters, `active_unique_params` tagged `configured_upper_bound` and a nominal `active_compute_params` estimate. `measured_active_params(model, input_ids)` instead takes the union of visited unit and sequence IDs **per token across steps**, adds shared weights once, and reports mean and peak. A tied output matrix is counted once. Untied embeddings contribute the accessed row and the output matrix. Writer and halt heads are excluded from normal decode. Full-key totals add the routing keys outside the visited unit set. Dot-product scoring costs approximately `2 × d_routing × (allocated slots + sequence operator count)` FLOPs per token per step. Damping, masking, Top-K, padding and device traffic add further costs.
 
-1. **Batched `_sequence_loss`**: Pads all `(prompt_ids, answer_ids)` pairs into one `(B, max_in)` batch masking prompt and `<PAD>` positions to `-100`, accelerating both sparse tuning and `RetentionGuard` evaluation.
-2. **Per-Unit Answer-Trajectory `steer_direction`**: `_locate_active_units_and_divergence()` restricts hit counting and routing accumulation to the answer-generation span (`ans_pos = max(0, len(prompt_ids) - 1)` onward), building a per-unit normalized steering vector `dict[int, Tensor]` so each SSE child splits deterministically toward the exact routing trajectory where its parent fired on the corrected answer.
-3. **Promote-Before-Sparse-Tuning**: Calls `promote_slots()` (locking touched writable slots in place and replenishing fresh writable slots) *before* sparse optimization so promoted units compete directly inside the locked pool during tuning, eliminating post-promotion Top-K shift.
-4. **Remaining Writable Slots Muted During Offline Update**: Temporarily zeroes `V` and `E` of all remaining writable slots during sparse tuning and post-update evaluation (restored afterward), forcing promoted and SSE-split locked units to carry the corrected behavior independently—preventing old-error resurfacing when writable slots are cleared or cold-reloaded.
-5. **Adaptive 2/3 Majority-Seat SSE (`split_top_locked=None`)**: Splits `n_to_split = max(4, (2 * top_k + 2) // 3)` top conflicting locked units (with parent lock increment `+0.5` and `child_bias_boost = 0.25`), giving newly specialized children a routing majority over entrenched prior units while keeping frozen parents intact for untouched neighbors.
-6. **Per-Unit Zero-Gradient Masking, Early Stopping & Atomic `RetentionGuard`**: Registers exact 1D gradient-mask hooks (`0.0` drift on every non-target unit), optimizes `loss_corr + retention_weight * loss_ret` (`lr=1e-2`, `steps=90` default) with `target_correction_loss=0.05` early stopping, and performs bit-exact full-snapshot rollback (`_restore_full_snapshot`, including page count and INT8 freeze states) if holdout retention degrades beyond `max_retention_degradation=0.08` or produces non-finite loss, returning an `UpdateReport`.
+### 3.4 Guarded offline edits
 
----
+Call the updater on an isolated model instance. Validation pairs never contribute gradients. Legacy `retention_pairs` aliases `retention_val_pairs`. Supplying both aliases or reusing training prompts for validation raises an error. The caller must also separate semantically equivalent examples when measuring generalization.
 
-## 4. Verified RTX 3080 Ti 12 GB Measurements
+```python
+from adhara_core import OfflineUpdater
 
-All numbers in this section are real hardware measurements on a single NVIDIA RTX 3080 Ti (12 GB VRAM). Planned scaling targets are kept strictly separate in Section 5.
+result = OfflineUpdater(min_correction_improvement=0.0, max_retention_degradation=0.08).update(
+    model, correction_pairs,
+    retention_train_pairs=protection,
+    retention_val_pairs=holdout,
+)
+```
+
+1. Capture the full snapshot before any evaluation. Measure live baseline losses. Identify candidate units from actual answer-span routing steps.
+2. Promote writable rows, reserve replacements and mute remaining writable outputs. Split eligible parents. Restrict AdamW gradients to editable rows. Only the correction set and optional protection set enter the optimization loss.
+3. Finish optional recycling before evaluation. Check the muted pool, restore writable rows and check again. Both correction losses must beat the live baseline by **more than** the minimum improvement. Both validation losses must stay within the degradation limit. Omitting validation disables that protection.
+4. Reject non-finite evaluations, insufficient improvement or retention regressions. Rejection restores the snapshot, including pages and routing buffers. Exceptions also restore the model and propagate. Hooks, gradient flags and training modes are cleaned up. `UpdateReport.post_*` describes the evaluated live candidate even when rejected. `muted_*` describes the muted candidate.
+
+## 4. Earlier RTX 3080 Ti measurements
+
+These tables preserve historical experiments reported before the current changes. The active columns are configuration estimates. The newer benchmark uses explicit held-out partitions and reports observed routes.
 
 ### 4.1 `verify_0.1b` Scaling, Peak VRAM & Throughput (`seq_len=512`, BF16, `grad_ckpt=True`)
 
 Default `SRGConfig.from_preset("verify_0.1b")`: `d_model=512`, `n_steps=16`, `top_k_units=32`, `top_k_writable=2`, `6 LatentAttnOp + 2 DeltaRecurrentOp`.
 
-| Configuration | Total Params | Active Unique / Token | Batch Size | Train Throughput | Peak VRAM | Decode Latency |
+| Configuration | Total Params | Nominal active bound | Batch Size | Train Throughput | Peak VRAM | Decode Latency |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `Adhara-SRG` (3 pages, all trainable) | `102.58M` | `50.09M` | `2` | `326.2 tok/s` | `4,202.5 MB` | `252.5 ms/tok` |
 | `Adhara-SRG` (3 pages, all trainable) | `102.58M` | `50.09M` | `4` | `583.4 tok/s` | `5,847.4 MB` | `245.5 ms/tok` |
-| `Adhara-SRG` (11 pages, all trainable) | `312.56M` | `50.09M` (`+0`) | `2` | `237.5 tok/s` | `9,436.7 MB` | `449.8 ms/tok` |
-| `Adhara-SRG` (11 pages, 8 INT8-frozen) | `312.56M` | `50.09M` (`+0`) | `4` | `474.2 tok/s` | `10,405.5 MB` | `485.4 ms/tok` |
-| Matched `Dense_52M` baseline | `52.11M` | `52.11M` | `2` | `18,642.2 tok/s` | `1,919 MB` | — |
-| Matched `LayeredMoE_104M` baseline | `101.46M` | — | `2` | `4,905.8 tok/s` | `3,518 MB` | — |
+| `Adhara-SRG` (11 pages, all trainable) | `312.56M` | `50.09M` | `2` | `237.5 tok/s` | `9,436.7 MB` | `449.8 ms/tok` |
+| `Adhara-SRG` (11 pages, 8 INT8-frozen) | `312.56M` | `50.09M` | `4` | `474.2 tok/s` | `10,405.5 MB` | `485.4 ms/tok` |
+| `Dense_52M` baseline | `52.11M` | `52.11M` | `2` | `18,642.2 tok/s` | `1,919 MB` | — |
+| `LayeredMoE_104M` baseline | `101.46M` | — | `2` | `4,905.8 tok/s` | `3,518 MB` | — |
 
-### 4.2 Real Held-Out WikiText-103 4-Arm Benchmark
+### 4.2 Earlier Held-Out WikiText-103 4-Arm Benchmark
 
 Shared scratch `ByteBPE v2` (`V=4096`), `1,228,800` training tokens, `d_model=256`, 8 steps/layers, 600 steps:
 
-| Model Arm | Total / Active Params | Held-Out Val PPL (CE) | Throughput | Causal & SSE Diagnostics |
+| Model Arm | Total / nominal active params | Held-Out Val PPL (CE) | Throughput | Causal & SSE Diagnostics |
 | --- | --- | ---: | ---: | --- |
 | `Dense_Transformer` | `7.48M` / `7.48M` | `130.12` (`4.8685`) | `48,948 tok/s` | Fixed 8-layer dense baseline |
 | `Layered_MoE` | `17.50M` / `~6.8M` | `133.64` (`4.8952`) | `11,889 tok/s` | Fixed 8-layer stateless router |
-| `Adhara-SRG` (3 pages static) | `17.66M` / `5.10M` | **`86.18`** (`4.4565`) | `2,500 tok/s` | `E_i -> 0` flips **`74.5%`** routes; PPL `86.18 -> 91.68` (`+5.50`) |
-| `Adhara-SRG` (`2 -> 4` pages live SSE)* | `12.6M -> 22.69M` / `5.10M` fixed | **`90.44`** (`4.5046`) | `2,409 tok/s` | Instant SSE shifts **`-0.054`** (step 200, 256 splits) & **`+0.030`** (step 400, 224 splits); `E_i -> 0` flips `79.25%` (`90.44 -> 94.69`) |
+| `Adhara-SRG` (3 pages static) | `17.66M` / `5.10M` | **`86.18`** (`4.4565`) | `2,500 tok/s` | Transitions off flips **`74.5%`** routes; PPL `86.18 -> 91.68` (`+5.50`) |
+| `Adhara-SRG` (`2 -> 4` pages live SSE)* | `12.6M -> 22.69M` / `5.10M` | **`90.44`** (`4.5046`) | `2,409 tok/s` | Instant SSE shifts **`-0.054`** (step 200, 256 splits) & **`+0.030`** (step 400, 224 splits); Transitions off flips `79.25%` (`90.44 -> 94.69`) |
 
-*\*The `2 -> 4` page live SSE run (`90.44` vs `86.18`) was measured prior to introducing `sync_optimizer_after_expansion` in commit `f827885`.*
+The earlier live-growth run predates optimizer-state preservation. The original hyperparameters were only partially recorded. The current `small` benchmark reconstructs the 17.66M budget using width 256, eight steps, four attention operators, two recurrent operators, a 96-wide shared feed-forward branch and 32 writable slots. Exact historical scores have not been independently reproduced.
 
-### 4.3 Strict 5-Edit Scope-2 Continual Correction (Cold Subprocess Reload, Writable Slots Zeroed)
+### 4.3 Earlier five-edit experiment
 
-Sequential 5 rule corrections (`2.64M -> 4.57M` total, **`1.80M` active fixed / `+0`**), all remaining writable slots zeroed before export, evaluated in a fresh isolated cold Python subprocess with zero dialogue history:
+The earlier two-answer regression test supplies both edited answers. Its purpose is supervised persistence. The original five-edit runner is unavailable in this revision, so its multi-hop supervision cannot be independently checked. These figures are excluded from the blind baseline.
 
-| Version | Untouched 5 Families (Zero Forgetting) | Edited Direct | Edited Multi-Hop | Edited Unseen Paraphrase | Old-Error Resurfacing | Notes |
+| Version | Untouched families | Edited Direct | Edited Multi-Hop | Edited Unseen Paraphrase | Old-Error Resurfacing | Notes |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | Baseline (`7a0df4d` v1) | **`15/15`** (100%: `5/5`, `5/5`, `5/5`) | `2/5` (40%) | `2/5` (40%) | `0/5` (0%) | `6/15` (40%) | Fixed `split_top_locked=4`, `lr=4e-3`, `steps=16`, unbatched `_sequence_loss`, no `child_bias_boost`; motivated `f827885` upgrades |
 | Upgraded (`f827885` v2) | **`15/15`** (100%: `5/5`, `5/5`, `5/5`) | **`5/5`** (100%) | **`5/5`** (100%) | **`3/5`** (60%) | **`0/15`** (0%) | Completed in `379.6s`; all 5 edits accepted (`ret_delta <= 0.0181`); adaptive 2/3 majority-seat SSE (`split_top_locked=None`), `child_bias_boost=0.25`, batched `_sequence_loss`, `lr=1e-2` / `steps=90` + `target_correction_loss=0.05` early stopping |
 
----
-
-## 5. Planned Scaling Targets & Current Engineering Boundaries
-
-The following items are **planned engineering targets**, not yet measured on hardware:
-
-- **Cluster Scaling Preset (`scale_10b` in [adhara_core/config.py](adhara_core/config.py))**: `d_model=2560`, `n_steps=24`, `top_k_units=64`, `6 LatentAttnOp + 10 DeltaRecurrentOp`, `page_size=1024`. Analytical parameter budget grows from `11.01B` (10 pages) to `17.15B` (16 pages) at constant `2.31B` active unique parameters per token (`3.16B` active compute, `1.024B`/page).
-- **Custom Kernel Acceleration**: Pure-PyTorch grouped-BMM currently runs ~4.8× slower than `Layered_MoE` at `d=256` (and ~15× slower at `verify_0.1b` `bs=2`). Closing this gap requires fused Triton / CUDA grouped-GEMM and routing kernels.
-- **Large-Scale Pretraining**: Public multi-billion-token fluent checkpoints have not yet been trained; broader single-turn unseen-paraphrase generalization (`3/5` on the tiny 2.64M Scope-2 model) requires a larger pretrained semantic backbone.
-
----
-
-## 6. Strict Verification Firewalls & Audit Commands
-
-- **Zero External LLM / Tokenizer Libraries**: AST-checked in [tests/test_srg_core.py](tests/test_srg_core.py).
-- **Zero First-Party Regular Expressions**: Enforced repo-wide across Python, JS, HTML, Shell, and YAML in [tests/test_source_policy.py](tests/test_source_policy.py).
-- **Zero Layered Reskin Keys**: `anatomy_report()` ([adhara_core/audit.py](adhara_core/audit.py)) rejects any `layers.`, `blocks.`, `.mlp.`, `.moe.gate`, or `transformer.h.` state-dict keys.
-- **Portable Pure-Weight Reload**: `save_checkpoint()` exports strictly `model.pt`, `config.json`, and `tokenizer.json` (`format="adhara_srg_v3"`), verified via `cold_subprocess_eval()` with zero dialogue history.
+## 5. Reproduction
 
 ```bash
-python -B -m pytest -q tests
-python scripts/verify_audit.py --preset verify_0.1b
-python scripts/bench_three_arm.py --steps 40
-bash scripts/run_0.1b_to_0.3b.sh /path/to/corpus /path/to/out_dir
+python -m pip install -r requirements-dev.txt
+python -B -m pytest -q -p no:cacheprovider tests
+python scripts/verify_audit.py --preset tiny
+python scripts/bench_transfer.py --mode single-edit --seed 42
+python scripts/bench_transfer.py --mode multi-edit --seed 42
+python -m pip install pyarrow
+python scripts/bench_three_arm.py --train-parquet wikitext-103-raw-v1/train-00000-of-00002.parquet wikitext-103-raw-v1/train-00001-of-00002.parquet --val-parquet wikitext-103-raw-v1/validation-00000-of-00001.parquet --preset small --steps 600 --batch-size 8 --seq-len 256 --lr 0.0005 --seed 42 --include-sse-growth --output work/wiki103.json
 ```
+
+`bench_transfer.py` fits the tokenizer and language model only on two types of atomic premises. Each supervised update receives exactly one changed rule. The online writer is unused. Separate pre-edit and post-edit copies have all writable parameter rows cleared. Cold processes load only the portable checkpoint and questions. A score of zero for a previously unsolved control does not measure forgetting. The retention denominator includes only controls originally answered correctly. The first seed-42 five-edit run yielded 3/5 direct, 0/5 inference and 0/5 paraphrase hits with 1/5 previously correct controls preserved. See the [experiment notes](README.md) for the single-edit result and limits.
+
+`bench_three_arm.py` trains BPE on at most the first 100,000 nonempty training rows by default. Each nonempty line or Parquet row is a document. The four arms share a seed, sampled training windows and non-overlapping validation windows. Validation masks padding and cross-document targets. CE is weighted by valid targets and PPL is its exponential. The static and growth layouts use separate initializations. The growth arm attempts SSE at one and two thirds of training. Reported PPL shifts at expansion are from a fixed training probe. The full held-out comparison uses all validation batches unless `--val-batches` is set.
+
+The benchmark separates wall-clock training time, expansion time and a final forward/backward FLOP probe using `FlopCounterMode`. Only supported operators contribute to that shape-based count. A CPU check with 100 source rows per split, three steps, batch size 2, sequence length 64 and two validation batches exercised the four arms and both expansions. This checks execution and measurement, leaving the full WikiText run open.

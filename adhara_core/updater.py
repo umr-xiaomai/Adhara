@@ -14,6 +14,8 @@ Operates strictly inside Adhara-SRG's single unified PagedUnitPool:
 
 from __future__ import annotations
 
+import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,6 +25,8 @@ import torch.nn.functional as F
 from .config import PAD_ID
 from .model import AdharaSRG
 from .unit_pool import UnitPage
+
+Pairs = list[tuple[list[int], list[int]]]
 
 
 @dataclass
@@ -40,6 +44,8 @@ class UpdateReport:
     recycled_units: int
     num_pages_after: int
     divergence_kl: float
+    muted_correction_loss: float | None = None
+    muted_retention_loss: float | None = None
 
 
 def _sequence_loss(
@@ -84,10 +90,10 @@ def _eval_sequence_loss(
 ) -> float:
     was_training = model.training
     model.eval()
-    val = float(_sequence_loss(model, pairs, device).item())
-    if was_training:
-        model.train()
-    return val
+    try:
+        return float(_sequence_loss(model, pairs, device).item())
+    finally:
+        model.train(was_training)
 
 
 class OfflineUpdater:
@@ -101,6 +107,7 @@ class OfflineUpdater:
         target_correction_loss: float = 0.05,
         retention_weight: float = 0.5,
         max_retention_degradation: float = 0.08,
+        min_correction_improvement: float = 0.0,
         split_top_locked: int | None = None,
         child_bias_boost: float = 0.25,
         enable_recycling: bool = False,
@@ -110,6 +117,11 @@ class OfflineUpdater:
         self.target_correction_loss = float(target_correction_loss)
         self.retention_weight = float(retention_weight)
         self.max_retention_degradation = float(max_retention_degradation)
+        self.min_correction_improvement = float(min_correction_improvement)
+        if not math.isfinite(self.min_correction_improvement) or self.min_correction_improvement < 0:
+            raise ValueError("min_correction_improvement must be finite and nonnegative")
+        if not math.isfinite(self.max_retention_degradation):
+            raise ValueError("max_retention_degradation must be finite")
         self.split_top_locked = None if split_top_locked is None else max(0, int(split_top_locked))
         self.child_bias_boost = float(child_bias_boost)
         self.enable_recycling = bool(enable_recycling)
@@ -147,7 +159,9 @@ class OfflineUpdater:
                 page.freeze_page_int8()
             elif not is_frozen and page.is_int8_frozen:
                 page.unfreeze_page(dtype=dtype)
-        model.load_state_dict({k: v.to(device=device) for k, v in snap["state_dict"].items()}, strict=True)
+        # load_state_dict copies into resident tensors without a second full
+        # device-side copy of the snapshot during an out-of-memory rollback.
+        model.load_state_dict(snap["state_dict"], strict=True)
 
     @torch.no_grad()
     def _locate_active_units_and_divergence(
@@ -175,11 +189,11 @@ class OfflineUpdater:
             cur_logits_list.append(out["logits"][:, ans_pos, :].float())
 
             # Focus hit counting & per-unit steering on the answer-generation token span
-            r_span = out["routing_state"][0, ans_pos:, :].detach().cpu().float()  # (T_ans, d_r)
+            r_span = out["trace"]["route_tensor"][:, 0, ans_pos:, :].float()
             unit_span = out["trace"]["unit_tensor"][:, 0, ans_pos:, :]  # (S, T_ans, K)
             for s_idx in range(unit_span.shape[0]):
                 for t_idx in range(unit_span.shape[1]):
-                    rv = r_span[t_idx]
+                    rv = r_span[s_idx, t_idx]
                     for uid in unit_span[s_idx, t_idx].tolist():
                         if 0 <= uid < total_slots:
                             hit_counts[uid] += 1
@@ -227,213 +241,188 @@ class OfflineUpdater:
             model.train()
         return [g for _, g in writable_hits], [g for _, g in locked_hits], divergence_kl, per_unit_steer
 
+    def _optimize(
+        self, model: AdharaSRG, editable_ids: list[int], corrections: Pairs,
+        protection: Pairs, device: torch.device,
+    ) -> None:
+        """Limit each parameter's gradient to the selected rows, even on failure."""
+        if self.steps <= 0 or not editable_ids:
+            return
+        by_page: dict[int, list[int]] = {}
+        for gid in editable_ids:
+            p, i = divmod(gid, model.unit_pool.page_size)
+            by_page.setdefault(p, []).append(i)
+        hooks = []
+        params = []
+        try:
+            model.requires_grad_(False)
+            for p, rows in by_page.items():
+                page = model.unit_pool.pages[p]
+                if page.is_int8_frozen:
+                    continue
+                mask = torch.zeros_like(page.k_in[:, 0])
+                mask[rows] = 1.0
+                for name in ("k_in", "U", "G", "V", "E"):
+                    param = getattr(page, name)
+                    param.requires_grad_(True)
+                    params.append(param)
+                    view = mask.view(-1, *([1] * (param.ndim - 1)))
+                    hooks.append(param.register_hook(lambda grad, m=view: grad * m))
+            if not params:
+                return
+            model.train()
+            optimizer = torch.optim.AdamW(params, lr=self.lr, weight_decay=0.0)
+            for _ in range(self.steps):
+                optimizer.zero_grad(set_to_none=True)
+                loss_corr = _sequence_loss(model, corrections, device)
+                total = loss_corr
+                if protection and self.retention_weight > 0.0:
+                    total = total + self.retention_weight * _sequence_loss(model, protection, device)
+                if not torch.isfinite(total):
+                    raise FloatingPointError("non-finite update loss")
+                if not total.requires_grad:
+                    break
+                total.backward()
+                torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+                optimizer.step()
+                if self.target_correction_loss > 0 and loss_corr.item() <= self.target_correction_loss:
+                    break
+        finally:
+            for hook in hooks:
+                hook.remove()
+
     def update(
         self,
         model: AdharaSRG,
-        correction_pairs: list[tuple[list[int], list[int]]],
+        correction_pairs: Pairs,
         *,
-        retention_pairs: list[tuple[list[int], list[int]]] | None = None,
+        retention_train_pairs: Pairs | None = None,
+        retention_val_pairs: Pairs | None = None,
+        retention_pairs: Pairs | None = None,
         baseline_slot_snap: dict[int, dict[str, torch.Tensor]] | None = None,
         touched_slot_ids: list[int] | None = None,
         promote_slots: bool = True,
         replenish_slots: bool = True,
     ) -> UpdateReport:
-        """Run guarded offline parameter update with targeted SSE override and in-place slot promotion."""
-        device = model.tok_emb.weight.device
-        retention = list(retention_pairs or [])
-
-        pre_corr = _eval_sequence_loss(model, correction_pairs, device)
-        pre_ret = _eval_sequence_loss(model, retention, device) if retention else 0.0
-
+        """Edit one isolated model. The legacy retention_pairs alias is validation-only."""
+        if retention_pairs is not None and retention_val_pairs is not None:
+            raise ValueError("use only one of retention_pairs and retention_val_pairs")
+        validation = list(retention_val_pairs or retention_pairs or [])
+        protection = list(retention_train_pairs or [])
+        train_prompts = {tuple(q) for q, _ in correction_pairs + protection}
+        if any(tuple(q) in train_prompts for q, _ in validation):
+            raise ValueError("retention validation prompts must be disjoint from training")
+        if any(not q or not a for q, a in correction_pairs + protection + validation):
+            raise ValueError("empty prompt or answer in update pairs")
         if not correction_pairs:
             return UpdateReport(
-                accepted=True,
-                reason="no_correction_samples",
-                pre_correction_loss=pre_corr,
-                post_correction_loss=pre_corr,
-                pre_retention_loss=pre_ret,
-                post_retention_loss=pre_ret,
-                retention_delta=0.0,
-                split_children=[],
-                promoted_slots=[],
-                replenished_slots=[],
-                recycled_units=0,
-                num_pages_after=model.unit_pool.num_pages,
-                divergence_kl=0.0,
+                False, "no_correction_samples", 0.0, 0.0, 0.0, 0.0, 0.0,
+                [], [], [], 0, model.unit_pool.num_pages, 0.0,
             )
 
+        # Even an evaluation forward can detach diverged pairs or flush router stats.
+        pool = model.unit_pool
+        device = model.tok_emb.weight.device
+        modes = {m: m.training for m in model.modules()}
+        grad_state = {p: (p.requires_grad, p.grad) for p in model.parameters()}
+        pending = list(model._pending_ckpt_stats)
         full_snap = self._capture_full_snapshot(model)
-        detected_writable, conflicting_locked, div_kl, target_route = self._locate_active_units_and_divergence(
-            model,
-            correction_pairs,
-            baseline_slot_snap,
-            device,
-        )
-
-        target_writable = list(dict.fromkeys([*(touched_slot_ids or []), *detected_writable]))
-        if not target_writable:
-            all_w = model.unit_pool.writable_slot_ids().tolist()
-            target_writable = all_w[: min(4, len(all_w))]
-
-        # Promote target writable slots INTO the locked pool BEFORE sparse optimization so they
-        # compete directly against locked units during the update (eliminates post-promotion shift).
-        promo_info: dict[str, Any] = {"promoted": [], "replenished": []}
-        if promote_slots and target_writable:
-            promo_info = model.unit_pool.promote_slots(target_writable, replenish=replenish_slots)
-
-        # Temporarily mute remaining writable slots during the offline update so promoted & SSE
-        # locked units MUST solve the corrected tasks independently (zero resurfacing when cleared).
-        remaining_writable_snap = model.unit_pool.snapshot_writable_slots()
-        with torch.no_grad():
-            for w_gid in remaining_writable_snap:
-                wp_i, wl_i = divmod(w_gid, model.unit_pool.page_size)
-                w_pg = model.unit_pool.pages[wp_i]
-                if not w_pg.is_int8_frozen and w_pg.V is not None and w_pg.E is not None:
-                    w_pg.V.data[wl_i].zero_()
-                    w_pg.E.data[wl_i].zero_()
-
-        # Adaptive majority split coverage: split ~2/3 of active locked Top-K seats on the
-        # conflicting trajectory so newly spawned children hold majority vote over overfitted
-        # old memories while frozen parents continue protecting untouched neighboring knowledge.
-        n_to_split = (
-            max(4, (model.unit_pool.top_k * 2 + 2) // 3)
-            if self.split_top_locked is None
-            else int(self.split_top_locked)
-        )
-        split_children: list[int] = []
-        if n_to_split > 0 and conflicting_locked:
-            to_split = conflicting_locked[:n_to_split]
-            split_pairs = model.unit_pool.split_expand(
-                to_split,
-                target_writable=False,
-                increment_parent_lock=0.5,
-                steer_direction=target_route,
-            )
-            split_children = [child for _, child in split_pairs]
-            if self.child_bias_boost > 0.0 and split_children:
-                with torch.no_grad():
-                    for c_gid in split_children:
-                        cp, cl = divmod(c_gid, model.unit_pool.page_size)
-                        model.unit_pool.pages[cp].balance_bias[cl] += self.child_bias_boost
-
-        editable_ids = sorted(set(target_writable + split_children))
-
-        saved_req_grad = {name: p.requires_grad for name, p in model.named_parameters()}
-        for p in model.parameters():
-            p.requires_grad_(False)
-
-        page_to_locals: dict[int, list[int]] = {}
-        for gid in editable_ids:
-            p_idx, l_idx = divmod(gid, model.unit_pool.page_size)
-            page = model.unit_pool.pages[p_idx]
-            if not page.is_int8_frozen:
-                page_to_locals.setdefault(p_idx, []).append(l_idx)
-
-        hooks: list[Any] = []
-        opt_params: list[torch.nn.Parameter] = []
-        for p_idx, locals_list in page_to_locals.items():
-            page = model.unit_pool.pages[p_idx]
-            mask_1d = torch.zeros(page.page_size, device=device, dtype=torch.float32)
-            mask_1d[locals_list] = 1.0
-            for pname in ("k_in", "U", "G", "V", "E"):
-                param = getattr(page, pname, None)
-                if param is None:
-                    continue
-                param.requires_grad_(True)
-                opt_params.append(param)
-                shape = [page.page_size] + [1] * (param.dim() - 1)
-                m_view = mask_1d.view(*shape).to(dtype=param.dtype)
-
-                def _mask_hook(grad: torch.Tensor, _m: torch.Tensor = m_view) -> torch.Tensor:
-                    return grad * _m
-
-                hooks.append(param.register_hook(_mask_hook))
-
-        was_training = model.training
         try:
-            if opt_params and self.steps > 0:
-                model.train()
-                optimizer = torch.optim.AdamW(opt_params, lr=self.lr, weight_decay=0.0)
-                for _ in range(self.steps):
-                    optimizer.zero_grad(set_to_none=True)
-                    loss_corr = _sequence_loss(model, correction_pairs, device)
-                    if retention and self.retention_weight > 0.0:
-                        loss_ret = _sequence_loss(model, retention, device)
-                        total_loss = loss_corr + self.retention_weight * loss_ret
-                    else:
-                        total_loss = loss_corr
-                    if torch.isfinite(total_loss) and total_loss.requires_grad:
-                        total_loss.backward()
-                        torch.nn.utils.clip_grad_norm_(opt_params, 1.0)
-                        optimizer.step()
-                    if self.target_correction_loss > 0.0 and float(loss_corr.detach().item()) <= self.target_correction_loss:
-                        break
+            model.eval()
+            pre_corr = _eval_sequence_loss(model, correction_pairs, device)
+            pre_ret = _eval_sequence_loss(model, validation, device) if validation else 0.0
+            detected, locked, div_kl, direction = self._locate_active_units_and_divergence(
+                model, correction_pairs, baseline_slot_snap, device,
+            )
+            writable = set(pool.writable_slot_ids().tolist())
+            targets = list(dict.fromkeys(
+                gid for gid in [*(touched_slot_ids or []), *detected] if gid in writable
+            ))
+            promoted, replenished = [], []
+            if promote_slots and targets:
+                info = pool.promote_slots(targets, replenish=replenish_slots)
+                promoted, replenished = info["promoted"], info["replenished"]
+
+            remaining = pool.snapshot_writable_slots()
+            # Keep editable rows available for tuning, then mute those too for
+            # the independent check and restore their *updated* values for live use.
+            if not promote_slots:
+                for gid in targets:
+                    remaining.pop(gid, None)
+            self._mute(model, remaining)
+
+            limit = self.split_top_locked
+            if limit is None:
+                limit = max(4, (pool.top_k * 2 + 2) // 3)
+            parents = []
+            for gid in locked:
+                if len(parents) == limit:
+                    break
+                p, i = divmod(gid, pool.page_size)
+                page = pool.pages[p]
+                if page.active_mask[i] and not page.writable_mask[i] and page.paired_global_id[i] < 0:
+                    parents.append(gid)
+            pairs = pool.split_expand(
+                parents, increment_parent_lock=0.5, steer_direction=direction,
+                protected_ids=set(promoted),
+            )
+            children = [child for _, child in pairs]
+            for gid in children:
+                p, i = divmod(gid, pool.page_size)
+                pool.pages[p].balance_bias[i] += self.child_bias_boost
+            editable = (promoted if promote_slots else targets) + children
+            self._optimize(model, editable, correction_pairs, protection, device)
+            model.eval()
+            recycled = pool.recycle_unused_units(protected=set(editable)) if self.enable_recycling else 0
+            if not promote_slots:
+                updated = pool.snapshot_writable_slots()
+                remaining.update({gid: updated[gid] for gid in targets})
+                self._mute(model, targets)
+
+            muted_corr = _eval_sequence_loss(model, correction_pairs, device)
+            muted_ret = _eval_sequence_loss(model, validation, device) if validation else 0.0
+            pool.restore_writable_slots(remaining)
+            live_corr = _eval_sequence_loss(model, correction_pairs, device)
+            live_ret = _eval_sequence_loss(model, validation, device) if validation else 0.0
+
+            reason = ""
+            if not all(map(math.isfinite, (pre_corr, pre_ret, muted_corr, muted_ret, live_corr, live_ret))):
+                reason = "non_finite_loss_rollback"
+            elif pre_corr - max(muted_corr, live_corr) <= self.min_correction_improvement:
+                reason = "no_correction_improvement_rollback"
+            elif validation and max(muted_ret, live_ret) - pre_ret > self.max_retention_degradation:
+                reason = "retention_guard_rollback"
+            if reason:
+                self._restore_full_snapshot(model, full_snap)
+                model._pending_ckpt_stats = pending
+
+            return UpdateReport(
+                accepted=not reason, reason=reason or "updated_and_promoted",
+                pre_correction_loss=pre_corr, post_correction_loss=live_corr,
+                pre_retention_loss=pre_ret, post_retention_loss=live_ret,
+                retention_delta=live_ret - pre_ret, split_children=[] if reason else children,
+                promoted_slots=[] if reason else promoted, replenished_slots=[] if reason else replenished,
+                recycled_units=0 if reason else recycled, num_pages_after=pool.num_pages,
+                divergence_kl=div_kl, muted_correction_loss=muted_corr, muted_retention_loss=muted_ret,
+            )
+        except Exception:
+            self._restore_full_snapshot(model, full_snap)
+            model._pending_ckpt_stats = pending
+            raise
         finally:
-            for h in hooks:
-                h.remove()
-            for name, p in model.named_parameters():
-                if name in saved_req_grad:
-                    p.requires_grad_(saved_req_grad[name])
-                else:
-                    p.requires_grad_(True)
-            if not was_training:
-                model.eval()
+            for param in model.parameters():
+                required, previous_grad = grad_state.get(param, (True, None))
+                param.requires_grad_(required)
+                param.grad = previous_grad
+            model.train(modes[model])
+            for module, training in modes.items():
+                module.training = training
 
-        # Restore muted remaining writable slots after verifying locked-pool independence
-        post_corr = _eval_sequence_loss(model, correction_pairs, device)
-        post_ret = _eval_sequence_loss(model, retention, device) if retention else 0.0
-        model.unit_pool.restore_writable_slots(remaining_writable_snap)
-        ret_delta = post_ret - pre_ret
-
-        if not (torch.isfinite(torch.tensor(post_corr)) and torch.isfinite(torch.tensor(post_ret))):
-            self._restore_full_snapshot(model, full_snap)
-            return UpdateReport(
-                accepted=False,
-                reason="non_finite_loss_rollback",
-                pre_correction_loss=pre_corr,
-                post_correction_loss=pre_corr,
-                pre_retention_loss=pre_ret,
-                post_retention_loss=pre_ret,
-                retention_delta=0.0,
-                split_children=[],
-                promoted_slots=[],
-                replenished_slots=[],
-                recycled_units=0,
-                num_pages_after=model.unit_pool.num_pages,
-                divergence_kl=div_kl,
-            )
-
-        if retention and ret_delta > self.max_retention_degradation:
-            self._restore_full_snapshot(model, full_snap)
-            return UpdateReport(
-                accepted=False,
-                reason=f"retention_guard_rollback(delta={ret_delta:.4f})",
-                pre_correction_loss=pre_corr,
-                post_correction_loss=pre_corr,
-                pre_retention_loss=pre_ret,
-                post_retention_loss=pre_ret,
-                retention_delta=ret_delta,
-                split_children=[],
-                promoted_slots=[],
-                replenished_slots=[],
-                recycled_units=0,
-                num_pages_after=model.unit_pool.num_pages,
-                divergence_kl=div_kl,
-            )
-
-        recycled = model.unit_pool.recycle_unused_units() if self.enable_recycling else 0
-        return UpdateReport(
-            accepted=True,
-            reason="updated_and_promoted",
-            pre_correction_loss=pre_corr,
-            post_correction_loss=post_corr,
-            pre_retention_loss=pre_ret,
-            post_retention_loss=post_ret,
-            retention_delta=ret_delta,
-            split_children=split_children,
-            promoted_slots=list(promo_info["promoted"]),
-            replenished_slots=list(promo_info["replenished"]),
-            recycled_units=recycled,
-            num_pages_after=model.unit_pool.num_pages,
-            divergence_kl=div_kl,
-        )
+    @staticmethod
+    @torch.no_grad()
+    def _mute(model: AdharaSRG, ids: Iterable[int]) -> None:
+        for gid in ids:
+            p, i = divmod(gid, model.unit_pool.page_size)
+            page = model.unit_pool.pages[p]
+            page.V[i].zero_()
+            page.E[i].zero_()

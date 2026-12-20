@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import subprocess
+import sys
 
+import pytest
 import torch
 import torch.nn.functional as F
 from fastapi.testclient import TestClient
@@ -12,7 +16,8 @@ from adhara_core.audit import cold_subprocess_eval
 from adhara_core.config import BOS_ID, EOS_ID, SRGConfig
 from adhara_core.updater import OfflineUpdater
 from adhara_core.model import AdharaSRG
-from adhara_core.serve import SRGRuntime, create_app
+from adhara_core.serve import ChatRequest, SRGRuntime, create_app
+from adhara_core import updater as update_module
 from adhara_core.tokenizer import ByteBPETokenizer
 from adhara_core.trainer import (
     EpisodicMetaSample,
@@ -95,6 +100,7 @@ def test_dual_state_differentiable_counterfactual_meta_learning():
         device_arg="cpu",
     )
     assert report["final_loss"] < report["initial_loss"]
+    assert model.online_write_trained
 
     model.eval()
     base_snap = model.unit_pool.snapshot_writable_slots()
@@ -118,7 +124,7 @@ def test_dual_state_differentiable_counterfactual_meta_learning():
 
 
 def test_offline_update_anti_resurfacing_and_cold_subprocess(tmp_path: Path):
-    """Full continual-correction proof: chat correction -> OfflineUpdater -> isolated cold subprocess."""
+    """Supervised two-answer edit and cold reload. Neither edited prompt tests transfer."""
     torch.manual_seed(223)
     tok = ByteBPETokenizer(regex_version="v2")
     cfg = SRGConfig.from_preset("tiny", vocab_size=tok.vocab_size, n_steps=4, page_size=32, init_pages=2, max_pages=5, writable_slots=8)
@@ -165,6 +171,9 @@ def test_offline_update_anti_resurfacing_and_cold_subprocess(tmp_path: Path):
     retention_pairs = [
         (tok.encode_chat_turn("yellow gate", ai_text=None, add_bos=True, add_eos=False), tok.encode("south", allow_special=False) + [EOS_ID]),
     ]
+    protection = [
+        (tok.encode_chat_turn("yellow pass gate", ai_text=None), tok.encode("south", allow_special=False) + [EOS_ID]),
+    ]
     updater = OfflineUpdater(
         lr=1e-2,
         steps=80,
@@ -176,7 +185,8 @@ def test_offline_update_anti_resurfacing_and_cold_subprocess(tmp_path: Path):
     urep = updater.update(
         model,
         correction_pairs,
-        retention_pairs=retention_pairs,
+        retention_train_pairs=protection,
+        retention_val_pairs=retention_pairs,
         baseline_slot_snap=baseline_slot_snap,
         touched_slot_ids=touched_ids,
         promote_slots=True,
@@ -270,3 +280,186 @@ def test_runtime_fastapi_and_tokenizer_roundtrip(tmp_path: Path):
     ch = client.post("/api/chat", json={"message": "hello", "max_new_tokens": 6, "allow_write": False})
     assert ch.status_code == 200
     assert "reply" in ch.json()
+
+
+def _update_case():
+    torch.manual_seed(555)
+    model = AdharaSRG(SRGConfig.from_preset("tiny", n_steps=2))
+    model.sequence_ops.op_keys.requires_grad_(False)
+    model.eval()
+    return model, [([1, 23, 4], [34, 2])], [([1, 24, 4], [35, 2])]
+
+
+def _assert_restored(model, before):
+    assert before.keys() == model.state_dict().keys()
+    assert all(torch.equal(v, before[k]) for k, v in model.state_dict().items())
+    assert not model.training
+    assert not model.sequence_ops.op_keys.requires_grad
+    assert model.unit_pool.pages[0].k_in.requires_grad
+    assert not any(p._backward_hooks for p in model.parameters())
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_validation_is_never_optimized(monkeypatch, legacy):
+    model, corr, val = _update_case()
+    train = [([1, 25, 4], [36, 2])]
+    calls = []
+    original = update_module._sequence_loss
+
+    def record(m, pairs, device):
+        calls.append((pairs, torch.is_grad_enabled()))
+        return original(m, pairs, device)
+
+    monkeypatch.setattr(update_module, "_sequence_loss", record)
+    kwargs = {"retention_pairs": val} if legacy else {"retention_val_pairs": val, "retention_train_pairs": train}
+    updater = OfflineUpdater(steps=1)
+    updater.update(model, corr, **kwargs)
+    assert calls.count((val, False)) == 3
+    assert (val, True) not in calls
+    assert (corr, True) in calls
+    assert ((train, True) in calls) == (not legacy)
+    with pytest.raises(ValueError):
+        updater.update(model, corr, retention_train_pairs=val, retention_val_pairs=val)
+
+
+def test_no_improvement_fully_rolls_back():
+    model, corr, _ = _update_case()
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    report = OfflineUpdater(steps=2, min_correction_improvement=100).update(model, corr)
+    assert not report.accepted and report.reason == "no_correction_improvement_rollback"
+    _assert_restored(model, before)
+
+
+@pytest.mark.parametrize("live_conflict", ["correction", "validation"])
+@pytest.mark.parametrize("promote", [True, False])
+def test_restoring_remaining_writes_requires_live_acceptance(monkeypatch, live_conflict, promote):
+    model, corr, val = _update_case()
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    seen = []
+
+    def measured(m, pairs, device):
+        slots = m.unit_pool.snapshot_writable_slots()
+        muted = all(not bool(w["V"].count_nonzero()) for w in slots.values())
+        seen.append(muted)
+        if len(seen) <= 2:
+            return 2.0
+        if not muted and (pairs == corr) == (live_conflict == "correction"):
+            return 3.0
+        return 1.0
+
+    monkeypatch.setattr(update_module, "_eval_sequence_loss", measured)
+    result = OfflineUpdater(steps=1).update(model, corr, retention_val_pairs=val, promote_slots=promote)
+    assert seen == [False, False, True, True, False, False]
+    assert not result.accepted
+    assert result.reason == ("no_correction_improvement_rollback" if live_conflict == "correction"
+                             else "retention_guard_rollback")
+    _assert_restored(model, before)
+
+
+def test_exception_after_optimizer_step_restores_everything(monkeypatch):
+    model, corr, _ = _update_case()
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    step = torch.optim.AdamW.step
+
+    def crash(opt, *args, **kwargs):
+        step(opt, *args, **kwargs)
+        assert model.unit_pool.num_pages > model.config.init_pages
+        raise RuntimeError("injected optimizer failure")
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", crash)
+    with pytest.raises(RuntimeError) as exc:
+        OfflineUpdater(steps=2).update(model, corr)
+    assert "injected" in str(exc.value)
+    assert model.unit_pool.num_pages == model.config.init_pages
+    _assert_restored(model, before)
+
+
+def test_runtime_untrained_write_guard_and_legacy_metadata(tmp_path, capsys):
+    model, _, _ = _update_case()
+    tok = ByteBPETokenizer()
+    path = model.save_checkpoint(tmp_path / "model", tok)
+    runtime = SRGRuntime.from_dir(path, device="cpu")
+    request = ChatRequest(message="A new message.", allow_write=True, max_new_tokens=1)
+    assert not runtime.status()["online_write_enabled"]
+    assert runtime.chat(request)["wrote_slots"] == 0
+    assert "--force-online-write" in capsys.readouterr().err
+    assert model.reply(tok, request.message, max_new_tokens=1)["wrote_slots"] == 0
+    forced = SRGRuntime.from_dir(path, device="cpu", force_online_write=True)
+    assert forced.chat(request)["wrote_slots"] > 0
+    request.allow_write = False
+    assert forced.chat(request)["wrote_slots"] == 0
+    payload = torch.load(path / "model.pt", weights_only=True)
+    assert payload.pop("online_write_trained") is False
+    torch.save(payload, path / "model.pt")
+    assert not SRGRuntime.from_dir(path, device="cpu").online_write_enabled
+    payload["num_pages"] = model.config.max_pages + 1
+    torch.save(payload, path / "model.pt")
+    with pytest.raises(ValueError):
+        AdharaSRG.load_checkpoint(path)
+
+
+def test_main_two_stage_smoke(tmp_path):
+    corpus = tmp_path / "training.txt"
+    corpus.write_text("Earth has one moon.\n\nMars has two moons.", encoding="utf-8")
+    path = tmp_path / "model"
+    script = Path(__file__).resolve().parents[1] / "scripts" / "train_srg.py"
+    run = subprocess.run([
+        sys.executable, "-B", str(script), "--corpus", str(corpus), "--preset", "tiny",
+        "--steps", "2", "--meta-steps", "2", "--seq-len", "16", "--batch-size", "2",
+        "--grad-ckpt", "--device", "cpu", "--out-dir", str(path),
+    ], capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stderr
+    summary = json.loads(run.stdout)
+    assert summary["stage"] == "all" and summary["meta"]["write_head_steps"] > 0
+    assert summary["online_write_trained"] and "final_loss" in summary
+    runtime = SRGRuntime.from_dir(path, device="cpu")
+    assert runtime.model.online_write_trained and runtime.online_write_enabled
+    assert runtime.chat(ChatRequest(message="Earth", max_new_tokens=1))["wrote_slots"] > 0
+    assert sorted(p.name for p in path.iterdir()) == ["config.json", "model.pt", "tokenizer.json"]
+
+
+def test_separate_meta_entry_and_invalid_training_guard(tmp_path, capsys):
+    from scripts.train_srg import main
+
+    corpus = tmp_path / "input.txt"
+    corpus.write_text("A new project.\n\nAnother example.", encoding="utf-8")
+    episodes = tmp_path / "episodes.jsonl"
+    episodes.write_text(json.dumps(dict(teach="A label is Q", query="Label?", answer="Q")) + "\n",
+                        encoding="utf-8")
+    base, updated = tmp_path / "base", tmp_path / "updated"
+    main(["--preset", "tiny", "--stage", "pretrain", "--corpus", str(corpus), "--out-dir", str(base),
+          "--steps", "1", "--batch-size", "1", "--seq-len", "12", "--device", "cpu"])
+    assert not json.loads(capsys.readouterr().out)["online_write_trained"]
+    previous, _ = AdharaSRG.load_checkpoint(base)
+    assert not previous.online_write_trained
+    with pytest.raises(ValueError):
+        train_episodic_correction_meta(previous, [EpisodicMetaSample([1, 23], [1, 4], [34, 2])], steps=0)
+    assert not previous.online_write_trained
+    main(["--stage", "meta", "--model-dir", str(base), "--out-dir", str(updated),
+          "--meta-file", str(episodes), "--meta-steps", "2", "--batch-size", "1", "--device", "cpu"])
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["meta_source"] == "explicit_episodes"
+    current, _ = AdharaSRG.load_checkpoint(updated)
+    assert current.online_write_trained
+    assert not torch.equal(current.write_head.value_proj.weight, previous.write_head.value_proj.weight)
+
+
+@pytest.mark.parametrize("operation", ["promotion", "recycling"])
+def test_exception_outside_optimizer_restores_state(monkeypatch, operation):
+    model, corr, _ = _update_case()
+    model.train()
+    model.sequence_ops.eval()
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    method = "promote_slots" if operation == "promotion" else "recycle_unused_units"
+    original = getattr(model.unit_pool, method)
+
+    def crash(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("interrupted update")
+
+    monkeypatch.setattr(model.unit_pool, method, crash)
+    with pytest.raises(RuntimeError):
+        OfflineUpdater(steps=1, enable_recycling=True).update(model, corr)
+    assert model.training and not model.sequence_ops.training
+    assert model.state_dict().keys() == before.keys()
+    assert all(torch.equal(value, before[key]) for key, value in model.state_dict().items())

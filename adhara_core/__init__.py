@@ -1,6 +1,6 @@
 """Adhara-SRG (Self-Routing Graph) Foundation Model Package."""
 
-from .audit import anatomy_report, cold_subprocess_eval, topology_report, transition_ablation_report
+from .audit import anatomy_report, cold_subprocess_eval, measured_active_params, topology_report, transition_ablation_report
 from .baselines import BaselineDenseTransformer, BaselineLayeredMoE
 from .config import (
     AI_ID,
@@ -62,6 +62,7 @@ __all__ = [
     "UpdateReport",
     "anatomy_report",
     "cold_subprocess_eval",
+    "measured_active_params",
     "topology_report",
     "train_episodic_correction_meta",
     "train_with_expansion",

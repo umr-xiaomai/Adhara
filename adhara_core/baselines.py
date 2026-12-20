@@ -1,10 +1,4 @@
-"""Matched-compute baseline architectures for fair 3-arm benchmarking against Adhara-SRG.
-
-Provides:
-1. BaselineDenseTransformer: Standard layered causal Transformer matching active compute.
-2. BaselineLayeredMoE: Standard rigid-layer fixed-router Sparse MoE matching both total
-   and active parameters.
-"""
+"""Layered benchmark controls with the same packed-document boundaries as SRG."""
 
 from __future__ import annotations
 
@@ -16,6 +10,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .sequence_ops import RMSNorm, apply_mrope, build_text_pos_coords
+from .config import BOS_ID
+
+
+def _document_mask(input_ids: torch.Tensor) -> torch.Tensor | None:
+    if not bool((input_ids[:, 1:] == BOS_ID).any()):
+        return None
+    docs = (input_ids == BOS_ID).long().cumsum(dim=1)
+    return (docs[:, :, None] == docs[:, None, :]).tril().unsqueeze(1)
 
 
 class _CausalAttn(nn.Module):
@@ -30,7 +32,7 @@ class _CausalAttn(nn.Module):
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
 
-    def forward(self, x: torch.Tensor, pos_coords: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, pos_coords: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
         q, k, v = self.qkv(x).chunk(3, dim=-1)
         q = self.q_norm(q.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2))
@@ -38,7 +40,7 @@ class _CausalAttn(nn.Module):
         v = v.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
         q = apply_mrope(q, pos_coords, theta=self.rope_theta)
         k = apply_mrope(k, pos_coords, theta=self.rope_theta)
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None)
         return self.o_proj(out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model))
 
 
@@ -117,8 +119,8 @@ class _Block(nn.Module):
         self.norm2 = RMSNorm(d_model)
         self.mlp = ffn
 
-    def forward(self, x: torch.Tensor, pos_coords: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), pos_coords)
+    def forward(self, x: torch.Tensor, pos_coords: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x), pos_coords, mask)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -146,8 +148,9 @@ class BaselineDenseTransformer(nn.Module):
         bsz, seq_len = input_ids.shape
         pos = build_text_pos_coords(bsz, seq_len, pos_ndims=1, device=input_ids.device)
         x = self.tok_emb(input_ids)
+        mask = _document_mask(input_ids)
         for layer in self.layers:
-            x = layer(x, pos)
+            x = layer(x, pos, mask)
         logits = F.linear(self.final_norm(x), self.tok_emb.weight.to(x.dtype))
         loss = F.cross_entropy(logits.reshape(-1, self.vocab_size).float(), targets.reshape(-1), ignore_index=-100) if targets is not None else None
         return {"logits": logits, "loss": loss, "ce_loss": loss}
@@ -183,8 +186,9 @@ class BaselineLayeredMoE(nn.Module):
         bsz, seq_len = input_ids.shape
         pos = build_text_pos_coords(bsz, seq_len, pos_ndims=1, device=input_ids.device)
         x = self.tok_emb(input_ids)
+        mask = _document_mask(input_ids)
         for layer in self.layers:
-            x = layer(x, pos)
+            x = layer(x, pos, mask)
         logits = F.linear(self.final_norm(x), self.tok_emb.weight.to(x.dtype))
         loss = F.cross_entropy(logits.reshape(-1, self.vocab_size).float(), targets.reshape(-1), ignore_index=-100) if targets is not None else None
         return {"logits": logits, "loss": loss, "ce_loss": loss}

@@ -241,3 +241,39 @@ def test_dynamic_topology_and_step_extrapolation():
     assert out_deep["steps_executed"] == 9
     assert torch.isfinite(out_deep["logits"]).all()
     assert float((out_base["logits"] - out_deep["logits"]).abs().max().item()) > 1e-4
+
+
+def test_checkpoint_statistics_once_per_step_and_backward(monkeypatch):
+    torch.manual_seed(110)
+    cfg = SRGConfig.from_preset("tiny", n_steps=5, checkpoint_steps_per_segment=2)
+    x = torch.randint(8, cfg.vocab_size, (2, 9))
+    models = [AdharaSRG(cfg), AdharaSRG(cfg)]
+    models[1].load_state_dict(models[0].state_dict())
+    for enabled, model in enumerate(models):
+        model.train()
+        model.gradient_checkpointing = bool(enabled)
+        page = model.unit_pool.pages[0]
+        tracked = (page.usage_ema, page.balance_bias, page.variance_ema, page.variance_axis,
+                   model.sequence_ops.usage_ema, model.sequence_ops.balance_bias)
+        before = [t.clone() for t in tracked]
+        calls = []
+        record = model.unit_pool._update_balance_and_variance_axes
+
+        def counted(*args):
+            calls.append(1)
+            record(*args)
+
+        monkeypatch.setattr(model.unit_pool, "_update_balance_and_variance_axes", counted)
+        out = model(x, targets=x, update_stats=True)
+        queued = len(model._pending_ckpt_stats)
+        assert queued == (cfg.n_steps if enabled else 0)
+        out["loss"].backward()
+        assert len(model._pending_ckpt_stats) == queued
+        assert torch.isfinite(model.tok_emb.weight.grad).all()
+        if enabled:
+            assert not calls
+            assert all(torch.equal(a, b) for a, b in zip(before, tracked))
+        model._flush_pending_ckpt_stats()
+        assert len(calls) == cfg.n_steps
+        assert not model._pending_ckpt_stats
+        assert all(not torch.equal(a, b) for a, b in zip(before, tracked))

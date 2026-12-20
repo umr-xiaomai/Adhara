@@ -13,7 +13,7 @@ if _ROOT not in sys.path:
 
 import torch
 
-from adhara_core.audit import anatomy_report, topology_report, transition_ablation_report
+from adhara_core.audit import anatomy_report, measured_active_params, topology_report, transition_ablation_report
 from adhara_core.config import SRGConfig
 from adhara_core.model import AdharaSRG
 from adhara_core.tokenizer import ByteBPETokenizer
@@ -44,6 +44,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "anatomy": anatomy_report(model),
+        "measured_active_params": measured_active_params(model, x),
         "transition_ablation": transition_ablation_report(model, x, y),
         "topology": topology_report(model, tok, prompts),
     }

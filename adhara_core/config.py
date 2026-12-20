@@ -119,7 +119,7 @@ class SRGConfig:
         if self.page_size < 4 or self.init_pages < 1:
             raise ValueError("page_size must be >= 4 and init_pages >= 1")
         if self.max_pages < self.init_pages:
-            self.max_pages = self.init_pages
+            raise ValueError("max_pages must be at least init_pages")
         total_init_units = self.page_size * self.init_pages
         if self.writable_slots < 1 or self.writable_slots >= total_init_units:
             raise ValueError(f"writable_slots ({self.writable_slots}) must be in [1, {total_init_units - 1}]")
@@ -155,7 +155,7 @@ class SRGConfig:
     def from_preset(cls, name: str, **overrides: Any) -> SRGConfig:
         key = str(name).strip().lower()
         presets: dict[str, dict[str, Any]] = {
-            # Fast CPU unit-test & micro end-to-end verification (0.83M init -> 1.68M max, 0.72M active unique)
+            # Fast CPU tests (0.83M init -> 1.68M max, 0.72M nominal dispatch upper bound)
             "tiny": dict(
                 vocab_size=512,
                 d_model=128,
@@ -185,7 +185,7 @@ class SRGConfig:
                 write_top_k=3,
                 preset_name="tiny",
             ),
-            # Small GPU sandbox (18.91M init (3p) -> 49.06M max (9p), 6.97M active unique)
+            # Small GPU sandbox (18.91M init -> 49.06M max, 6.97M nominal dispatch upper bound)
             "small": dict(
                 vocab_size=8192,
                 d_model=256,
@@ -216,7 +216,7 @@ class SRGConfig:
                 preset_name="small",
             ),
             # Primary public verification scale:
-            # 3 pages = 102.58M init -> expands via SSE to 11 pages = 312.56M max, 50.09M active unique
+            # 3 pages = 102.58M init -> 11 pages = 312.56M max, 50.09M nominal dispatch upper bound
             "verify_0.1b": dict(
                 vocab_size=32768,
                 d_model=512,
@@ -247,7 +247,7 @@ class SRGConfig:
                 write_top_k=4,
                 preset_name="verify_0.1b",
             ),
-            # Cluster / 48GB INT8-frozen progressive scaling (11.01B init (10p) -> 17.15B max (16p), 2.31B active unique)
+            # Cluster projection (11.01B init -> 17.15B max, 2.31B nominal dispatch upper bound)
             "scale_10b": dict(
                 vocab_size=65536,
                 d_model=2560,

@@ -6,8 +6,7 @@ A layerless, self-routed, dynamically expandable post-Transformer architecture:
   compact per-step SharedLatentKV projection.
 - Unified PagedUnitPool hosting both locked foundation units and online
   Delta-writable slots inside one spherical routing-state space.
-- Subspace Split Expansion (SSE) for non-zero base capacity growth at constant
-  per-token active compute.
+- Subspace Split Expansion (SSE) with a fixed dispatch budget and bounded pages.
 - End-conditioned multi-slot OnlineSlotWriteHead with background sink slot (m=0).
 """
 
@@ -142,6 +141,7 @@ class AdharaSRG(nn.Module):
         self.d_routing = int(config.d_routing)
         self.vocab_size = int(config.vocab_size)
         self.gradient_checkpointing: bool = False
+        self.online_write_trained = False
         self._pending_ckpt_stats: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
         self.tok_emb = nn.Embedding(self.vocab_size, self.d_model)
@@ -301,6 +301,7 @@ class AdharaSRG(nn.Module):
 
         trace_ops: list[torch.Tensor] = []
         trace_units: list[torch.Tensor] = []
+        trace_routes: list[torch.Tensor] = []
         steps_executed = 0
 
         use_ckpt = (
@@ -316,6 +317,8 @@ class AdharaSRG(nn.Module):
             seg = max(1, int(self.config.checkpoint_steps_per_segment))
             for start_s in range(0, n_steps, seg):
                 end_s = min(n_steps, start_s + seg)
+                # Bind a separate flag to each segment, including its backward replay.
+                seen = [False]
 
                 def _seg_fn(
                     x_in: torch.Tensor,
@@ -324,9 +327,11 @@ class AdharaSRG(nn.Module):
                     ud_in: torch.Tensor,
                     _start: int = start_s,
                     _end: int = end_s,
+                    _seen: list[bool] = seen,
                 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
                     xc, rc, od, ud = x_in, r_in, od_in, ud_in
-                    is_initial_pass = not torch.is_grad_enabled()
+                    is_initial_pass = not _seen[0]
+                    _seen[0] = True
                     for _ in range(_start, _end):
                         xc, rc_next, od, ud, _, op_ids, unit_ids = self._run_step(
                             xc,
@@ -352,6 +357,8 @@ class AdharaSRG(nn.Module):
                 steps_executed = end_s
         else:
             for s in range(n_steps):
+                if record_trace and return_hidden:
+                    trace_routes.append(routing_state.detach().cpu())
                 s_cache = prev_steps_cache[s] if prev_steps_cache[s] is not None else ({} if use_cache else None)
                 x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids = self._run_step(
                     x,
@@ -413,6 +420,8 @@ class AdharaSRG(nn.Module):
             out["routing_state"] = routing_state
         if record_trace:
             out["trace"] = self._summarize_trace(trace_ops, trace_units)
+            if trace_routes:
+                out["trace"]["route_tensor"] = torch.stack(trace_routes)
         return out
 
     @staticmethod
@@ -610,11 +619,13 @@ class AdharaSRG(nn.Module):
         *,
         max_new_tokens: int = 96,
         temperature: float = 0.0,
-        allow_write: bool = True,
+        allow_write: bool | None = None,
         autonomous_think: bool = False,
         steps_override: int | None = None,
     ) -> dict[str, Any]:
         """Single-turn history-free dialogue: generate with old weights, then commit user-only candidate."""
+        if allow_write is None:
+            allow_write = self.online_write_trained
         device = self.tok_emb.weight.device
         user_only_ids = torch.tensor(
             [[BOS_ID, *tokenizer.encode(user_text, allow_special=False)]],
@@ -663,8 +674,8 @@ class AdharaSRG(nn.Module):
             "max_beta": obs["max_beta"],
         }
 
-    def parameter_report(self) -> dict[str, int]:
-        """Exact total and per-token active parameter accounting."""
+    def parameter_report(self) -> dict[str, int | str]:
+        """Allocated parameters and configured dispatch bounds at nominal depth."""
         emb_params = self.tok_emb.weight.numel() + (0 if self.lm_head is None else self.lm_head.weight.numel())
         seq_total = self.sequence_ops.parameter_count()
         seq_per_call = self.sequence_ops.avg_active_params_per_call()
@@ -692,6 +703,8 @@ class AdharaSRG(nn.Module):
             "residual_and_aux_params": res_params + aux_params,
             "unit_pool_params": pool_rep["pool_total_params"],
             "active_unique_params": active_unique,
+            "active_unique_params_kind": "configured_upper_bound",
+            "active_compute_params_kind": "nominal_estimate",
             "active_compute_params": active_compute,
             "num_pages": pool_rep["num_pages"],
             "active_units": pool_rep["active_units"],
@@ -708,6 +721,7 @@ class AdharaSRG(nn.Module):
         tokenizer.save(target / "tokenizer.json")
         payload = {
             "format": "adhara_srg_v3",
+            "online_write_trained": self.online_write_trained,
             "num_pages": self.unit_pool.num_pages,
             "int8_frozen_pages": [p.is_int8_frozen for p in self.unit_pool.pages],
             "state_dict": self.state_dict(),
@@ -726,12 +740,15 @@ class AdharaSRG(nn.Module):
         src = Path(model_dir)
         cfg = SRGConfig.load(src / "config.json")
         tok = ByteBPETokenizer.load(src / "tokenizer.json")
-        payload = torch.load(src / "model.pt", map_location="cpu", weights_only=False)
+        payload = torch.load(src / "model.pt", map_location="cpu", weights_only=True)
         if payload.get("format") != "adhara_srg_v3":
             raise ValueError(f"unsupported checkpoint format: {payload.get('format')!r}")
 
-        model = cls(cfg)
         target_pages = int(payload["num_pages"])
+        if not cfg.init_pages <= target_pages <= cfg.max_pages:
+            raise ValueError("checkpoint page count outside configured bounds")
+        model = cls(cfg)
+        model.online_write_trained = payload.get("online_write_trained") is True
         while model.unit_pool.num_pages < target_pages:
             model.unit_pool.pages.append(
                 UnitPage(
