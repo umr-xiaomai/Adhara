@@ -91,6 +91,39 @@ class OnlineSlotWriteHead(nn.Module):
             nn.init.zeros_(self.context_logit.weight)
             nn.init.zeros_(self.context_logit.bias)
 
+    def init_span(self, cfg):
+        """Learn turn-level span proposals in the pool's own address coordinates."""
+        d, w = cfg.d_model, cfg.span_width
+        hidden = min(160, d)
+        self.span_encoder = nn.Sequential(nn.Conv1d(2*d, hidden, 5, padding=2), nn.SiLU(),
+                                          nn.Conv1d(hidden, hidden, 3, padding=1), nn.SiLU())
+        self.span_attention = nn.Linear(hidden, w + 2)
+        self.span_address = nn.Linear(2 * (d + hidden), cfg.span_dim)
+        self.span_target = nn.Linear(d + hidden, d)
+        self.span_offset = nn.Parameter(torch.zeros(w, d))
+        self.span_gate = nn.Linear(hidden, 1)
+
+    def span_proposal(self, h, tokens, valid):
+        # Attention can select discontiguous constituents anywhere in the turn.
+        raw = unit(tokens) * math.sqrt(self.d_model)
+        seq = torch.cat((raw, self.in_norm(h)), -1).masked_fill(~valid[..., None], 0)
+        features = self.span_encoder(seq.transpose(1, 2)).transpose(1, 2)
+        masked = ~valid[..., None]
+        scores = self.span_attention(features).float().masked_fill(masked, -1e9)
+        weights = scores.softmax(1) * valid[..., None]
+        pooled = weights.transpose(1, 2).to(raw.dtype) @ torch.cat((raw, features), -1)
+        key = unit(self.span_address(pooled[:, :2].flatten(1)))
+        content = pooled[:, 2:]
+        values = unit(content[..., :self.d_model] + self.span_target(content) + self.span_offset)
+        evidence = features.masked_fill(masked, -torch.inf).amax(1)
+        evidence = evidence.masked_fill(~valid.any(-1, keepdim=True), 0)
+        logits = self.span_gate(evidence)
+        if self.context_gate is not None:
+            context = self.context_gate(seq.transpose(1, 2))
+            summary = context.masked_fill(~valid[:, None], -torch.inf).amax(-1)
+            logits = logits + self.context_logit(summary.masked_fill(~valid.any(-1, keepdim=True), 0))
+        return key, values, logits.squeeze(-1).float()
+
     def forward(
         self,
         h_seq: torch.Tensor,
@@ -235,6 +268,8 @@ class AdharaSRG(nn.Module):
             nn.init.normal_(self.lm_head.weight, std=0.02)
         # Construct last so paired runs have identical initial backbone tensors.
         self.contextual = SpanTransition(config) if config.contextual_routing else None
+        if config.span_top_k:
+            self.write_head.init_span(config)
 
     def _compute_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         h = self.final_norm(hidden)
@@ -415,6 +450,7 @@ class AdharaSRG(nn.Module):
 
         ctx = self.contextual
         spans, energies, addresses, histories = [], [], [], []
+        span_trace = [] if record_trace and self.config.span_top_k else None
         prev_ctx = kv_cache.get("route") if kv_cache and ctx is not None else None
         feedback = None
         if use_ckpt and ctx is None:
@@ -485,7 +521,10 @@ class AdharaSRG(nn.Module):
                     routing_state, readout = advance(routing_state, readout, s)
                 else:
                     old = prev_ctx[0][s] if prev_ctx and s < len(prev_ctx[0]) else None
-                    span, energy, address, history = ctx.step(tokens, x, routing_state, doc_ids, s, old, feedback)
+                    extra = {}
+                    if self.config.span_top_k:
+                        extra["dispatch"] = partial(self.unit_pool.read_spans, trace=span_trace)
+                    span, energy, address, history = ctx.step(tokens, x, routing_state, doc_ids, s, old, feedback, **extra)
                     if ablate_transitions:
                         span = torch.zeros_like(span)
                     spans.append(span)
@@ -562,6 +601,8 @@ class AdharaSRG(nn.Module):
                 out["depth_weights"] = weights
         if record_trace:
             out["trace"] = self._summarize_trace(trace_ops, trace_units)
+            if span_trace:
+                out["trace"]["span_unit_tensor"] = torch.stack(span_trace).cpu()
             if trace_routes:
                 out["trace"]["route_tensor"] = torch.stack(trace_routes)
                 if self.aligned is not None or ctx is not None:
@@ -645,6 +686,21 @@ class AdharaSRG(nn.Module):
             r_seq = out["routing_state"]
             if token_mask is None:
                 token_mask = user_ids != PAD_ID
+            if self.config.span_top_k:
+                key, value, score = self.write_head.span_proposal(h_seq, self.tok_emb(user_ids), token_mask)
+                beta = score.sigmoid() * token_mask.any(-1)
+                if force_write_scale is not None:
+                    beta = (beta * float(force_write_scale)).clamp(0, 1)
+                if differentiable:
+                    return {"slot_betas": beta[:, None], "span_proposal": (key, value, score)}
+                if len(key) != 1:
+                    raise ValueError("commit one user turn at a time")
+                candidate = {}
+                if beta[0] >= self.config.write_gate_threshold:
+                    candidate = self.unit_pool.span_candidate(key[0], value[0])
+                count = self.unit_pool.commit_slot_candidate(candidate) if commit else 0
+                return dict(wrote=bool(candidate), touched_slots=len(candidate), committed=count,
+                            max_beta=float(beta[0]), candidate=candidate, overrides={})
             tokens = self.tok_emb(user_ids) if self.config.write_context_gate else None
             proposals = self.write_head(h_seq, r_seq, token_mask=token_mask, tokens=tokens)
             slot_betas = proposals["slot_betas"]
@@ -707,6 +763,7 @@ class AdharaSRG(nn.Module):
         stop_tokens: tuple[int, ...] = (EOS_ID,),
         steps_override: int | None = None,
         use_cache: bool = True,
+        session_state: dict | None = None,
     ) -> list[int]:
         """Autoregressive decoding using only current prompt and model parameters (zero history)."""
         was_training = self.training
@@ -723,6 +780,15 @@ class AdharaSRG(nn.Module):
         generated: list[int] = []
         kv_cache: dict[str, Any] | None = None
         cur_input = ids
+        if session_state is not None:
+            if not use_cache:
+                raise ValueError("sessions require incremental decoding")
+            # Carry only recurrent matrices. The new turn starts fresh document
+            # coordinates and KV caches. BOS inside a turn still resets state.
+            kv_cache = {"steps": [
+                {"delta_caches": [None if state is None else {"state": state} for state in step]}
+                for step in session_state.get("matrices", ())
+            ]}
 
         for _ in range(max(0, int(max_new_tokens))):
             out = self.forward(
@@ -752,6 +818,14 @@ class AdharaSRG(nn.Module):
             next_tok = torch.tensor([[next_id]], device=device, dtype=torch.long)
             cur_input = next_tok if use_cache else torch.cat([cur_input, next_tok], dim=1)
 
+        if session_state is not None:
+            if len(generated) == max(0, int(max_new_tokens)):
+                kv_cache = self(cur_input, steps_override=steps_override, kv_cache=kv_cache,
+                                use_cache=True, update_stats=False)["kv_cache"]
+            session_state["matrices"] = tuple(
+                tuple(entry["state"].detach().clone() if entry else None for entry in sc["delta_caches"])
+                for sc in kv_cache["steps"]
+            )
         if was_training:
             self.train()
         return generated
@@ -766,6 +840,7 @@ class AdharaSRG(nn.Module):
         temperature: float = 0.0,
         allow_write: bool | None = None,
         autonomous_think: bool = False,
+        session_state: dict | None = None,
         steps_override: int | None = None,
     ) -> dict[str, Any]:
         """Single-turn history-free dialogue: generate with old weights, then commit user-only candidate."""
@@ -791,7 +866,7 @@ class AdharaSRG(nn.Module):
             max_new_tokens=max_new_tokens,
             temperature=temperature,
             steps_override=steps_override,
-            use_cache=True,
+            use_cache=True, session_state=session_state,
         )
 
         thought_text = ""
@@ -905,7 +980,7 @@ class AdharaSRG(nn.Module):
                     cfg.unit_rank,
                     cfg.n_steps,
                     active_count=0,
-                    writable_count=0,
+                    writable_count=0, config=cfg,
                 )
             )
         frozen_flags = list(payload.get("int8_frozen_pages", [False] * target_pages))

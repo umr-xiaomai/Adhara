@@ -47,7 +47,7 @@ def anatomy_report(model: AdharaSRG) -> dict[str, Any]:
 def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[str, int | float]:
     """Count distinct weights on each token's realized path at nominal depth.
 
-    All-key scoring is reported separately. Counts describe logical dispatch,
+    Routing keys are reported separately, counting the full candidate budget for indexed dispatch. Counts describe logical dispatch,
     not padded kernels, cached history, or bytes read by the accelerator.
     """
     if input_ids.ndim != 2 or not input_ids.numel():
@@ -76,12 +76,22 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
     base = sum(p.numel() for module in shared for p in module.parameters()) + seq.op_keys.numel()
     base += (model.tok_emb.weight.numel() if model.lm_head is None
              else model.d_model + model.lm_head.weight.numel())
-    counts = base + unique * model.config.params_per_unit
+    cfg = model.config
+    unit_size = (3 * cfg.d_model + cfg.d_routing) * cfg.unit_rank + cfg.d_routing
+    counts = base + unique * unit_size
+    extra_scores = 0
+    if cfg.span_top_k:
+        emitted = paths("span_unit_tensor").sort(1).values
+        unique_spans = 1 + (emitted[:, 1:] != emitted[:, :-1]).sum(1)
+        counts += unique_spans * cfg.unit_rank * cfg.d_model * cfg.span_width
+        extra_scores = model.unit_pool.span_probe_count
     for idx, op in enumerate([*seq.attn_ops, *seq.delta_ops]):
         counts += (ops == idx).any(dim=1).long() * sum(p.numel() for p in op.parameters())
     pool_keys = model.unit_pool.total_slots
     scored = pool_keys + seq.n_total
-    including_keys = counts + (pool_keys - unique) * model.d_routing
+    # With approximate search each step may examine a disjoint shortlist.
+    key_bound = min(pool_keys * cfg.unit_rank, extra_scores * trace["steps"])
+    including_keys = counts + (pool_keys - unique) * model.d_routing + key_bound * cfg.span_dim
     return {
         "tokens": input_ids.numel(), "steps": trace["steps"],
         "mean_active_params": counts.double().mean().item(),
@@ -90,8 +100,8 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
         "peak_unique_units": int(unique.max().item()),
         "mean_including_all_keys": including_keys.double().mean().item(),
         "peak_including_all_keys": int(including_keys.max().item()),
-        "routing_scores_per_token_per_step": scored,
-        "routing_dot_flops_per_token_per_step": 2 * scored * model.d_routing,
+        "routing_scores_per_token_per_step": scored + extra_scores,
+        "routing_dot_flops_per_token_per_step": 2 * (scored * model.d_routing + extra_scores * cfg.span_dim),
         "aligned_vocab_dot_flops_per_token": (
             2 * model.vocab_size * model.d_model * (2 * trace["steps"] - 1) if model.aligned is not None else 0
         ),

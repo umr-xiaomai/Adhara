@@ -4,7 +4,7 @@
 
 Adhara-SRG is a PyTorch language model with recurrent routing, writable parameters and bounded capacity growth. A token can select different sequence operators and compute units at each step. An active unit contributes both a content update (`V`) and a routing update (`E`). The model uses a byte-level BPE tokenizer trained from scratch.
 
-The runtime generates from the current question and model weights. A permitted online write uses only the user input and commits after generation. The service supports explicit corrections, idle updates and atomic saving. Unconfirmed chat signals never become supervised answers.
+By default, generation uses the current prompt and model weights. Optional bounded sessions carry recurrent matrices across turns. A permitted online write uses only the user input and commits after generation. The service supports explicit corrections, idle updates and atomic saving. Unconfirmed chat signals never become supervised answers.
 
 ## Run locally
 
@@ -28,7 +28,7 @@ python scripts/train_srg.py --stage meta --model-dir work/base --meta-file episo
 
 - `--stage all` defaults to pretraining followed by eight meta steps. `--stage pretrain` learns next-token prediction and leaves the online writer disabled. `--stage meta` reuses a saved model and tokenizer.
 - For explicit supervision, supply `--meta-file` with one JSON object per line. Without it, the script builds reconstruction episodes from training turns or text prefixes and continuations. This fallback exercises the write path. Robust fact selection and rejection of hypothetical statements require separate evaluation.
-- `--meta-lr` defaults to `0.0001` and `--meta-seq-len` to 128. Both stages use the same batch size. By default, meta-training updates trainable model parameters as well as the writer. Keep validation examples out of both stages.
+- `--meta-lr` defaults to `0.0001` and `--meta-seq-len` to 128. Both stages use the same batch size. The legacy path can train both the model and writer. Paged meta-training updates only the writer. Keep validation examples out of both stages.
 
 ```jsonl
 {"teach":"The west route is open.","query":"Which route is open?","answer":"west","distractor":"east","should_write":true}
@@ -61,7 +61,71 @@ python -m adhara_core.serve --model-dir work/model --checkpoint-dir work/offline
 - `/v1/feedback` supplies an operator-confirmed answer. Each manual run consumes one correction. The optional scheduler checks for idle time at the configured interval in seconds. It defaults to off. `GET /api/status` exposes queue counts, revision and last result. Pending items are volatile.
 - A private copy restores the last committed slots before training. Publication requires lower correction loss, validation within tolerance, exact correction decoding and preservation of previously correct holdout responses. Publication resets transient slots. A rejected correction leaves the live instance unchanged. Exceptions and conflicting online writes leave the item pending. To resume, set `--model-dir` to the published directory.
 
+## Sprint 4 • Paged phrase transitions
+
+Use `--span-top-k 2` in [train_srg.py](scripts/train_srg.py) to enable the paged path. The [full experiment](ARCHITECTURE.md#reproducing-the-joint-experiment) also trains on randomized compositions and writing episodes. Every contextual read uses the same page family as the online writer. A learned address routes to K units. Continuous outputs feed the next step. The supervised updater applies local corrections using optional rank-sized inverse moments. Training-only calibration uses 288 atomic questions. The earlier dense route remains available for checkpoint compatibility.
+
+Start the server with `--session-capacity 8` and supply `session_id` for recurrent state, or omit both for independent turns. The confirmed route accepts `/v1/feedback` then `/v1/update/run`. For trained paged writers, `POST /v1/update/run?autonomous=true` publishes slot tensors without answer labels. Optional `--auto-consolidate` with `--auto-update-interval` enables this on idle. Publication resets sessions. A consistent reconstruction can still encode a wrong answer.
+
+Each cell below counts exact direct / explicit two-hop / implicit two-hop answers out of 12 independent synthetic trials per seed. Statement and correction gates opened 12/12 each per seed. Immediate reads used no conversation history, session state or supplied labels. The cold columns use separate publications from the same correction. The final two columns count unintended writes out of 12.
+
+| Seed | Statement | Correction | Autonomous cold | Confirmed cold | Hypothetical | Chat |
+|---|---|---|---|---|---:|---:|
+| 42 | 12 / 12 / 11 | 12 / 12 / 12 | 10 / 10 / 10 | 11 / 11 / 11 | 0 | 0 |
+| 43 | 10 / 10 / 10 | 10 / 10 / 10 | 10 / 10 / 10 | 12 / 12 / 12 | 0 | 0 |
+| 44 | 10 / 10 / 10 | 10 / 10 / 10 | 10 / 10 / 10 | 12 / 12 / 12 | 0 | 0 |
+| 45 | 9 / 9 / 9 | 9 / 9 / 9 | 9 / 9 / 9 | 12 / 12 / 12 | 0 | 0 |
+| 46 | 11 / 11 / 11 | 11 / 11 / 11 | 11 / 11 / 11 | 12 / 12 / 12 | 0 | 0 |
+| 47 | 11 / 11 / 11 | 11 / 11 / 11 | 10 / 10 / 10 | 12 / 12 / 12 | 0 | 1 |
+
+All three answers matched on 63/72 immediate corrections, 60/72 autonomous restarts and 71/72 confirmed restarts. Other relations were unchanged in each arm (0/288 changed, 287/287 previously correct answers retained). One greeting changed a previously correct answer on seed 47. All 72 autonomous publications passed reconstruction, including 12 exact-match failures. Two differed only by a leading space. One confirmed publication failed exact decoding and was scored on the unchanged checkpoint. This experiment used two held-out sentence patterns per category, known atomic entities and a four-position output window. Open-domain dialogue remains untested.
+
+The revision experiment supplies only a corrected atomic answer. Each round clears writable state and runs in a new process. A has no validation probes. B validates against 143 other atomic questions. The four round columns count direct / explicit / implicit hits out of the requested edits. Each pair on the right gives explicit · implicit results at round 50. Control retention and cross-talk use only previously correct answers. Cross-talk counts losses on other unedited relations of the affected people. First-edit survival covers the direct question and its inference. Old answers are counted across direct, inference and rephrased questions.
+
+| Seed | Track | 1 | 5 | 25 | 50 | Rephrased | Controls retained | Cross-talk | First retained | Old answers |
+|---:|:---:|---|---|---|---|---|---|---|---|---|
+| 42 | A | 1/1/1 | 4/5/5 | 22/24/24 | 47/49/48 | 47/50 · 47/50 | 136/136 · 135/135 | 0/42 · 0/41 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 42 | B | 1/1/1 | 4/5/5 | 23/24/23 | 48/49/47 | 47/50 · 46/50 | 136/136 · 135/135 | 0/42 · 0/41 | 2/2 · 2/2 | 2/150 · 2/150 |
+| 43 | A | 1/1/1 | 5/5/5 | 25/25/25 | 50/50/50 | 50/50 · 49/50 | 133/136 · 134/136 | 2/42 · 1/42 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 43 | B | 1/1/1 | 5/5/5 | 25/25/25 | 50/50/50 | 50/50 · 49/50 | 133/136 · 134/136 | 2/42 · 1/42 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 44 | A | 1/1/1 | 5/5/5 | 25/25/25 | 49/49/49 | 48/50 · 47/50 | 138/138 · 136/136 | 0/44 · 0/42 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 44 | B | 1/1/1 | 5/5/5 | 24/24/24 | 48/48/48 | 47/50 · 46/50 | 138/138 · 136/136 | 0/44 · 0/42 | 2/2 · 2/2 | 4/150 · 4/150 |
+| 45 | A | 1/1/1 | 5/5/5 | 24/23/23 | 49/48/48 | 48/50 · 48/50 | 135/135 · 135/135 | 0/42 · 0/42 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 45 | B | 1/1/1 | 5/5/5 | 24/23/23 | 49/48/48 | 48/50 · 48/50 | 135/135 · 135/135 | 0/42 · 0/42 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 46 | A | 1/1/1 | 5/5/5 | 25/25/25 | 50/50/50 | 49/50 · 48/50 | 138/138 · 138/138 | 0/44 · 0/44 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 46 | B | 1/1/1 | 5/5/5 | 25/25/25 | 50/50/50 | 49/50 · 48/50 | 138/138 · 138/138 | 0/44 · 0/44 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 47 | A | 1/1/1 | 5/5/5 | 25/25/25 | 50/50/50 | 50/50 · 50/50 | 137/137 · 137/137 | 0/43 · 0/43 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 47 | B | 1/1/1 | 5/5/5 | 25/25/25 | 50/50/50 | 50/50 · 50/50 | 137/137 · 137/137 | 0/43 · 0/43 | 2/2 · 2/2 | 0/150 · 0/150 |
+
+In a separate run with three revisions of the same rule, every seed and track answered all three versions correctly after each restart. Each track scored 18/18 on each question type, with 0/54 old answers per wording. Replacing the inverse blocks with identity gave the same final A scores on all six seeds. The calibration benefit is unproven.
+
+The worst-probe guard rejected round 18 on seed 42 and rounds 15 and 49 on seed 44. Rejections count against the requested targets. On seed 43, round 46 passed the guard with a worst increase of 0.177 nats, below 0.25, yet changed an unrelated fact. Both tracks lost previously correct answers.
+
+The phrase cost below uses d=2560, role rank 16 and span width 5. Each read is one token at one routing step, including candidate key probes. The full model also pays for the base router and index refreshes.
+
+| Phrase configuration | Stored weights | Active per read | FP32 inverse |
+|---|---:|---:|---:|
+| Dense, theoretical | 524,288,000 | 524,288,000 | 6.25 GiB |
+| 1,024 units, rank 16, K=4, measured | 212,074,496 | 1,123,328 | 1 MiB |
+| 10,240 units, rank 128, K=4, projected | 16,965,959,680 | 6,922,240 | 640 MiB |
+
+At 1,024 units the exact nearest unit was in the indexed Top-4 for 96/96 perturbed known directions and 31/96 random directions. The transfer model used exact search on a single page. It assigned a separate direction to each of 432 atomic examples. Expansion to two pages and quantization of the new page preserved inference counts. Seed 47 lost one direct answer on expansion (72/72 to 71/72). Sparse recall at scale and knowledge compression remain open.
+
+The same initial joint weights were evaluated on the complete WikiText-103 validation split. Mean activation including keys differed by less than 0.8%. **All three seeds regressed** against the matched static model.
+
+| Seed | Static PPL | Joint PPL | Change |
+|---|---:|---:|---:|
+| 42 | 43.0743 | 48.1832 | +11.86% |
+| 43 | 43.7924 | 49.3199 | +12.62% |
+| 44 | 44.0336 | 48.6339 | +10.45% |
+
+The full suite passed 93 tests on the RTX 3080 Ti server, with one Starlette test client deprecation warning.
+
+[Architecture, raw counts, ablations and reproduction](ARCHITECTURE.md#10-paged-phrase-transitions)
+
 ## Multi-relation transfer with multi_rel_v3
+
+The following measurements are historical Sprint 3 results. Current calibration always excludes held-out atomic prompts, including when using the legacy `--precondition all` spelling.
 
 This is the default transfer benchmark. The v2 byte BPE encodes the synthetic people, attributes and answers as two or three tokens. Each person has three independent relations. Only the 48 training people have composition targets. The 24 held-out people receive atomic supervision. Training resamples both links on training people and differentiates through a temporary transition fit using token cross-entropy. There are no depth labels or fixed token embeddings.
 
@@ -94,7 +158,7 @@ Seeds 42–46 scored 360/360 on both held-out inference and rephrasing before an
 | Preconditioned | B | 25 | 125/125 | 125/125 | 125/125 | 0/375 | 1065/1065 | 0/470 | 5/5 |
 | Preconditioned | B | 50 | 250/250 | 250/250 | 250/250 | 0/750 | 690/690 | 0/220 | 5/5 |
 
-The optional preconditioner uses one fixed inverse second moment estimated from 432 training prompts, including held-out atomic prompts. It adds 16 MiB of offline state and never enters generation. The plain rule needs no such statistic. The validation guard alone did not catch the accumulated errors. [Per-seed results, setup and ablations](ARCHITECTURE.md#8-multi-relation-transfer) cover both rules.
+The historical preconditioner used one fixed inverse second moment estimated from 432 prompts, including held-out atomic prompts. It adds 16 MiB of offline state and never enters generation. The plain rule needs no such statistic. The validation guard alone did not catch the accumulated errors. [Per-seed results, setup and ablations](ARCHITECTURE.md#8-multi-relation-transfer) cover both rules.
 
 With `--precondition disjoint`, only 288 prompts from the training families contribute to calibration. At 50 edits Track A retained 244/250 inference answers, 682/690 controls and all five first edits. Crosstalk was 6/220. Reducing calibration coverage weakens protection.
 
@@ -104,9 +168,9 @@ A separate diagnostic with seed 47 scored 68/72 on pre-edit inference and 3/5 af
 
 For new models, `scripts/train_srg.py --contextual-routing --span-interaction 1.5` enables the continuous pathway. Add `--gated-context` for learned residual scales. Use `--write-context-gate` to add a learned turn-level gate. Meta-training accepts `category` for balanced sampling, `should_write` for the label, `--gate-weight` for the gate loss and `--writer-only` for updating only the writer. Meta-only runs inherit the architecture of the source checkpoint.
 
-With 100 writer training steps and no force flag, the slot and context gates triggered on 48/60 and 51/60 corrections, 45/60 and 42/60 statements, 20/60 and 9/60 hypotheticals, and 0/60 casual turns each. Neither got an immediate correction right in 60 probes. One confirmed label per seed produced 15/15 exact cold answers with 1,425/1,425 controls preserved for each writer. Durable learning still requires a supplied correction.
+With 100 writer training steps and no force flag, the slot and context gates triggered on 48/60 and 51/60 corrections, 45/60 and 42/60 statements, 20/60 and 9/60 hypotheticals, and 0/60 casual turns each. Neither got an immediate correction right in 60 probes. One confirmed label per seed produced 15/15 exact cold answers with 1,425/1,425 controls preserved for each writer. This earlier path required a supplied correction for durable learning.
 
-On [WikiText-103 validation](ARCHITECTURE.md#9-wikitext-103-paired-language-modeling), mean subword PPL was 21.51428 for static SRG, 22.45152 for context, 22.47630 with pairwise interactions and 21.26208 with interactions plus learned residual scales. Seed 44 still regressed by 0.01858 in the last comparison. The separately trained models used 358,400 training tokens each and 128-token windows. The contextual models have more parameters. Multi-GPU training and joint transfer and language performance on one checkpoint remain unverified.
+On [WikiText-103 validation](ARCHITECTURE.md#9-wikitext-103-paired-language-modeling), mean subword PPL was 21.51428 for static SRG, 22.45152 for context, 22.47630 with pairwise interactions and 21.26208 with interactions plus learned residual scales. Seed 44 still regressed by 0.01858 in the last comparison. The separately trained models used 358,400 training tokens each and 128-token windows. The contextual models have more parameters. These runs used separate checkpoints. Sprint 4 evaluates both capabilities together. Multi-GPU training remains untested.
 
 ## Blind composition with compositional_v2
 

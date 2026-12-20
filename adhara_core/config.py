@@ -84,6 +84,8 @@ class SRGConfig:
     aligned_routing: bool = False
     contextual_routing: bool = False
     span_width: int = 5
+    span_top_k: int = 0  # zero preserves the legacy checkpoint layout
+    span_search_bands: int = 16
     role_rank: int = 16
     span_interaction: float = 0.0
     gated_context: bool = False
@@ -111,6 +113,14 @@ class SRGConfig:
     preset_name: str = "verify_0.1b"
 
     def __post_init__(self) -> None:
+        if self.span_top_k < 0 or self.span_top_k > self.init_pages * self.page_size - self.writable_slots:
+            raise ValueError("invalid span dispatch budget")
+        if not 1 <= self.span_search_bands <= 64:
+            raise ValueError("span_search_bands must be between 1 and 64")
+        if self.span_top_k and self.span_interaction:
+            raise ValueError("span_interaction applies only to the dense transition")
+        if self.span_top_k and not self.contextual_routing:
+            raise ValueError("span dispatch requires contextual routing")
         if self.contextual_routing and (self.aligned_routing or not self.tie_embeddings):
             raise ValueError("contextual routing needs tied embeddings and replaces aligned routing")
         if (self.gated_context or self.span_interaction) and not self.contextual_routing:
@@ -160,9 +170,14 @@ class SRGConfig:
         return self.d_model // self.delta_heads
 
     @property
+    def span_dim(self) -> int:
+        return min(128, self.d_model) + self.role_rank
+
+    @property
     def params_per_unit(self) -> int:
         # U (r*d) + G (r*d) + V (d*r) + E (d_r*r) + k_in (d_r)
-        return (3 * self.unit_rank * self.d_model) + (self.d_routing * self.unit_rank) + self.d_routing
+        return ((3 * self.unit_rank * self.d_model) + (self.d_routing * self.unit_rank) + self.d_routing
+                + (self.unit_rank * (self.span_dim + self.span_width * self.d_model) if self.span_top_k else 0))
 
     @property
     def params_per_page(self) -> int:

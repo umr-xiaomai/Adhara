@@ -28,6 +28,47 @@ import torch.nn.functional as F
 from .config import SRGConfig
 
 
+class SpanRows(nn.Module):
+    """Local nonlinear rank features and their continuous multi-offset emissions."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        n, k = cfg.page_size, cfg.unit_rank
+        self.keys = nn.Parameter(F.normalize(torch.randn(n, k, cfg.span_dim), dim=-1))
+        self.values = nn.Parameter(torch.randn(n, k, cfg.span_width * cfg.d_model) * 0.02)
+        self.register_buffer("quantized", torch.empty(0, dtype=torch.int8))
+        self.register_buffer("scales", torch.empty(0))
+
+    def _apply(self, fn, recurse=True):
+        scales = self.scales
+        super()._apply(fn, recurse=recurse)
+        self.scales = scales.to(self.scales.device)
+        return self
+
+    def freeze(self):
+        self.quantized, self.scales = UnitPage._quantize_per_unit(self.values)
+        self.values = None
+        self.keys.requires_grad_(False)
+
+    def unfreeze(self, dtype):
+        self.values = nn.Parameter((self.quantized.float() * self.scales).to(dtype))
+        self.keys.requires_grad_(True)
+        self.quantized = self.quantized.new_empty(0)
+        self.scales = self.scales.new_empty(0)
+
+    def emit(self, ids, h):
+        # Cap temporary gathers even when one direction emits a long span.
+        width = self.quantized.size(-1) if self.values is None else self.values.size(-1)
+        batch = max(1, (8 << 20) // (width * h.size(-1)))
+        if len(ids) > batch:
+            return torch.cat([self.emit(i, w) for i, w in zip(ids.split(batch), h.split(batch))])
+        if self.values is not None:
+            rows = self.values.index_select(0, ids)
+        else:
+            rows = self.quantized.index_select(0, ids).float() * self.scales.index_select(0, ids)
+        return torch.bmm(h.to(rows.dtype).unsqueeze(1), rows).squeeze(1)
+
+
 class UnitPage(nn.Module):
     """Contiguous tensor page holding ``page_size`` fine-grained compute units."""
 
@@ -41,6 +82,7 @@ class UnitPage(nn.Module):
         *,
         active_count: int | None = None,
         writable_count: int = 0,
+        config: SRGConfig | None = None,
     ) -> None:
         super().__init__()
         self.page_size = int(page_size)
@@ -92,6 +134,11 @@ class UnitPage(nn.Module):
         self.register_buffer("paired_global_id", torch.full((self.page_size,), -1, dtype=torch.long))
 
         self._reset_weights()
+        self.span = SpanRows(config) if config and config.span_top_k else None
+        if self.span is not None:
+            with torch.no_grad():
+                self.span.keys[self.writable_mask] = 0
+                self.span.values[self.writable_mask] = 0
 
     def _reset_weights(self) -> None:
         assert self.U is not None and self.G is not None and self.V is not None and self.E is not None
@@ -135,6 +182,8 @@ class UnitPage(nn.Module):
         """Freeze and quantize page weights to INT8, releasing full float tensors & optimizer state."""
         if self.is_int8_frozen:
             return {"before_bytes": self.storage_bytes(), "after_bytes": self.storage_bytes()}
+        if self.span is not None and self.span.keys[self.writable_mask].count_nonzero():
+            raise ValueError("clear or consolidate writable spans before freezing")
         before = self.storage_bytes()
         assert self.U is not None and self.G is not None and self.V is not None and self.E is not None
         self.U_q, self.U_scale = self._quantize_per_unit(self.U)
@@ -149,6 +198,8 @@ class UnitPage(nn.Module):
         self.k_in.requires_grad_(False)
         self.lock_factor.fill_(1.0)
         self.writable_mask.zero_()
+        if self.span is not None:
+            self.span.freeze()
         self.is_int8_frozen = True
         return {"before_bytes": before, "after_bytes": self.storage_bytes()}
 
@@ -169,6 +220,8 @@ class UnitPage(nn.Module):
         self.V_scale = torch.empty(0, device=dev, dtype=torch.float32)
         self.E_q = torch.empty(0, device=dev, dtype=torch.int8)
         self.E_scale = torch.empty(0, device=dev, dtype=torch.float32)
+        if self.span is not None:
+            self.span.unfreeze(dtype)
         self.k_in.requires_grad_(True)
         self.is_int8_frozen = False
 
@@ -199,10 +252,14 @@ class UnitPage(nn.Module):
 
     def logical_param_count(self) -> int:
         per_unit = (3 * self.unit_rank * self.d_model) + (self.d_routing * self.unit_rank) + self.d_routing
-        return self.page_size * per_unit
+        extra = 0 if self.span is None else self.span.keys.numel() + (
+            self.span.quantized.numel() if self.is_int8_frozen else self.span.values.numel())
+        return self.page_size * per_unit + extra
 
     def storage_bytes(self) -> int:
         total = self.k_in.numel() * self.k_in.element_size()
+        if self.span is not None:
+            total += sum(t.numel() * t.element_size() for t in self.span.state_dict().values())
         if not self.is_int8_frozen:
             for p in (self.U, self.G, self.V, self.E):
                 if p is not None:
@@ -251,7 +308,7 @@ class PagedUnitPool(nn.Module):
                     self.unit_rank,
                     self.n_steps,
                     active_count=self.page_size,
-                    writable_count=w_cnt,
+                    writable_count=w_cnt, config=config,
                 )
             )
         if remaining_writable > 0:
@@ -259,11 +316,16 @@ class PagedUnitPool(nn.Module):
                 take = min(self.page_size, remaining_writable)
                 if take > 0:
                     page.writable_mask[self.page_size - take :] = True
+                    if page.span is not None:
+                        with torch.no_grad():
+                            page.span.keys[-take:] = 0
+                            page.span.values[-take:] = 0
                     remaining_writable -= take
                 if remaining_writable <= 0:
                     break
 
         self.pages = nn.ModuleList(pages)
+        self._span_index = {}
 
     @property
     def num_pages(self) -> int:
@@ -281,6 +343,158 @@ class PagedUnitPool(nn.Module):
         masks = [p.active_mask & p.writable_mask for p in self.pages]
         full = torch.cat(masks, dim=0)
         return torch.nonzero(full, as_tuple=False).squeeze(-1).to(device)
+
+    @torch.no_grad()
+    def span_candidate(self, key, value):
+        slots = self.writable_slot_ids()
+        if not len(slots) or not torch.isfinite(key).all() or not torch.isfinite(value).all():
+            return {}
+        current = self._span_keys(slots * self.unit_rank)
+        scores = F.cosine_similarity(current.float(), key.float()[None], dim=-1)
+        empty = (current.abs().sum(-1) == 0).nonzero().flatten()
+        best = int(scores.argmax())
+        if scores[best] < 0.94:
+            best = int(empty[0]) if len(empty) else int(scores.argmin())
+        return {int(slots[best]): {"span_key": key.detach(), "span_value": value.flatten().detach()}}
+
+    @property
+    def span_probe_count(self):
+        # Each ordering probes at most 128 directions, regardless of page count.
+        return min(self.total_slots * self.unit_rank,
+                   128 * self.config.span_search_bands + self.config.span_top_k * self.unit_rank)
+
+    def _sign_codes(self, x):
+        # Interleave coordinates from across the entire address. These codes
+        # only prune candidates. Scores and transitions remain continuous.
+        bits = torch.arange(16, device=x.device)
+        bands = self.config.span_search_bands
+        # Interleaved coordinates in each group of four, with a rotation
+        # and a different stride for each additional group.
+        group = torch.arange(bands, device=x.device)
+        base = (bits[:, None] * 4 + group % 4) * x.size(-1) // 64
+        cols = (base + (group // 4) * (bits[:, None].square() + 7)) % x.size(-1)
+        sign = (x.index_select(1, cols.flatten()) >= 0).view(-1, 16, bands)
+        return (sign.long() << bits[None, :, None]).sum(1).T.contiguous()
+
+    @torch.no_grad()
+    def _span_order(self, locked_only):
+        # Rebuild on key/occupancy mutation, page growth, or device changes.
+        # Only derived integer permutations are cached, never query data.
+        tensors = [t for p in self.pages for t in (p.span.keys, p.active_mask, p.writable_mask)]
+        stamp = tuple((t.device, t.data_ptr(), t._version) for t in tensors if not t.is_inference())
+        stamp = (self.config.span_search_bands, *stamp)
+        cached = self._span_index.get(locked_only)
+        if len(stamp) == 1 + len(tensors) and cached and stamp == cached[0]:
+            return cached[1]
+        codes, directions = [], []
+        for index, page in enumerate(self.pages):
+            keys = page.span.keys.flatten(0, 1)
+            active = page.active_mask & ~page.writable_mask if locked_only else page.active_mask
+            ids = torch.where(active.repeat_interleave(self.unit_rank) & keys.ne(0).any(-1))[0]
+            codes.append(self._sign_codes(keys[ids]))
+            directions.append(ids + index * self.page_size * self.unit_rank)
+        sorted_codes, order = torch.cat(codes, 1).sort(1)
+        result = sorted_codes, torch.cat(directions)[order]
+        self._span_index[locked_only] = (stamp, result)
+        return result
+
+    def _span_keys(self, indices):
+        # Gather directions from their owning pages without stacking the pool.
+        width = self.page_size * self.unit_rank
+        flat = indices.flatten()
+        keys = self.pages[0].span.keys.new_empty(len(flat), self.config.span_dim)
+        for i, page in enumerate(self.pages):
+            which = torch.where((flat >= i * width) & (flat < (i + 1) * width))[0]
+            keys[which] = page.span.keys.flatten(0, 1)[flat[which] - i * width]
+        return keys.view(*indices.shape, -1)
+
+    @torch.no_grad()
+    def _span_shortlist(self, flat, writable, locked_only):
+        codes, order = self._span_order(locked_only)
+        k = self.config.span_top_k
+        if not codes.size(1):
+            return torch.arange(k, device=flat.device).expand(len(flat), -1)
+        pos = torch.searchsorted(codes, self._sign_codes(flat))
+        size = min(128, codes.size(1))
+        start = (pos - size // 2).clamp(0, codes.size(1) - size)
+        window = start[..., None] + torch.arange(size, device=flat.device)
+        candidates = order.gather(1, window.flatten(1)).view_as(window).transpose(0, 1).flatten(1)
+        units = candidates // self.unit_rank
+        vectors = F.normalize(self._span_keys(candidates).float(), dim=-1)
+        scores = (vectors * flat[:, None]).sum(-1) + 0.18 * writable[units, 0]
+        # Reduce duplicates across bands and directions before selecting seats.
+        ordered, perm = scores.sort(dim=1, descending=True)
+        ranked = units.gather(1, perm)
+        # Pick the first occurrence of each id in descending score order.
+        grouped, ranks = ranked.sort(dim=1, stable=True)
+        repeated = F.pad(grouped[:, 1:] == grouped[:, :-1], (1, 0))
+        unique_scores = ordered.gather(1, ranks).masked_fill(repeated, -torch.inf)
+        chosen = unique_scores.topk(min(k, grouped.size(1)), 1)
+        selected = grouped.gather(1, chosen.indices)
+        if chosen.values.size(1) < k or not chosen.values.isfinite().all():
+            # Only needed on nearly empty pages or concentrated buckets.
+            best = flat.new_full((len(flat), self.total_slots), -torch.inf)
+            best.scatter_reduce_(1, units, scores, reduce="amax")
+            return best.topk(k, 1).indices
+        return selected
+
+    def span_features(self, address, *, locked_only=False):
+        """Exact on small banks. Bound the number of key probes on larger pools."""
+        flat = address.reshape(-1, self.config.span_dim).float()
+        if self.span_probe_count < self.total_slots * self.unit_rank:
+            writable = torch.cat([p.writable_mask for p in self.pages])[:, None]
+            active = torch.cat([p.active_mask for p in self.pages])[:, None]
+            if locked_only:
+                active = active & ~writable
+            indices, weights = [], []
+            for batch in flat.split(64):
+                ids = self._span_shortlist(batch, writable, locked_only)
+                offsets = torch.arange(self.unit_rank, device=flat.device)
+                keys = self._span_keys(ids[..., None] * self.unit_rank + offsets)
+                valid = active[ids] & keys.ne(0).any(-1)
+                scores = (F.normalize(keys.float(), dim=-1) * batch[:, None, None]).sum(-1)
+                selected = (scores + 0.18 * writable[ids]).masked_fill(~valid, -torch.inf)
+                indices.append(ids)
+                weights.append(self._span_weights(selected, batch))
+            return torch.cat(indices), torch.cat(weights)
+        keys = torch.cat([page.span.keys for page in self.pages], 0)
+        valid = torch.cat([p.active_mask for p in self.pages])[:, None] & (keys.abs().sum(-1) > 0)
+        writable = torch.cat([p.writable_mask for p in self.pages])[:, None]
+        if locked_only:
+            valid = valid & ~writable
+        score = F.linear(flat, F.normalize(keys.float().flatten(0, 1), dim=-1))
+        score = score.view(-1, self.total_slots, self.unit_rank)
+        # A nearby temporary correction has precedence over a stale locked read.
+        score = (score + 0.18 * writable).masked_fill(~valid, -torch.inf)
+        ids = score.amax(-1).topk(self.config.span_top_k, -1).indices
+        selected = score.gather(1, ids.unsqueeze(-1).expand(-1, -1, self.unit_rank))
+        return ids, self._span_weights(selected, flat)
+
+    @staticmethod
+    def _span_weights(selected, flat):
+        logits = (selected * 32).flatten(1)
+        h = logits.masked_fill(~logits.isfinite().any(1, keepdim=True), 0).softmax(-1)
+        h = h.masked_fill(~logits.isfinite(), 0) * flat.abs().sum(-1, keepdim=True).gt(0)
+        return h.view_as(selected)
+
+    def read_spans(self, address, *, trace=None, locked_only=False):
+        ids, h = self.span_features(address, locked_only=locked_only)
+        if trace is not None:
+            trace.append(ids.view(*address.shape[:-1], -1).detach())
+        out = address.new_zeros((ids.size(0), self.config.span_width * self.d_model))
+        for i, page in enumerate(self.pages):
+            local = ids - i * self.page_size
+            rows, cols = torch.where((local >= 0) & (local < self.page_size))
+            emission = page.span.emit(local[rows, cols], h[rows, cols])
+            out.index_add_(0, rows, emission.to(out.dtype))
+        return out.view(*address.shape[:-1], self.config.span_width, self.d_model)
+
+    @torch.no_grad()
+    def clear_span_slots(self):
+        for page in self.pages:
+            if page.span is not None and not page.is_int8_frozen:
+                page.span.keys[page.writable_mask] = 0
+                page.span.values[page.writable_mask] = 0
 
     def _collect_routing_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         all_keys = torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0)
@@ -623,7 +837,7 @@ class PagedUnitPool(nn.Module):
                 self.unit_rank,
                 self.n_steps,
                 active_count=0,
-                writable_count=0,
+                writable_count=0, config=self.config,
             ).to(device=device, dtype=dtype)
             new_page_idx = len(self.pages)
             self.pages.append(new_page)
@@ -726,6 +940,14 @@ class PagedUnitPool(nn.Module):
             p_page.k_in.data[pl_idx].copy_(k_parent.to(p_page.k_in.dtype))
             c_page.k_in.data[cl_idx].copy_(k_child.to(c_page.k_in.dtype))
 
+            if p_page.span is not None and target_writable:
+                c_page.span.keys[cl_idx].zero_()
+                c_page.span.values[cl_idx].zero_()
+            elif p_page.span is not None:
+                c_page.span.keys[cl_idx].copy_(p_page.span.keys[pl_idx])
+                values = (p_page.span.quantized[pl_idx].float() * p_page.span.scales[pl_idx]
+                          if p_page.is_int8_frozen else p_page.span.values[pl_idx])
+                c_page.span.values[cl_idx].copy_(values)
             c_page.balance_bias[cl_idx] = p_page.balance_bias[pl_idx]
             c_page.usage_ema[cl_idx] = p_page.usage_ema[pl_idx] * 0.5
             p_page.usage_ema[pl_idx] = p_page.usage_ema[pl_idx] * 0.5
@@ -959,6 +1181,11 @@ class PagedUnitPool(nn.Module):
             if page.is_int8_frozen or not bool(page.writable_mask[l_idx].item()):
                 continue
             assert page.V is not None and page.E is not None
+            if "span_key" in upd:
+                page.span.keys[l_idx, 0].copy_(upd["span_key"])
+                page.span.values[l_idx, 0].copy_(upd["span_value"])
+                committed += 1
+                continue
             page.k_in.data[l_idx].copy_(upd["k"].to(device=page.k_in.device, dtype=page.k_in.dtype))
             page.V.data[l_idx].copy_(upd["V"].to(device=page.V.device, dtype=page.V.dtype))
             page.E.data[l_idx].copy_(upd["E"].to(device=page.E.device, dtype=page.E.dtype))
@@ -980,6 +1207,9 @@ class PagedUnitPool(nn.Module):
                 "V": page.V.data[l_idx].detach().float().clone(),
                 "E": page.E.data[l_idx].detach().float().clone(),
             }
+            if page.span is not None:
+                snap[gid].update(span_keys=page.span.keys[l_idx].float().clone(),
+                                 span_values=page.span.values[l_idx].float().clone())
         return snap
 
     @torch.no_grad()
@@ -989,6 +1219,9 @@ class PagedUnitPool(nn.Module):
             page = self.pages[p_idx]
             if page.is_int8_frozen or page.V is None or page.E is None:
                 continue
+            if "span_keys" in vals:
+                page.span.keys[l_idx].copy_(vals["span_keys"])
+                page.span.values[l_idx].copy_(vals["span_values"])
             page.k_in.data[l_idx].copy_(vals["k"].to(device=page.k_in.device, dtype=page.k_in.dtype))
             page.V.data[l_idx].copy_(vals["V"].to(device=page.V.device, dtype=page.V.dtype))
             page.E.data[l_idx].copy_(vals["E"].to(device=page.E.device, dtype=page.E.dtype))
@@ -1034,6 +1267,9 @@ class PagedUnitPool(nn.Module):
                 d_page.k_in.data[dl_idx].copy_(new_k.to(d_page.k_in.dtype))
                 d_page.active_mask[dl_idx] = True
                 d_page.writable_mask[dl_idx] = True
+                if d_page.span is not None:
+                    d_page.span.keys[dl_idx].zero_()
+                    d_page.span.values[dl_idx].zero_()
                 d_page.lock_factor[dl_idx] = 0.0
                 d_page.balance_bias[dl_idx] = 0.0
                 d_page.usage_ema[dl_idx] = 0.05
@@ -1083,6 +1319,9 @@ class PagedUnitPool(nn.Module):
         total_pool = sum(p.logical_param_count() for p in self.pages)
         active_units = self.active_unit_count()
         active_per_step = min(self.top_k, max(1, active_units)) * per_unit
+        if self.config.span_top_k:
+            active_per_step += self.config.span_top_k * self.unit_rank * self.d_model * self.config.span_width
+            active_per_step += self.span_probe_count * self.config.span_dim
         active_all_steps = active_per_step * self.n_steps
         frozen_pages = sum(1 for p in self.pages if p.is_int8_frozen)
         storage_bytes = sum(p.storage_bytes() for p in self.pages)

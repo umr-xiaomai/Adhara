@@ -2,6 +2,8 @@
 
 [English](README.md) · [中文](README_ZH.md) · [Contributing](CONTRIBUTING.md)
 
+[Sprint 4 measurements and reproduction](#10-paged-phrase-transitions) cover the joint checkpoint, language modeling, writing and cold transfer.
+
 ## 1. Execution and state
 
 [AdharaSRG](adhara_core/model.py) reuses the same sequence operators and paged compute units over multiple routing steps. A token carries a hidden vector and a normalized routing vector. Every step selects sequence operators, then compute units. The selected units emit residual content updates and routing transitions. Both paths influence the next step.
@@ -9,7 +11,7 @@
 - [SequenceOpPool](adhara_core/sequence_ops.py) shares a latent KV projection within a routing step. Causal attention uses M-RoPE. Gated DeltaNet uses a recurrent state and short convolution. Packed documents use `<BOS>` boundaries. Decode retains per-step attention and recurrent states within one generation.
 - [PagedUnitPool](adhara_core/unit_pool.py) uses normalized SwiGLU activations. It gathers selected weights by page and groups tokens by unit. Each unit contains a routing key, `U/G` inputs, a content matrix `V` and a routing matrix `E`. Paired units compete for a seat until their keys diverge. The output gate normalizes over the chosen units.
 - [Audit](adhara_core/audit.py) records selected operator and unit IDs. `ablate_transitions=True` disables both unit and sequence transitions. The reported change rate compares ranked positions and can include reordering.
-- [Runtime](adhara_core/serve.py) accepts one user message. The write head sees user tokens only. A permitted candidate updates `k_in`, `V` and `E` after generation. The request cannot enable writes on an untrained runtime. The CLI operator can set `--force-online-write`. Training metadata defaults to false for older checkpoints.
+- [Runtime](adhara_core/serve.py) accepts one user message. The write head sees user tokens only. A permitted candidate updates writable phrase keys and values in paged mode or `k_in`, `V` and `E` on the original path after generation. The request cannot enable writes on an untrained runtime. The CLI operator can set `--force-online-write`. Training metadata defaults to false for older checkpoints.
 
 ## 2. Default layerless execution graph
 
@@ -58,7 +60,7 @@ Each non-reentrant checkpoint segment binds its own first-entry flag. Only the o
 
 ### 3.2 Supervised writer training
 
-`scripts/train_srg.py --stage all` runs language pretraining and `train_episodic_correction_meta`. `--stage pretrain` skips the latter. `--stage meta --model-dir PATH` loads an existing portable checkpoint. Explicit `--meta-file` rows contain `teach`, `query`, `answer` and optional `distractor`, `category` and `should_write`. A teaching turn produces a differentiable slot overlay. The answer loss is computed on a separate prompt without history. A negative episode penalizes the write gates. Categories balance the batch sampler. `--gate-weight` adds BCE on the peak slot gate. `--writer-only` selects the writer parameters. By default training updates all trainable parameters. It sets `online_write_trained` only after supervised writer gradients. `model.pt` carries this flag. The in-memory update path and the writer training path are tested separately.
+`scripts/train_srg.py --stage all` runs language pretraining and `train_episodic_correction_meta`. `--stage pretrain` skips the latter. `--stage meta --model-dir PATH` loads an existing portable checkpoint. Explicit `--meta-file` rows contain `teach`, `query`, `answer` and optional `distractor`, `category` and `should_write`. A teaching turn produces a differentiable slot overlay. The answer loss is computed on a separate prompt without history. A negative episode penalizes the write gates. Categories balance the batch sampler. `--gate-weight` adds BCE on the peak slot gate. `--writer-only` selects the writer parameters. Legacy training updates all trainable parameters by default. The paged writer trains only the write head as described in section 10. It sets `online_write_trained` only after supervised writer gradients. `model.pt` carries this flag. The in-memory update path and the writer training path are tested separately.
 
 ### 3.3 Bounded growth and activation accounting
 
@@ -282,6 +284,8 @@ Publication under the lock stages files next to the destination. The first publi
 The service regression covers a byte-level multi-token edit, a held-out prompt and an independent CPU reload. Three additional runs started from the aligned pre-edit checkpoints for seeds 42–44, explicitly enabled the experimental writer, supplied one confirmed premise, used idle publication and reloaded all three checkpoints in fresh CPU processes. Each produced 8/8 correct answers across the edited and control families. The supplied label drives durable learning. These runs check orchestration with a forced writer and do not measure unassisted truth selection.
 
 ## 8. Multi-relation transfer
+
+Sections 8 and 9 preserve Sprint 3 measurements. The original full calibration is archived. The current `--precondition` flag and the implicit benchmark always exclude held-out atomic questions. The historical commands below therefore use training-only calibration on current code.
 
 ### Continuous transitions
 
@@ -670,7 +674,7 @@ The static SRG and three variants start with the same shared backbone tensors fo
 | 44 | 21.36364 | 23.20134 | 22.43875 | 21.38222 | 21.41279 | 24.17140 |
 | Mean | 21.51428 | 22.45152 | 22.47630 | 21.26208 | | |
 
-Full coupling regressed on average, including all three interaction runs. The learned scales improved mean PPL by 0.25220. Seed 44 still regressed by 0.01858. Its feedback scale was −0.0061, compared with −0.3752 and −0.4154 for seeds 42 and 43. Disabling feedback had little effect on that seed. A strict per-seed non-regression criterion failed. The gated model has 2,350,193 parameters versus 1,026,274 for static SRG. The comparison holds token budget fixed and allows different capacity and compute. These are exploratory short-window runs. Longer context, full-corpus training and a single checkpoint jointly demonstrating both capabilities remain untested.
+Full coupling regressed on average, including all three interaction runs. The learned scales improved mean PPL by 0.25220. Seed 44 still regressed by 0.01858. Its feedback scale was −0.0061, compared with −0.3752 and −0.4154 for seeds 42 and 43. Disabling feedback had little effect on that seed. A strict per-seed non-regression criterion failed. The gated model has 2,350,193 parameters versus 1,026,274 for static SRG. The comparison holds token budget fixed and allows different capacity and compute. These are exploratory short-window runs. Section 10 evaluates a joint checkpoint under a different tokenizer and training budget. Full-corpus training remains untested.
 
 ~~~bash
 for seed in 42 43 44; do
@@ -686,3 +690,207 @@ Omit `--gated-context` to test full coupling. For plain context, also omit `--sp
 ### Scaling constraints
 
 The training entry point still uses one device. The dense transition costs $L r d^2$ parameters. The optional offline inverse second moment costs $(rd)^2$ elements. With $d=2560$, $L=5$ and $r=16$ these add 524,288,000 parameters and 6.25 GiB of FP32 optimizer-side metric storage before factorization workspace. Full update snapshots, causal pooling, per-position forecasts and inter-rank synchronization of selected rows and growth decisions need independent memory and throughput tests. No distributed throughput or multi-GPU correctness claim follows from these runs.
+
+## 10. Paged phrase transitions
+
+### Data flow and isolation
+
+`span_top_k > 0` selects paged transitions. `span_top_k=0` preserves old checkpoint layouts. In paged mode the dense transition is absent from both the parameters and the state dictionary. The residual stream, sequence operators and ordinary unit updates remain active.
+
+~~~mermaid
+flowchart TD
+    U["Current user tokens"] --> X["Token embeddings and residual stream"]
+    X --> S["SequenceOpPool and base unit updates"]
+    S --> F["Segmented content and role pooling"]
+    F --> A["Continuous address"]
+    A --> P["PagedUnitPool • Top-K phrase units"]
+    P --> H["Multi-offset latent vectors"]
+    H --> A
+    H --> G["Learned step mixture and causal offsets"]
+    S --> L["Tied language logits"]
+    G --> L
+    L --> R["Reply"]
+    U --> W["User-only writer and context gate"]
+    W --> T["Temporary rows in the same pages"]
+    T --> P
+    T --> C["Optional label-free consolidation"]
+    C --> O["Private copy and atomic publication"]
+    V["Confirmed feedback and validation probes"] --> O
+    O --> P
+    S --> D["Optional session matrices"]
+    R --> D
+    D --> S
+~~~
+
+A page stores keys of shape `N × r × (min(d,128)+role_rank)` and values of shape `N × r × (width*d)`. The first address joins pooled contextual content with a learned role. Subsequent content comes from continuous feedback. No intermediate token is decoded for routing. Learned depth probabilities mix a fixed number of reads. The language prediction includes both the residual logits and offset-weighted span predictions.
+
+Small banks score the compact keys exactly. Larger banks use sorted sign codes derived from the current key tensors. Each of 16 orderings probes up to 128 nearby directions, then K distinct units are rescored in continuous coordinates. The codes only shortlist candidates. Key changes invalidate the index. Building the index touches the full bank and the ordinary SRG unit router still scans its base keys. The bound below applies to phrase parameters read per step after indexing. It does not bound total latency or training memory.
+
+For a training prompt the updater estimates local features from selected directions weighted by learned depth. Each unit uses a separate FP32 block `P_i = λ (λI + Σ h_i h_iᵀ)⁻¹`, λ = 0.03. It solves a small joint system over corrected positions, then adds a residual to the corresponding locked value blocks. New units without statistics use the identity. Frozen INT8 pages are read-only. The main runs used only the 288 training-family premises for calibration, no held-out prompts, and no global inverse. A omits retention probes. B checks 143 other atomic prompts with the last accepted versions. Both tracks count rejected requests as requested revisions. The supervised guard checks muted and live mean loss and the worst per-prompt increase (default 0.25 nats). The service also checks exact decoding.
+
+Each allowed user turn proposes one address and one span. The writer is trained on the training families with query-address alignment, target-token cross-entropy, a differentiable competition with the previous forecast and write labels. At test time its sole input is the unsegmented user turn. The persistence paths start from independent copies. The autonomous path consumes populated slot tensors, checks locked-address similarity and reconstruction, clears the slots and publishes a private copy. Geometric consistency can preserve a mistaken extraction. Confirmed publication takes an explicit QA label and six independent training-family retention probes. Neither path promotes generated replies.
+
+`--session-capacity N` enables an LRU of at most N sessions by `session_id`. Each holds only per-step recurrent state matrices. `reset_session=true` starts fresh. Publication invalidates all sessions. Online writing sees only the current user turn. The reply can update session matrices. No conversation text, attention cache, convolution tail or offline queue is retrieved by generation. Permanent evaluations use empty writable slots and no sessions. Immediate probes keep only the current user write and disable further writes.
+
+### Dispatch and context cost
+
+The 2560-wide measurement isolates the phrase pool with role rank 16 and span width 5. All three seeds use 32 CUDA queries each. Counts include candidate key reads and selected values, with repeated candidate probes counted. The larger row projects the dimensions of `scale_10b` with tied embeddings and paged routing enabled. It is not a full training run.
+
+| Configuration | Stored phrase parameters | Keys / read | Values / read | Total / read | FP32 metric |
+|---|---:|---:|---:|---:|---:|
+| Historical dense, theoretical | 524,288,000 | — | 524,288,000 | 524,288,000 | 6.25 GiB |
+| 4 × 256 units, r=16, K=4, measured | 212,074,496 | 304,128 | 819,200 | 1,123,328 | 1 MiB |
+| 10 × 1024 units, r=128, K=4, projection | 16,965,959,680 | 368,640 | 6,553,600 | 6,922,240 | 640 MiB |
+
+The measured index occupies 4,128,768 bytes in addition to the local metric. For seeds 42/43/44, the exact nearest unit was in the indexed Top-4 for 32/32, 32/32 and 32/32 perturbed stored directions, but only 12/32, 10/32 and 9/32 random novel directions. This makes large-bank recall an open issue. At production dimensions even sparse dispatch can require substantial storage.
+
+The segmented parallel prefix scan combines log partitions and means, resetting on monotonically increasing document IDs. The recurrence takes linear work and space. CUDA peaks below exclude input tensors and the quadratic reference. Where peaks varied, the three values follow seed order 42 / 43 / 44. Batch size 2, feature width 128, FP32.
+
+| Length | Forward bytes | Forward + backward peak bytes | Maximum absolute error (42 / 43 / 44) |
+|---:|---:|---:|---|
+| 512 | 2,155,520 | 4,249,600 | 3.87e-7 / 3.73e-7 / 3.05e-7 |
+| 1024 | 4,291,584 | 8,478,720 | 3.73e-7 / 3.43e-7 / 3.84e-7 |
+| 2048 | 8,563,712 | 16,936,960 / 16,936,960 / 17,297,408 | 4.47e-7 / 3.28e-7 / 3.58e-7 |
+| 4096 | 17,257,472 / 17,108,992 / 17,417,216 | 34,002,944 / 33,854,464 / 33,853,440 | 5.40e-7 / 5.36e-7 / 4.32e-7 |
+
+The scan cache was 1,048 bytes. Each joint model held 32,768 bytes of session matrices at turns 10, 100 and 1000 with identical permanent tensors. This measures state size and isolation. Pronoun resolution quality is unmeasured. The separate latent attention operator can still require quadratic work.
+
+### Joint training and language modeling
+
+All training and evaluation ran on one RTX 3080 Ti server. Independent one-use CPU children loaded portable checkpoints for transfer and publication tests. A clean process evaluated each language arm on CUDA. The same joint `model.pt` digest identifies its language, dialogue and transfer runs. WikiText was evaluated at the starting checkpoint, before the edit stream.
+
+The two-step d=128 model uses one attention and one recurrent operator, four base units and two phrase units per read, one 64-unit page, rank 8 and eight writable slots. Training uses 48 people with three relations and 24 held-out people with atomic supervision only. BPE v2 represents names and attributes in two or three tokens. Training fits temporary support weights, randomizes both links on training people and marginalizes token likelihood over latent paths for 160 steps. No depth or intermediate-answer labels are used. Fitting the final page allocates one key direction and one tied-basis CE target vector sequence per atomic example (432 directions). This is high-capacity associative storage within model weights. Compression across facts and open-ended language transfer remain untested.
+
+Both main arms use the first 3,000 nonempty training rows, the same tokenizer and the same sampled WikiText windows for 350 + 192 steps of 8 × 128 tokens (555,008 tokens). The paged arm adds the path refinement and 500 writer steps. The static reference uses rank 16 and FF width 264 to match dispatch. An additional reference matches the narrower backbone at rank 8 and FF width 64. The static model stores 902,330 parameters and the paged model stores 1,365,086. Activation counts distinct logical parameters on the first 4,096 validation tokens, including routing keys. The observed peaks were 496,168 static and 496,052 paged. The full validation split uses 128-token windows, masks BOS targets and includes the final partial window. Vocabulary and corpus settings differ from section 9.
+
+| Seed | Validation tokens | Mean active static / paged | Static PPL | Same-width reference | Joint PPL | vs static | Without readout | Without span feedback or readout |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 42 | 503,315 | 487,856 / 491,659 | 43.0743 | 47.5591 | 48.1832 | +11.86% | 48.3508 | 48.6061 |
+| 43 | 503,429 | 487,794 / 485,615 | 43.7924 | 46.8513 | 49.3199 | +12.62% | 49.8094 | 50.1619 |
+| 44 | 503,454 | 489,949 / 487,620 | 44.0336 | 46.8398 | 48.6339 | +10.45% | 48.6863 | 49.1502 |
+
+Before the 192 joint rehearsal steps, PPL was 92,138.23 / 7,924.03 / 2,522.39 with mean read strengths 0.732 / 0.661 / 0.562. Removing the span logit contribution reduced these to 109.15 / 103.22 / 81.56. Rehearsal with populated pages reduced mean strengths to 0.023 / 0.049 / 0.028. The final readout helps slightly on each seed. Both the smaller backbone and the joint training procedure remain plausible contributors to the residual gap. Every seed failed the non-regression criterion.
+
+
+### Dialogue, depth and expansion
+
+Each trial starts with a fresh copy of the joint model. The same 12 links appear in the four dialogue conditions. These overlap the first 12 edits of the separate revision stream. Twelve held-out links per seed use variants 3 and 4, while training uses variants 0, 1, 2, 5 and 6. The writer receives no segmented input, query or label at service time. Each cell gives direct / explicit / implicit correct answers out of 12. The two rightmost columns count erroneous writes. There were 12/12 positive triggers for each of statements and corrections on each seed.
+
+| Seed | Statement | Correction | Autonomous cold | Confirmed cold | Hypothetical | Chat |
+|---|---|---|---|---|---:|---:|
+| 42 | 12 / 12 / 11 | 12 / 12 / 12 | 10 / 10 / 10 | 11 / 11 / 11 | 0 | 0 |
+| 43 | 10 / 10 / 10 | 10 / 10 / 10 | 10 / 10 / 10 | 12 / 12 / 12 | 0 | 0 |
+| 44 | 10 / 10 / 10 | 10 / 10 / 10 | 10 / 10 / 10 | 12 / 12 / 12 | 0 | 0 |
+| 45 | 9 / 9 / 9 | 9 / 9 / 9 | 9 / 9 / 9 | 12 / 12 / 12 | 0 | 0 |
+| 46 | 11 / 11 / 11 | 11 / 11 / 11 | 11 / 11 / 11 | 12 / 12 / 12 | 0 | 0 |
+| 47 | 11 / 11 / 11 | 11 / 11 / 11 | 10 / 10 / 10 | 12 / 12 / 12 | 0 | 1 |
+
+All 72 autonomous writes passed geometric consistency. Only 60 survived all three exact questions. Nine correction trials failed exact match immediately and stayed wrong after autonomous publication. Two of those misses on seed 43 differed only by a leading space. Others copied an incorrect name or part of the wrong phrase. Three more were initially correct but failed after publication, twice on seed 42 and once on seed 47. For example, an initially correct Sam Abbott became Sam Abbott Abbott. Seed 42 rejected one confirmed publication because the exact corrected decode failed. The 288 other-relation outputs were unchanged in each correction arm, preserving the 287 initially correct answers. A greeting on seed 47 triggered at 0.7351 and changed one previously correct implicit answer. This benchmark covers templated revisions of known entities.
+
+| Seed | Before refinement E / I | Final direct / E / I | Final rephrased E / I | Final min cosine E / I | Four-band growth E / I | Default growth, also after INT8 E / I |
+|---|---|---|---|---|---|---|
+| 42 | 72 / 72 | 70 / 71 / 71 | 70 / 67 | .5851 / .6747 | 54 / 68 | 71 / 71 |
+| 43 | 71 / 72 | 72 / 71 / 70 | 71 / 72 | .7575 / .7448 | 66 / 62 | 71 / 70 |
+| 44 | 72 / 72 | 72 / 71 / 71 | 70 / 66 | .7612 / .7668 | 64 / 62 | 71 / 71 |
+| 45 | 0 / 0 | 70 / 68 / 68 | 68 / 68 | .5774 / .5754 | 63 / 62 | 68 / 68 |
+| 46 | 70 / 70 | 72 / 72 / 72 | 71 / 71 | .7179 / .7086 | 70 / 70 | 72 / 72 |
+| 47 | 48 / 48 | 72 / 72 / 72 | 71 / 71 | .6733 / .7319 | 65 / 60 | 72 / 72 |
+
+E and I denote explicit and implicit relation cues. Each denominator is 72. The cosine compares the first direct address and the second inferred address. On seed 47 the first read recovered 24/24 intermediate phrases on each of two relations and 0/24 on the third. Minimum cosine fell to .1753 / .1694. Training the marginalized likelihood over paths recovered all 72 intermediates, with minima .8071 / .8076 before language rehearsal. Seed 45 initially missed every intermediate. Its final score still trails the others. Cutting feedback or all transitions yielded zero exact held-out inferences in either wording on all six final starting checkpoints.
+
+The growth test splits 32 units into a second page, then quantizes the new page. Four search bands triggered approximate selection too early. With 16 bands the two-page test uses exact scoring and preserves the original inference totals. Seed 47 lost one direct answer on expansion (72/72 to 71/72), which remained wrong after quantization. Only the cost experiment exercises approximate routing at 1,024 units.
+
+### Revision streams
+
+The revision experiment supplies only a corrected atomic answer. Each round clears writable state and runs in a new process. A has no validation probes. B validates against 143 other atomic questions. The four round columns count direct / explicit / implicit hits out of the requested edits. Each pair on the right gives explicit · implicit results at round 50. Control retention and cross-talk use only previously correct answers. Cross-talk counts losses on other unedited relations of the affected people. First-edit survival covers the direct question and its inference. Old answers are counted across direct, inference and rephrased questions.
+
+| Seed | Track | 1 | 5 | 25 | 50 | Rephrased | Controls retained | Cross-talk | First retained | Old answers |
+|---:|:---:|---|---|---|---|---|---|---|---|---|
+| 42 | A | 1/1/1 | 4/5/5 | 22/24/24 | 47/49/48 | 47/50 · 47/50 | 136/136 · 135/135 | 0/42 · 0/41 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 42 | B | 1/1/1 | 4/5/5 | 23/24/23 | 48/49/47 | 47/50 · 46/50 | 136/136 · 135/135 | 0/42 · 0/41 | 2/2 · 2/2 | 2/150 · 2/150 |
+| 43 | A | 1/1/1 | 5/5/5 | 25/25/25 | 50/50/50 | 50/50 · 49/50 | 133/136 · 134/136 | 2/42 · 1/42 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 43 | B | 1/1/1 | 5/5/5 | 25/25/25 | 50/50/50 | 50/50 · 49/50 | 133/136 · 134/136 | 2/42 · 1/42 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 44 | A | 1/1/1 | 5/5/5 | 25/25/25 | 49/49/49 | 48/50 · 47/50 | 138/138 · 136/136 | 0/44 · 0/42 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 44 | B | 1/1/1 | 5/5/5 | 24/24/24 | 48/48/48 | 47/50 · 46/50 | 138/138 · 136/136 | 0/44 · 0/42 | 2/2 · 2/2 | 4/150 · 4/150 |
+| 45 | A | 1/1/1 | 5/5/5 | 24/23/23 | 49/48/48 | 48/50 · 48/50 | 135/135 · 135/135 | 0/42 · 0/42 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 45 | B | 1/1/1 | 5/5/5 | 24/23/23 | 49/48/48 | 48/50 · 48/50 | 135/135 · 135/135 | 0/42 · 0/42 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 46 | A | 1/1/1 | 5/5/5 | 25/25/25 | 50/50/50 | 49/50 · 48/50 | 138/138 · 138/138 | 0/44 · 0/44 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 46 | B | 1/1/1 | 5/5/5 | 25/25/25 | 50/50/50 | 49/50 · 48/50 | 138/138 · 138/138 | 0/44 · 0/44 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 47 | A | 1/1/1 | 5/5/5 | 25/25/25 | 50/50/50 | 50/50 · 50/50 | 137/137 · 137/137 | 0/43 · 0/43 | 2/2 · 2/2 | 0/150 · 0/150 |
+| 47 | B | 1/1/1 | 5/5/5 | 25/25/25 | 50/50/50 | 50/50 · 50/50 | 137/137 · 137/137 | 0/43 · 0/43 | 2/2 · 2/2 | 0/150 · 0/150 |
+
+In a separate run with three revisions of the same rule, every seed and track answered all three versions correctly after each restart. Each track scored 18/18 on each question type, with 0/54 old answers per wording. Replacing the inverse blocks with identity gave the same final A scores on all six seeds. The calibration benefit is unproven.
+
+Across seeds the direct / explicit / implicit totals at 1, 5, 25 and 50 requests were as follows. The two inference scores share the direct prompt. Rejections stay in the denominators. E and I columns overlap and should be interpreted separately.
+
+| Track | Round | Direct | E | I | Rephrased E · I | Controls retained E · I | Cross-talk E · I | First retained E · I | Old E · I |
+|---|---:|---:|---:|---:|---|---|---|---|---|
+| A | 1 | 6/6 | 6/6 | 6/6 | 6/6 · 6/6 | 1688/1688 · 1681/1681 | 0/24 · 0/24 | 12/12 · 12/12 | 0/18 · 0/18 |
+| B | 1 | 6/6 | 6/6 | 6/6 | 6/6 · 6/6 | 1688/1688 · 1681/1681 | 0/24 · 0/24 | 12/12 · 12/12 | 0/18 · 0/18 |
+| A | 5 | 29/30 | 30/30 | 30/30 | 29/30 · 29/30 | 1616/1616 · 1609/1609 | 0/120 · 0/119 | 12/12 · 12/12 | 0/90 · 0/90 |
+| B | 5 | 29/30 | 30/30 | 30/30 | 29/30 · 29/30 | 1616/1616 · 1609/1609 | 0/120 · 0/119 | 12/12 · 12/12 | 0/90 · 0/90 |
+| A | 25 | 146/150 | 147/150 | 147/150 | 145/150 · 141/150 | 1264/1267 · 1261/1263 | 2/555 · 1/551 | 12/12 · 12/12 | 0/450 · 0/450 |
+| B | 25 | 146/150 | 146/150 | 145/150 | 144/150 · 139/150 | 1267/1267 · 1263/1263 | 0/555 · 0/551 | 12/12 · 12/12 | 3/450 · 3/450 |
+| A | 50 | 295/300 | 296/300 | 295/300 | 292/300 · 289/300 | 817/820 · 815/817 | 2/257 · 1/254 | 12/12 · 12/12 | 0/900 · 0/900 |
+| B | 50 | 295/300 | 295/300 | 293/300 | 291/300 · 287/300 | 817/820 · 815/817 | 2/257 · 1/254 | 12/12 · 12/12 | 6/900 · 6/900 |
+
+Three B requests passed the mean threshold (0.08) but failed the per-question threshold (0.25). Both statistics are changes in cross-entropy in nats. The single-probe guard rolled all three back.
+
+| Seed | Round | Mean increase | Worst increase |
+|---:|---:|---:|---:|
+| 42 | 18 | 0.03263 | 5.97199 |
+| 44 | 15 | 0.01441 | 2.63691 |
+| 44 | 49 | 0.01254 | 2.29508 |
+
+The guard kept the controls intact through round 25 on B. On seed 43, round 46 changed the floor for the lake finance team. An unedited maple finance team answer changed from Building Level K to Center Level K on both tracks. The B mean rose by 0.00131 and its worst probe rose by 0.17671. Neither exceeded the threshold. Two additional E prompts and one additional I prompt concern the same fact. A loss threshold alone cannot ensure exact retention. On seed 44 the affected blue spring shift control left the control set when it was edited in round 49. A smaller count in a later round need not indicate recovery.
+
+With feedback cut at round 50, direct answers over the complete 72-link set remained correct on 428/432 (A) and 427/432 (B), while edited inference fell to 0/300 for both wordings on both tracks. Disabling all transitions also reduced each edited inference score to 0/300 and removed direct recall. The identity comparison independently cold-tested rounds 1 and 50. At round 50 it matched A on direct answers, both inference forms, rephrasings, cross-talk and controls. These measurements support the role of intermediate feedback. They do not isolate a benefit from the local inverse moments.
+
+### Reproducing the joint experiment
+
+Run at the repository root with the WikiText-103 training and validation Parquet files in `work/wiki`. Each command starts its own process. The language controls apply to seeds 42–44. The original developer experiments under `phase2` are kept separately from the final checkpoints.
+
+~~~bash
+set -e
+for i in 42 43 44 45 46 47; do
+  d=work/results/$i
+  p=work/phase2/$i
+  f=work/final/$i
+  mkdir -p "$d/final" "$p" "$f"
+  python -B scripts/bench_three_arm.py --joint-paged --seed "$i" --out-dir "work/$i/paged"
+  cp "work/$i/paged_train.json" "$d/"
+  python -B -m scripts.bench_paged "work/$i/paged" "$d/pre_refine.json" --seed "$i" --diagnose
+  python -B -m scripts.refine_paged "work/$i/paged" "$p/paged" --seed "$i"
+  cp "$p/refine.json" "$d/"
+  python -B -m scripts.joint_rehearsal "$p/paged" "$f/paged" "$d/final/rehearsal.json" --seed "$i"
+  for phase in phase2 final; do
+    model=work/$phase/$i
+    out=$d
+    if test "$phase" = final; then out=$d/final; fi
+    python -B -m scripts.bench_dialogue "$model" "$out/writer.json" --seed "$i" --fit
+    python -B -m scripts.bench_dialogue "$model" "$out/dialogue.json" --seed "$i"
+    python -B -m scripts.bench_paged "$model" "$out" --seed "$i"
+    if test "$i" -le 44; then
+      python -B -m scripts.bench_joint_eval "$model/joint" "$out/wiki_paged.json" --arm paged --seed "$i"
+      python -B -m scripts.bench_joint_ablation "$model/joint" "$d/ablation_$phase.json" --seed "$i"
+    fi
+  done
+  python -B -m scripts.bench_paged "$f" "$d/final/identity" --seed "$i" --identity --tracks A
+  python -B -m scripts.bench_page_growth "$f" "$d/final/growth.json" --seed "$i" --bands 4
+  python -B -m scripts.bench_page_growth "$f" "$d/final/growth_wide.json" --seed "$i"
+  if test "$i" -le 44; then
+    python -B -m scripts.bench_paged_cost "$f/joint" "$d/final/cost_wide.json" --seed "$i"
+    for arm in static backbone; do
+      python -B scripts/bench_three_arm.py --joint-paged --arm "$arm" --seed "$i" --out-dir "work/$i/$arm"
+      cp "work/$i/${arm}_train.json" "$d/"
+      python -B -m scripts.joint_rehearsal "work/$i/$arm" "$f/$arm" "$d/final/rehearsal_$arm.json" --seed "$i"
+      python -B -m scripts.bench_joint_eval "$f/$arm" "$d/final/wiki_$arm.json" --arm "$arm" --seed "$i"
+    done
+    python -B -m scripts.bench_joint_eval "work/$i/static" "$d/wiki_static.json" --arm static --seed "$i"
+  fi
+done
+python -B -m scripts.summarize_paged work/results
+python -B -m pytest -q -p no:cacheprovider tests
+~~~
+
+Both final server runs passed 93 tests (144.28 s and 141.12 s), each with one Starlette TestClient deprecation warning. The suite includes CPU-specific tests and a device-selected long-prefix and reload check.

@@ -318,6 +318,81 @@ def _pad_1d_batch(seqs: list[list[int]], pad_val: int, device: torch.device) -> 
     return tensor, mask
 
 
+def _train_span_writer(model, samples, steps, batch_size, lr, gate_weight, rng, device):
+    """Episodic reader distillation. Only training episodes supply target answers.
+
+    Cache frozen activations for a single training call. The write proposal
+    sees the teaching turn exclusively. Query addresses and token CE supervise
+    its routing and output projections, respectively.
+    """
+    cfg = model.config
+    teach, valid = _pad_1d_batch([s.teach_ids for s in samples], PAD_ID, device)
+    query, qmask = _pad_1d_batch([s.query_prompt_ids for s in samples], PAD_ID, device)
+    if not valid.any(-1).all() or not qmask.any(-1).all():
+        raise ValueError("empty teaching turn or query")
+    targets = torch.tensor([(list(s.answer_ids) + [-100] * cfg.span_width)[:cfg.span_width]
+                            for s in samples], device=device)
+    positive = torch.tensor([s.should_write for s in samples], device=device)
+    targets[~positive] = -100
+    buckets = {}
+    for i, sample in enumerate(samples):
+        buckets.setdefault(sample.category, []).append(i)
+    model.eval()
+    hidden, addresses, forecasts = [], [], []
+    with torch.no_grad():
+        basis = F.normalize(model.tok_emb.weight.float(), dim=-1)
+        for start in range(0, len(teach), 64):
+            block = slice(start, start+64)
+            hidden.append(model(teach[block], return_hidden=True, update_stats=False)["hidden"])
+            out = model(query[block], return_hidden=True, update_stats=False)
+            last = qmask[block].sum(-1)-1
+            row = torch.arange(len(last), device=device)
+            depth = out["depth_weights"][row, last]
+            addresses.append(F.normalize((out["addresses"][row, last] * depth[..., None]).sum(1), dim=-1))
+            forecasts.append(out["forecast"][row, last])
+    h, addr, old = map(torch.cat, (hidden, addresses, forecasts))
+    model.write_head.train()
+    params = list(model.write_head.parameters())
+    opt = torch.optim.AdamW(params, lr=lr)
+    log, trained = [], 0
+    order = []
+    for _ in range(steps):
+        batch = []
+        while len(batch) < batch_size:
+            if not order:
+                order = [rng.choice(items) for items in buckets.values()]
+                rng.shuffle(order)
+            batch.append(order.pop())
+        ix = torch.tensor(batch, device=device)
+        opt.zero_grad(set_to_none=True)
+        key, value, gate = model.write_head.span_proposal(h[ix], model.tok_emb(teach[ix]).detach(), valid[ix])
+        similarity = F.cosine_similarity(key.float(), addr[ix].float(), dim=-1)
+        # Smooth competition between one writable row and the prior prediction.
+        blend = (32 * (similarity - 0.82)).sigmoid() * gate.sigmoid()
+        prediction = torch.lerp(old[ix].float(), value.float(), blend[:, None, None])
+        def ce(latent):
+            scores = F.linear(F.normalize(latent.float(), dim=-1), basis)
+            return F.cross_entropy(14 * scores.flatten(0, 1), targets[ix].flatten(), reduction="sum")
+        pos = positive[ix].float()
+        count = pos.sum().clamp_min(1)
+        loss = (ce(value) + ce(prediction)) / (count * cfg.span_width)
+        loss = loss + 8 * ((1-similarity)*pos).sum()/count
+        loss = loss + max(1.0, gate_weight) * F.binary_cross_entropy_with_logits(gate, pos)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+        if model.write_head.span_target.weight.grad.count_nonzero():
+            trained += 1
+        opt.step()
+        log.append(float(loss.detach()))
+    if not trained:
+        raise RuntimeError("no supervised gradient reached span targets")
+    model.online_write_trained = True
+    model.eval()
+    return dict(write_head_steps=trained, categories={k: len(v) for k,v in buckets.items()},
+                writer_only=True, gate_weight=max(1., gate_weight), steps=steps,
+                initial_loss=log[0], final_loss=log[-1], losses=log)
+
+
 def train_episodic_correction_meta(
     model: AdharaSRG,
     samples: Sequence[EpisodicMetaSample],
@@ -347,6 +422,8 @@ def train_episodic_correction_meta(
     model.to(device)
     model.train()
 
+    if model.config.span_top_k:
+        return _train_span_writer(model, samples, steps, batch_size, lr, gate_weight, rng, device)
     trainable = [p for p in (model.write_head if writer_only else model).parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
 

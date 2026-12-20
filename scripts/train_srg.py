@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--meta-steps", type=int, default=8)
     parser.add_argument("--meta-lr", type=float, default=1e-4)
     parser.add_argument("--contextual-routing", action="store_true")
+    parser.add_argument("--span-top-k", type=int, default=0, help="Positive selects paged span transitions")
     parser.add_argument("--span-interaction", type=float, default=0.0)
     parser.add_argument("--gated-context", action="store_true")
     parser.add_argument("--gate-weight", type=float, default=0.0)
@@ -107,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.stage == "meta":
-        if args.contextual_routing or args.span_interaction or args.gated_context or args.write_context_gate:
+        if args.span_top_k or args.contextual_routing or args.span_interaction or args.gated_context or args.write_context_gate:
             parser.error("meta training inherits routing and writer architecture from --model-dir")
         if not args.model_dir or not (args.corpus or args.meta_file):
             parser.error("--stage meta requires --model-dir and either --meta-file or --corpus")
@@ -123,11 +124,16 @@ def main(argv: list[str] | None = None) -> int:
         model, tokenizer = AdharaSRG.load_checkpoint(args.model_dir)
         cfg = model.config
     else:
+        if args.span_top_k:
+            args.contextual_routing = True
         if args.span_interaction and not args.contextual_routing:
             parser.error("--span-interaction requires --contextual-routing")
-        cfg = SRGConfig.from_preset(args.preset, contextual_routing=args.contextual_routing,
-                                    span_interaction=args.span_interaction, write_context_gate=args.write_context_gate,
-                                    gated_context=args.gated_context)
+        options = dict(tie_embeddings=True, write_gate_threshold=0.65) if args.span_top_k else {}
+        cfg = SRGConfig.from_preset(
+            args.preset, contextual_routing=args.contextual_routing, span_top_k=args.span_top_k,
+            span_interaction=args.span_interaction, write_context_gate=args.write_context_gate,
+            gated_context=args.gated_context, **options,
+        )
         max_s = args.max_samples or None
         raw_texts = (
             text for sample in iter_corpus_samples(args.corpus, max_samples=max_s)

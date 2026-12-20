@@ -97,7 +97,7 @@ def run(source, directory, steps, device_arg):
         result["before"]["explicit"] = measure(held, {}, before, before)
         print(seed, "before", result["before"]["metrics"]["inference"], flush=True)
         precision = OfflineUpdater.estimate_span_precision(
-            model, (tok.encode_chat_turn(q) for f in train + held for q, _ in f.premises()),
+            model, (tok.encode_chat_turn(q) for f in train for q, _ in f.premises()),
         )
         result["stream"] = edit_track(model, tok, implicit, "A", plan, before, directory / "stream",
                                       cold_read, report["edit_steps"], precision=precision)

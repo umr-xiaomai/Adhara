@@ -491,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Defaults to multi_rel_v3 unless a legacy --mode is given")
     parser.add_argument("--meta-steps", type=int, default=100)
     parser.add_argument("--precondition", nargs="?", const="all", choices=("all", "disjoint"),
-                        help="Estimate a fixed second moment on all atomic prompts or only the training families")
+                        help="Estimate using only training families (legacy all spelling also excludes held-out prompts)")
     parser.add_argument("--reuse-fit", type=Path, help="Reuse a multi_rel_v3 writer checkpoint and its training manifest")
     parser.add_argument("--skip-service", action="store_true", help="Skip duplicate writer checks when replaying a second track")
     parser.add_argument("--edits", type=int, default=25)

@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -34,6 +34,8 @@ class ChatRequest(BaseModel):
     allow_write: bool = True
     autonomous_think: bool = False
     steps_override: int | None = None
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    reset_session: bool = False
 
 
 class Feedback(BaseModel):
@@ -118,10 +120,51 @@ class OfflineWorker:
         self._thread = None
         self.last_result = None
 
-    def run(self, *, idle=False):
+    def _autonomous(self, idle):
+        """Explicit opt-in to publishing only the neural slot proposals."""
+        rt = self.runtime
+        if self.directory is None:
+            return {"accepted": False, "reason": "checkpoint_required"}
+        with rt.lock:
+            if idle and time.monotonic() - rt.last_activity < self.interval:
+                return {"accepted": False, "reason": "not_idle"}
+            if idle and not any(p.span is not None and p.span.keys[p.writable_mask].count_nonzero()
+                                for p in rt.model.unit_pool.pages):
+                return {"accepted": False, "reason": "no_slot_proposals"}
+            revision = rt.revision
+            candidate = copy.deepcopy(rt.model)
+            tok = copy.deepcopy(rt.tokenizer)
+        # If the operator configured probes, also enforce them for autonomous
+        # publication. Use the committed baseline so transient proposals cannot
+        # make a failed probe appear historically incorrect.
+        preserved = []
+        if self.guard:
+            live = candidate.unit_pool.snapshot_writable_slots()
+            candidate.unit_pool.restore_writable_slots(self.committed_slots)
+            preserved = [p for p in self.guard if _correct(candidate, p)]
+            candidate.unit_pool.restore_writable_slots(live)
+        result = self.updater.consolidate_slots(candidate)
+        if result["accepted"] and not all(_correct(candidate, p) for p in preserved):
+            result = {"accepted": False, "reason": "retention_decode_failed"}
+        with rt.lock:
+            if revision != rt.revision or (idle and time.monotonic() - rt.last_activity < self.interval):
+                return {"accepted": False, "reason": "stale_snapshot"}
+            if result["accepted"]:
+                slots = candidate.unit_pool.snapshot_writable_slots()
+                publish(candidate, tok, self.directory)
+                self.committed_slots = slots
+                rt.model = candidate
+                rt.sessions.clear()
+                rt.revision += 1
+            self.last_result = result
+            return result
+
+    def run(self, *, idle=False, autonomous=False):
         if not self._running.acquire(blocking=False):
             return {"accepted": False, "reason": "busy"}
         try:
+            if autonomous:
+                return self._autonomous(idle)
             item = self.buffer.pending()
             if item is None:
                 return {"accepted": False, "reason": "no_confirmed_feedback"}
@@ -160,6 +203,7 @@ class OfflineWorker:
                     publish(candidate, tok, self.directory)
                     self.committed_slots = slots
                     rt.model = candidate
+                    rt.sessions.clear()
                     rt.revision += 1
                 self.buffer.finish()
                 self.last_result = result
@@ -170,14 +214,15 @@ class OfflineWorker:
     def _loop(self):
         while not self._stop.wait(self.interval):
             try:
-                self.run(idle=True)
+                autonomous = self.runtime.auto_consolidate and self.buffer.pending() is None
+                self.run(idle=True, autonomous=autonomous)
             except Exception as exc:
                 self.last_result = {"accepted": False, "reason": type(exc).__name__}
 
     def start(self):
         if self.interval and self._thread is None:
-            if not self.guard or self.directory is None:
-                raise ValueError("automatic updates require a checkpoint directory and retention set")
+            if self.directory is None or (not self.guard and not self.runtime.auto_consolidate):
+                raise ValueError("automatic confirmed updates require a checkpoint directory and retention set")
             self._stop.clear()
             self._thread = threading.Thread(target=self._loop, name="adhara-updater", daemon=True)
             self._thread.start()
@@ -196,9 +241,16 @@ class SRGRuntime:
         self, model: AdharaSRG, tokenizer: ByteBPETokenizer, *, force_online_write: bool = False,
         checkpoint_dir: str | Path | None = None, retention: tuple[Feedback, ...] = (),
         auto_update_interval: float = 0, updater: OfflineUpdater | None = None,
-        disable_online_write: bool = False,
+        disable_online_write: bool = False, session_capacity: int = 0, auto_consolidate: bool = False,
     ):
         self.lock = threading.RLock()
+        if session_capacity < 0:
+            raise ValueError("session capacity must be nonnegative")
+        self.session_capacity = session_capacity
+        self.sessions = OrderedDict()
+        self.auto_consolidate = auto_consolidate
+        if auto_consolidate and (not model.online_write_trained or not model.config.span_top_k):
+            raise ValueError("automatic consolidation requires a trained paged writer")
         self.revision = 0
         self.last_activity = time.monotonic()
         self.model = model.eval()
@@ -224,11 +276,21 @@ class SRGRuntime:
 
     def reply(self, req: ChatRequest) -> dict[str, Any]:
         with self.lock:
+            state = None
+            if req.session_id is not None and self.session_capacity:
+                if req.reset_session:
+                    self.sessions.pop(req.session_id, None)
+                state = self.sessions.get(req.session_id, {})
             result = self.model.reply(
                 self.tokenizer, req.message, max_new_tokens=req.max_new_tokens,
                 temperature=req.temperature, allow_write=req.allow_write and self.online_write_enabled,
-                autonomous_think=req.autonomous_think, steps_override=req.steps_override,
+                autonomous_think=req.autonomous_think, steps_override=req.steps_override, session_state=state,
             )
+            if state is not None:
+                self.sessions[req.session_id] = state
+                self.sessions.move_to_end(req.session_id)
+                if len(self.sessions) > self.session_capacity:
+                    self.sessions.popitem(last=False)
             if result["wrote_slots"]:
                 self.revision += 1
             self.last_activity = time.monotonic()
@@ -254,6 +316,9 @@ class SRGRuntime:
                 "online_write_enabled": self.online_write_enabled,
                 "anatomy": anatomy_report(self.model),
                 "revision": self.revision,
+                "sessions": len(self.sessions),
+                "session_capacity": self.session_capacity,
+                "auto_consolidate": self.auto_consolidate,
                 "offline": {**self.offline.buffer.counts(), "interval": self.offline.interval,
                             "last_update": self.offline.last_result},
             }
@@ -287,8 +352,8 @@ def create_app(runtime: SRGRuntime) -> FastAPI:
         return {"queued": True}
 
     @app.post("/v1/update/run")
-    def update():
-        return runtime.offline.run()
+    def update(autonomous: bool = False):
+        return runtime.offline.run(autonomous=autonomous)
 
     return app
 
@@ -312,7 +377,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--retention-file", type=Path)
     parser.add_argument("--feedback-file", type=Path)
     parser.add_argument("--auto-update-interval", type=float, default=0, help="Idle seconds, 0 disables scheduling")
+    parser.add_argument("--auto-consolidate", action="store_true", help="Allow unlabeled slot publication on idle")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--session-capacity", type=int, default=0, help="Bounded recurrent sessions, zero disables")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prompt")
     mode.add_argument("--serve", action="store_true")
@@ -321,14 +388,20 @@ def main(argv: list[str] | None = None) -> int:
     retention = tuple(read_labels(args.retention_file))
     if args.auto_update_interval and not args.serve:
         parser.error("--auto-update-interval requires --serve")
-    if (args.update_run or args.auto_update_interval) and (not args.checkpoint_dir or not retention):
-        parser.error("updates require --checkpoint-dir and a nonempty --retention-file")
+    if args.auto_consolidate and not args.auto_update_interval:
+        parser.error("--auto-consolidate requires --auto-update-interval")
+    if (args.update_run or args.auto_update_interval) and not args.checkpoint_dir:
+        parser.error("updates require --checkpoint-dir")
+    if (args.update_run or (args.auto_update_interval and (not args.auto_consolidate or args.feedback_file))) and not retention:
+        parser.error("confirmed updates require a nonempty --retention-file")
     if args.update_run and not args.feedback_file:
         parser.error("--update-run requires --feedback-file")
     if args.feedback_file and not (args.update_run or args.serve):
         parser.error("--feedback-file requires --update-run or --serve")
     options = dict(force_online_write=args.force_online_write, disable_online_write=args.no_write,
-                   checkpoint_dir=args.checkpoint_dir, retention=retention, auto_update_interval=args.auto_update_interval)
+                   session_capacity=args.session_capacity, checkpoint_dir=args.checkpoint_dir,
+                   retention=retention, auto_update_interval=args.auto_update_interval,
+                   auto_consolidate=args.auto_consolidate)
     if args.model_dir:
         runtime = SRGRuntime.from_dir(args.model_dir, device=args.device, **options)
     else:

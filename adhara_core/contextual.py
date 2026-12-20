@@ -15,11 +15,48 @@ def unit(x):
     return F.normalize(x.float(), dim=-1, eps=1e-6).to(x.dtype)
 
 
+def prefix_pool(scores, features, docs, previous=None):
+    """Segmented softmax scan. A summary is (log partition, mean, last document).
+
+    Pair reduction followed by interleaving prefixes takes T(n)=T(n/2)+O(n).
+    The first and last document of a block determine whether it has a reset.
+    Document ids are monotone as in AdharaSRG.infer_doc_ids.
+    """
+    log_z, mean = scores.float(), features.float()
+    if previous is not None:
+        log_z, mean, docs = (torch.cat((p, v), 1) for p, v in zip(previous, (log_z, mean, docs)))
+
+    def merge(left, right):
+        a, x, i = left
+        b, y, j = right
+        same = (i == j).unsqueeze(-1)
+        z = torch.where(same, torch.logaddexp(a, b), b)
+        mixed = torch.lerp(y, x, torch.where(same, torch.sigmoid(a - b), 0.0))
+        return z, mixed, j
+
+    def scan(z, v, d):
+        n = z.size(1)
+        if n == 1:
+            return z, v, d
+        pairs = merge(tuple(t[:, :n-1:2] for t in (z, v, d)), tuple(t[:, 1::2] for t in (z, v, d)))
+        odd = scan(*pairs)
+        even = merge(tuple(t[:, :(n-1)//2] for t in odd), tuple(t[:, 2::2] for t in (z, v, d)))
+        def weave(start, middle, tail):
+            prefix = torch.cat((start[:, :1], tail), 1)
+            out = torch.stack((prefix[:, :n//2], middle), 2).flatten(1, 2)
+            return torch.cat((out, prefix[:, n//2:]), 1) if n % 2 else out
+        return weave(z, odd[0], even[0]), weave(v, odd[1], even[1]), d
+
+    log_z, mean, _ = scan(log_z, mean, docs)
+    cache = tuple(t[:, -1:].clone() for t in (log_z, mean, docs))
+    return unit(mean[:, -features.size(1):]).to(features.dtype), cache
+
+
 class SpanTransition(nn.Module):
     """Factor a contextual address into content and role, predicting a span of latent vectors.
 
-    There is no vocabulary dimension in the transition. A single weight matrix
-    serves every position and every depth, including recurrent inputs.
+    Paged checkpoints dispatch addresses into UnitPage. Only legacy dense
+    checkpoints allocate a transition in this module.
     """
 
     def __init__(self, cfg: SRGConfig):
@@ -38,8 +75,10 @@ class SpanTransition(nn.Module):
         self.energy = nn.Linear(d, cfg.max_steps)
         self.anchor = nn.Linear(d, 1)
         self.strength = nn.Linear(d, 1)
-        self.transition = nn.Linear(d * cfg.role_rank, d * self.width, bias=False)
-        nn.init.normal_(self.transition.weight, std=0.035)
+        self.transition = None
+        if not cfg.span_top_k:
+            self.transition = nn.Linear(d * cfg.role_rank, d * self.width, bias=False)
+            nn.init.normal_(self.transition.weight, std=0.035)
         nn.init.zeros_(self.focus.weight)
         nn.init.zeros_(self.energy.weight)
         nn.init.zeros_(self.energy.bias)
@@ -58,30 +97,29 @@ class SpanTransition(nn.Module):
             return state + self.mix[1].tanh() * (next_state - state)
         return next_state
 
-    def step(self, tokens, x, route, docs, index, history, feedback):
+    def step(self, tokens, x, route, docs, index, history, feedback, dispatch=None):
         # Both attention channels see the contextualized sequence. The content
         # channel can also encode a continuous span produced by the preceding read.
         hidden = unit(x) + 0.25 * unit(self.context(route))
         features = unit(unit(tokens) + 0.25 * hidden)
-        all_docs = docs
-        if history is not None:
-            features = torch.cat((history[0], features), 1)
-            all_docs = torch.cat((history[1], docs), 1)
-        length = features.size(1)
-        mask = torch.ones(x.size(1), length, dtype=torch.bool, device=x.device).tril(length - x.size(1))
-        valid = mask & (docs[:, :, None] == all_docs[:, None, :])
-
-        def pool(scores):
-            weights = scores.transpose(1, 2).float().masked_fill(~valid, -torch.inf).softmax(-1)
-            return unit(weights.to(features.dtype) @ features)
-
-        cue = pool(self.cue(features * self.scale)[..., index:index + 1])
+        cue, cue_state = prefix_pool(self.cue(features * self.scale)[..., index:index + 1],
+                                     features, docs, history[0] if history else None)
+        focus_state = None
         if feedback is None:
-            source = pool(self.focus(features * self.scale))
+            source, focus_state = prefix_pool(self.focus(features * self.scale), features, docs,
+                                              history[1] if history else None)
         else:
             scores = self.focus(unit(feedback) * self.scale).float().softmax(-2)
             source = unit((scores.to(feedback.dtype) * unit(feedback)).sum(-2))
         role = unit(self.role(cue + 0.12 * hidden))
+        energy = self.energy((cue + hidden) * self.scale)[..., index]
+        if dispatch is not None:
+            if source.size(-1) > 128:
+                source = unit(F.adaptive_avg_pool1d(source, 128))
+            address = unit(torch.cat((source, 0.8 * role), -1))
+            if feedback is not None:
+                address = address * feedback.abs().sum((-1, -2)).gt(0).unsqueeze(-1)
+            return dispatch(address), energy, address, (cue_state, focus_state)
         binding = role.unsqueeze(-1) * source.unsqueeze(-2)
         if self.gain:
             # Distinguish phrases sharing constituents with a bounded set of
@@ -94,8 +132,7 @@ class SpanTransition(nn.Module):
         else:
             address = binding.flatten(-2)
         span = self.transition(address).unflatten(-1, (self.width, x.size(-1)))
-        energy = self.energy((cue + hidden) * self.scale)[..., index]
-        return span, energy, address, (features, all_docs)
+        return span, energy, address, (cue_state, focus_state)
 
     def read(self, spans, energies, x, docs, history):
         """Learn a soft exit distribution and overlap causal span predictions.

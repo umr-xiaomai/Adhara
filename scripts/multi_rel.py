@@ -245,7 +245,10 @@ def rate(items):
 
 @torch.no_grad()
 def clear_slots(model):
+    model.unit_pool.clear_span_slots()
     for page in model.unit_pool.pages:
+        if page.is_int8_frozen:
+            continue
         for tensor in (page.k_in, page.U, page.G, page.V, page.E):
             tensor[page.writable_mask] = 0
 
@@ -390,7 +393,7 @@ def run_multi(args, cold):
     precision = None
     if args.precondition:
         # The disjoint comparison excludes even the held-out atomic prompts.
-        calibration = train if args.precondition == "disjoint" else train + held
+        calibration = train
         precision = OfflineUpdater.estimate_span_precision(
             model, (tok.encode_chat_turn(q) for f in calibration for q, _ in f.premises()),
         )

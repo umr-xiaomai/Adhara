@@ -279,6 +279,9 @@ def _run_arm(name, train, val, vocab, args, device, tok=None):
 
 
 def main(argv: list[str] | None = None) -> int:
+    if "--joint-paged" in (sys.argv[1:] if argv is None else argv):
+        from scripts.joint_training import main as joint
+        return joint(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train-parquet", type=Path, nargs="+")
     parser.add_argument("--val-parquet", type=Path, nargs="+")
