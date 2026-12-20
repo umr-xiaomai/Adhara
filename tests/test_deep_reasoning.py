@@ -248,7 +248,7 @@ def test_dreaming_grpo_self_play_reasoning_and_onsp_zero_forgetting() -> None:
     # Uniform 4-way format warmup ONLY (exact 25% uniform prior over answer_pool; ZERO rule/label leakage!)
     # Mimics a base pretrained model that knows the valid output alphabet {20, 21, 22, 23} but NOT the rule.
     model.train()
-    fmt_opt = torch.optim.AdamW(model.parameters(), lr=6e-3)
+    fmt_opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
     uniform_tgt = torch.zeros(vocab_size, dtype=torch.float32)
     uniform_tgt[answer_pool] = 0.25
     prompt_batch = torch.tensor([t.prompt_ids for t in tasks], dtype=torch.long)
@@ -290,11 +290,13 @@ def test_dreaming_grpo_self_play_reasoning_and_onsp_zero_forgetting() -> None:
     pass_before_plain = _eval_greedy_pass_rate(model)
     pass_before_onsp = _eval_greedy_pass_rate(model_onsp)
 
-    # Train BOTH plain GRPO and ONSP-guarded GRPO purely via 0/1 objective verifier rollouts!
+    # Four prompts and binary rewards make small groups prone to noisy late
+    # updates. Keep the two arms identical except for the projector, with
+    # more rollouts and smaller steps for the same greedy and drift checks.
     trainer_plain = DreamingGRPOTrainer(
         model,
-        lr=2.5e-3,
-        group_size=8,
+        lr=1e-3,
+        group_size=16,
         grpo_epochs=2,
         n_thought_steps=2,
         latent_steps=3,
@@ -307,8 +309,8 @@ def test_dreaming_grpo_self_play_reasoning_and_onsp_zero_forgetting() -> None:
     )
     trainer_onsp = DreamingGRPOTrainer(
         model_onsp,
-        lr=2.5e-3,
-        group_size=8,
+        lr=1e-3,
+        group_size=16,
         grpo_epochs=2,
         n_thought_steps=2,
         latent_steps=3,
@@ -324,7 +326,7 @@ def test_dreaming_grpo_self_play_reasoning_and_onsp_zero_forgetting() -> None:
     thought_before = model_onsp.thought_proj.fc2.weight.detach().clone()
     last_rep_plain = {}
     last_rep_onsp = {}
-    for step_i in range(28):
+    for step_i in range(40):
         last_rep_plain = trainer_plain.dreaming_step(tasks, seed=100 + step_i)
         last_rep_onsp = trainer_onsp.dreaming_step(tasks, seed=100 + step_i)
 
