@@ -148,3 +148,16 @@ def test_episode_query_backpropagates_through_writes_and_prior(memory):
         assert torch.isfinite(tensor.grad).all()
         assert torch.count_nonzero(tensor.grad) > 0
     assert torch.count_nonzero(memory.gate_proj.bias.grad) == 4
+
+
+def test_dtype_cast_preserves_learned_fast_weights_and_momentum(memory):
+    memory.spawn_memory_bank()
+    memory.live_updates.fill_(3)
+    with torch.no_grad():
+        memory.live_W1[0, 0].add_(1e-5)
+        memory.live_S1[0, 1] = 0.0000123456
+    states = [memory.live_W1, memory.live_W2, memory.live_S1, memory.live_S2, memory.grown_banks[0]["W2"]]
+    before = [s.clone() for s in states]
+    memory.bfloat16().half().float()
+    actual = [memory.live_W1, memory.live_W2, memory.live_S1, memory.live_S2, memory.grown_banks[0]["W2"]]
+    torch.testing.assert_close(before, actual, rtol=0, atol=0)

@@ -6,198 +6,85 @@ language:
 pipeline_tag: text-generation
 library_name: pytorch
 tags:
-  - adhara
   - adhara2
-  - hoilai
   - continual-learning
-  - self-growing
   - dynamic-memory
   - titans
   - micro-experts
-  - from-scratch
   - pytorch
 ---
 
-# Adhara2-0.3B: When Training Ends, Growth Begins
+# Adhara2-0.3B
 
-**`hoilai-ltd/Adhara2-0.3B`** is the first open-weight checkpoint of **HoiLai [`Adhara2`](https://huggingface.co/hoilai-ltd)** — an open-source, **100% from-scratch, self-growing, live-weight neural brain architecture** built with **zero pretrained LLM weights** and **zero third-party LLM frameworks**.
+[Source](https://github.com/umr-xiaomai/Adhara) · [中文说明](https://github.com/umr-xiaomai/Adhara/blob/main/README_ZH.md) · [Measurements](evaluation/weight_only_audit.json) · [Protocol](spec/memory_recall.md)
 
-> **When Training Ends, Growth Begins.**
-> Instead of shipping frozen weights that simulate memory through giant prompts or external RAG databases, Adhara2 updates VRAM-resident fast weights online during conversation, grows lossless depth/FFN width and zero-forgetting routed micro-experts on demand, and consolidates user feedback through atomically guarded sleep cycles.
+Adhara2-0.3B is a Chinese and English experimental causal language model by HoiLai. It uses custom PyTorch code, a byte BPE tokenizer and per-layer neural fast weights. The bundled source supports both read-only generation and private, supervised learning.
 
-Alongside HoiLai's physical world-state vision branch ([`Adhara2-WSV-Pulsar-12B`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Pulsar-12B) & [`Adhara2-WSV-Horizon-27B-Preview`](https://huggingface.co/hoilai-ltd/Adhara2-WSV-Horizon-27B-Preview)), this release packages **both the complete standalone pure-PyTorch codebase (`neural/`, `config/`, `scripts/`, `tests/`) and the clean exported `BF16` weights (`soul.pt`, `config.json`, `tokenizer.json`, `meta.json`)** so you can clone, verify, serve, and grow the network in one place.
+**This update changes the runtime, training tools and evaluations.** The original checkpoint, tokenizer, configuration and training metadata remain at their published values. The original bundle is available at [revision a1e8350](https://huggingface.co/hoilai-ltd/Adhara2-0.3B/tree/a1e835027c443836c61172f021994f42872a1ff9). The code also contains Adhara2.5 research presets. Loading this checkpoint reconstructs Adhara2.
 
-- **Organization**: [HoiLai (`hoilai-ltd`)](https://huggingface.co/hoilai-ltd)
-- **GitHub Source Code**: [`umr-xiaomai/Adhara`](https://github.com/umr-xiaomai/Adhara)
-- **Hugging Face Weights & Bundle**: [`hoilai-ltd/Adhara2-0.3B`](https://huggingface.co/hoilai-ltd/Adhara2-0.3B)
-- **License**: [Apache-2.0](LICENSE) (both source code and weights)
-- **Live Space Kit**: Ready-to-deploy Docker Space template in [`deploy/hf_space/`](deploy/hf_space/)
+## Checkpoint
 
----
-
-## Architecture & Self-Growth Mechanisms
-
-```text
-User Turn ──► Write Admission Gate (anti-poisoning + per-user trust score)
-                    │
-                    ▼
-          Evidence Ledger (exact contract + self-embedded semantic lookup + ambiguity abstain)
-                    │
-                    ▼
-   AdharaNeuralBrain (100% scratch PyTorch: ByteBPE 32K + 3:1 Local-4K / Global-YaRN GQA)
-     ├── Titans Live Fast Weights (online surprise-gated updates anchored to W_init, O(1) VRAM)
-     ├── Structural Neurogenesis (lossless layer depth, FFN widening, grow/prune memory banks)
-     └── Routed SwiGLU Micro-Experts (zero-init residual growth, freeze backbone & old experts)
-                    │
-                    ▼
-     Autonomous <MEM> / <AI> Routing + Implicit Dissatisfaction Detection
-                    │
-                    ▼
-     Guarded Sleep Consolidation (replay + reference-free SimPO + train_experts_only)
-     └── 64 bilingual regression probes (slow & live paths) ──► atomic rollback on >0.05 nats drift
-```
-
-Core capabilities built purely in native PyTorch (enforced via static AST firewall tests in `tests/test_neural_brain.py` forbidding `transformers`, `huggingface_hub`, `tiktoken`, `jieba`, `vllm`, `ollama`, `sqlite3`, and hardcoded reply strings inside `neural/`):
-
-1. **Zero-Pretrained Hybrid Backbone**: UTF-8 byte-level `ByteBPE` (`32,768` vocab, zero `<UNK>`), 20-layer `3:1` Local-4K Sliding Window / Global YaRN GQA (`rope_theta = 500000.0`), 16D continuous unlabeled latent state, and single-model logit routing between internal `<MEM>` thought and direct `<AI>` output.
-2. **VRAM-Resident Titans Fast Weights (`neural/memory_layer.py`)**: Each block pairs read-only slow priors `(W1_init, W2_init)` with per-user live fast weights `(live_W1, live_W2)` and surprise momentum `(live_S1, live_S2)`, updated online with trust-region clamping and `<BOS>` document-boundary isolation.
-3. **Zero-Forgetting Structural Growth (`neural/model.py`)**:
-   - `grow_micro_experts()` attaches low-rank gated `SwiGLUMicroExpert` modules with zero-initialized output projections (bit-identical output at creation) and Top-2 cosine routing over Adhara2's own final-layer mean-pooled sentence embeddings; `train_experts_only=True` freezes the slow backbone and prior experts while specializing new experts.
-   - `grow_backbone_layers()`, `widen_ffn()`, and `grow_memory_banks()` / `prune_memory_banks()` provide function-preserving capacity expansion and dynamic bank allocation without full retraining.
-4. **Evidence Ledger & 64-Probe Guarded Sleep (`neural/evidence.py`, `neural/sleep_guard.py`)**: Per-user atomic JSON ledger (exact contract, hybrid self-embedded semantic lookup, ambiguity abstention, `as_of` snapshots) and full CPU-snapshot atomic sleep guard validating both `slow` and `live` paths across 64 bilingual probes before committing slow-weight or micro-expert updates.
-
----
-
-## Model Specifications
-
-| Property | Value |
+| Field | Value |
 | --- | --- |
-| **Preset** | `mid` (`neural/config.py`) |
-| **Total Live Parameters** | **`363.37M`** (`342.40M` slow weights + `20.97M` VRAM-resident Titans fast weights) |
-| **Release Weight Format** | `BF16` (`soul.pt`, `format_version: 4`, live fast weights reset to trained priors) |
-| **Architecture** | 20 layers (`15` Local-4K Sliding Window + `5` Global YaRN, `rope_theta = 500000`) |
-| **Hidden / FFN Dim** | `d_model = 1024`, `ffn_hidden = 2880` (`SwiGLU` + optional routed `SwiGLUMicroExpert`) |
-| **Attention Heads (GQA 4:1)** | `16` Query heads / `4` KV heads (`head_dim = 64`) |
-| **Latent State** | `16D` unlabeled continuous latent vector (AdaLN modulated) |
-| **Tokenizer** | From-scratch UTF-8 byte-level `ByteBPE` (`32,768` vocab, `0 <UNK>`, 8 structural tokens) |
-| **KV-Cache Footprint (BF16)** | `0.68 GB` @ 128K · `5.06 GB` @ 1M · `10.06 GB` @ 2M |
-| **Serving Footprint** | `~1.1–1.4 GB` VRAM (`BF16`) or runnable directly on CPU (`FP32` upcast on load) |
+| File | `soul.pt`, format 4, BF16 base weights |
+| SHA-256 | `c70a557008cfb7fe344eaa5654285e8d4f90a00084e16ee3c0234782dbba537b` |
+| Architecture | 20 Transformer layers, width 1,024, 16 query heads, 4 KV heads, SwiGLU |
+| Training context | 4,096 tokens, local window 4,096, global attention every fourth layer |
+| Vocabulary | 32,768 byte BPE tokens including structural markers |
+| Parameters | 342,402,160 slow + 20,971,520 live fast weights = 363,373,680, excluding momentum |
+| Fast memory | Titans-style two-matrix memory, 512 input and 1,024 hidden dimensions |
+| Original training record | 47,500 steps, 3,112,960,000 token presentations and 459 preference pairs, 2 preference epochs |
 
----
+The original project record describes training from scratch on mixed language, dialogue, reasoning and synthetic data. The historical recipe included curated examples and preference data. Removing those files from this release leaves their possible influence on the trained weights intact. The complete original training corpus is unavailable in this bundle. The `meta.json` validation and preference numbers are historical training diagnostics.
 
-## Training Summary
+## Weight-only results
 
-Trained **100% from random initialization** with zero pretrained weights or teacher distillation checkpoints:
+The default chat path supplies only the current user request. It does not fetch an answer from a text ledger or insert generated teaching templates. Explicit history remains available. The hosted model files contain the base state, with no personal adaptation from the experiments below.
 
-| Stage | Objective | Observed Execution & Metrics |
-| --- | --- | --- |
-| **Stage 1** | Bilingual Fluency & Multi-Turn Dialogue | `34,000` steps (`2,228,224,000` tokens / `~2.23B`, `70% ZH / 25% EN / 5% other`), Best `val_loss = 1.5316` (`last = 1.5308`) |
-| **Stage 2** | 4K Context, `<MEM>` Thinking & Counterfactual Recall | `+13,500` steps (`47,500` cumulative / `3,112,960,000` tokens `~3.11B`), `1,686` recall episodes (`last_recall_loss = 1.3591`), Best `val_loss = 1.5370` (`last = 1.5366`) |
-| **Stage 3 (SimPO)** | Honesty & Anti-Template Alignment | Reference-free SimPO across **`459`** logic/honesty preference pairs (`config/preference_logic_pairs.jsonl`, `2 epochs`): preference margin **`-1.0240 → +5.3744`** (`100.0%` post-alignment pair win rate) |
-| **Compute Hardware** | `2× Huawei Ascend 910A (32 GB)` | CANN 8.0 + PyTorch 2.1 + HCCL DDP (`FP16`, `grad-ckpt`, zero NaN/overflow) |
+| Candidate ranking, 36 opposing pairs, seed 42 | Correct branches | Both directions correct |
+| --- | ---: | ---: |
+| No history or write | 36/72 | 0/36 |
+| Fast writes only | 36/72 | 0/36 |
+| History only | 57/72 | 21/36 |
+| Both | 57/72 | 21/36 |
 
----
+A separate 64-step trial optimized 42,026,320 projection parameters on 56 random binding pairs and 8 transfer pairs. It remained at 36/72 and 0/36 with fast memory alone. The experimental weights were not released.
 
-## Pure-Neural Benchmarks (Observed Results)
+| Greedy free generation after explicit teaching | Original questions | Held-out rewordings |
+| --- | ---: | ---: |
+| Before teaching | 0/36 | 0/36 |
+| After fast writes alone | 0/36 | 0/36 |
+| With guarded online adaptation | 5/36 | 1/36 |
+| After reloading the adapted export | 5/36 | 1/36 |
+| After resetting its fast memory | 5/36 | 1/36 |
 
-Both evaluation CLIs **strictly bypass the server conversation buffer and the Evidence Ledger** so they measure only what the neural network weights themselves read, retain, resist, correct, and consolidate after sleep. Raw JSON outputs are included directly in this repository (`eval_recall.json` and `eval_lifetime.json`).
+Each of three seeds (42, 137, 2026) starts with a fresh base and 12 labeled questions. The test uses a 16-token greedy limit and exact match after trimming whitespace. With adaptation enabled, 34 of 36 candidate updates passed the guard. Across the two conditions and three seeds the fresh reader process reproduced the first-step logits and decoded answers on all 144 queries. The reader used only the current question and the three portable files. The test used FP32 on an RTX 3060. Checkpoint fidelity and accurate recall are separate measurements.
 
-### 1. Counterfactual Recall (`python -m neural.eval_recall --soul-dir . --pairs 36 --seed 42 --device cuda:0`)
+A chat-only arithmetic trial used three seeds, three unlabeled user questions per run, and three guarded practice cycles per run. Each run added 1,966,080 parameters. All nine updates passed their local checks. Exact answers on 72 held-out trials stayed at zero, even as mean answer loss decreased in each run. The practice system can generate and verify arithmetic examples. This experiment provides no evidence of broad autonomous skill acquisition.
 
-Measured across `36` paired cases (`72` scored instances covering `direct`, `distractor`, and `correction` splits, with 24-token greedy generation enabled):
+See [the detailed results](evaluation/weight_only_audit.json). The older `eval_recall.json`, `eval_lifetime.json` and `eval_results/v101_continual_growth_audit.json` describe earlier evaluations. The historical lifecycle test used a different sleep protocol.
 
-| Condition | Accuracy | Paired Flip Rate | Mean Log-Prob Delta vs Baseline | Generation Exact Match |
-| --- | ---: | ---: | ---: | ---: |
-| `baseline` (no write, no history) | `50.00%` | `0.00%` | `0.0000` | `0.00%` |
-| `history_only` (prompt history, frozen memory) | **`79.17%`** | **`58.33%`** | **`+1.9351`** | `0.00%` |
-| `memory_only` (source removed, un-slept fast weights) | `50.00%` | `0.00%` | `-0.0006` | `0.00%` |
-| `both` (prompt history + live fast weights) | **`79.17%`** | **`58.33%`** | **`+1.9339`** | `0.00%` |
+## Run
 
-Breakdown by scenario kind (`history_only` / `both`):
-- **Stage 3 (released checkpoint, generation enabled)**: `direct = 87.50%`, `distractor = 87.50%`, `correction = 62.50%`.
-- **Stage 2 pre-SimPO checkpoint (`--no-generation`, 36 pairs)**: `history_only = 86.11%` (`paired_flip = 72.22%`, `direct = 87.50%`, `distractor = 95.83%`, `correction = 75.00%`, `memory_only = 50.00%`).
-
-### 2. 6-Stage Pure-Neural Lifetime Diagnosis (`python -m neural.eval_lifetime --soul-dir . --pairs 12 --seed 42 --device cuda:0`)
-
-Measured across `12` counterfactual pairs (`36` probes total across `retained`, `corrected`, and `unwritten` negative controls) with live writes, `4` distractor writes, explicit corrections, raw sleep replay (`8` steps), and full disk reload (`save_soul` → `load_soul`):
-
-| Stage | Retained Accuracy (Mean Margin) | Corrected Accuracy (Mean Margin) | Unwritten Control (Mean Margin) |
-| --- | ---: | ---: | ---: |
-| `baseline` | `33.33%` (`-0.9380`) | `41.67%` (`-0.0992`) | `50.00%` (`-0.6708`) |
-| `after_write` | `33.33%` (`-0.8990`) | `41.67%` (`-0.0668`) | `50.00%` (`-0.6385`) |
-| `after_interference` | `33.33%` (`-0.9007`) | `41.67%` (`-0.0658`) | `50.00%` (`-0.6386`) |
-| `after_correction` | `33.33%` (`-0.9133`) | `58.33%` (`+0.0748`) | `50.00%` (`-0.6317`) |
-| **`after_sleep`** | **`66.67%` (`+0.0536`)** | `25.00%` (`-0.3163`) | `41.67%` (`-0.3939`) |
-| **`after_reload`** | **`66.67%` (`+0.0536`)** | `25.00%` (`-0.3163`) | `41.67%` (`-0.3939`) |
-
-Key empirical takeaway:
-- Without conversation history or sleep consolidation, raw `0.3B` fast weights alone (`memory_only` and `after_write`) remain near the `50%` chance baseline on these held-out 36-pair counterfactual probes.
-- Running the **sleep consolidation cycle lifts `retained` accuracy from `33.33%` to `66.67%`** (flipping mean log-probability margin from `-0.9380` to `+0.0536`), and that improvement persists identically after saving and reloading the checkpoint (`after_reload = 66.67%`).
-
----
-
-## Quickstart (Code + Weights in One Clone)
+Install PyTorch for the target device. From a checkout of the [source repository](https://github.com/umr-xiaomai/Adhara), run the following commands. The same source is included in this model repository.
 
 ```bash
-# 1. Clone the complete repository (weights + pure-PyTorch codebase)
-git clone https://huggingface.co/hoilai-ltd/Adhara2-0.3B
-cd Adhara2-0.3B
-
-# 2. Install runtime dependencies
-#    GPU (match your CUDA version):
-pip install -r requirements-gpu.txt
-#    Or CPU-only:
-# pip install torch --index-url https://download.pytorch.org/whl/cpu
-# pip install -r requirements-dev.txt
-
-# 3. Verify the full self-growth engine & AST firewall (125 tests)
-python -B -m pytest -q -p no:cacheprovider tests
-
-# 4. Launch the resident live neural brain server
-python -m neural.serve \
-  --soul-dir . \
-  --host 127.0.0.1 --port 8766 \
-  --device auto --dtype auto \
-  --online-memory-steps 3 --auto-sleep-every 64 --auto-save-every 16 \
-  --openwebui-upstream ""
+python -m pip install torch -r requirements.txt huggingface_hub
+hf download hoilai-ltd/Adhara2-0.3B soul.pt config.json tokenizer.json meta.json --local-dir souls/base
+python -m neural.serve --soul-dir souls/base --device auto --read-only --host 127.0.0.1 --port 8766
 ```
 
-Open `http://127.0.0.1:8766/chat` to chat and teach facts, `http://127.0.0.1:8766/brain` to watch per-layer live fast-weight norms and 16D latent evolution, or test structural self-growth via API:
+Open `http://127.0.0.1:8766/chat`. From a complete model snapshot, you may instead pass `--soul-dir .` in read-only mode. Starting the server in an empty directory creates a randomly initialized model.
+
+Use a fresh personal directory to test learning. Save via `POST /api/save` before exporting learned weights. The second command below enables periodic owner updates and immediate attempts after explicit teaching.
 
 ```bash
-# Grow a zero-forgetting micro-expert on top of frozen slow weights
-curl -X POST http://127.0.0.1:8766/api/learning/grow_expert \
-  -H "Content-Type: application/json" \
-  -d '{"label": "personal-style", "rank": 8, "seed_text": "short candid replies without lecturing"}'
-
-# Run guarded sleep specializing only active micro-experts (atomic rollback on >0.05 nats drift)
-curl -X POST http://127.0.0.1:8766/api/sleep \
-  -H "Content-Type: application/json" \
-  -d '{"train_experts_only": true}'
+python -m scripts.export_model_release --soul-dir souls/base --out-dir souls/personal --personal
+python -m neural.serve --soul-dir souls/personal --device auto --online-update-every 4
 ```
 
----
+[Online learning and export](spec/continual_learning.md) · [Docker Space](deploy/hf_space/README.md) · [Apache-2.0](LICENSE)
 
-## Honest Limitations & Roadmap
+## Limitations and responsible use
 
-- **Intended Use**: Continual-learning architecture research, live fast-weight / guarded-sleep experimentation, zero-external-LLM personal assistant prototyping, and zero-forgetting `SwiGLUMicroExpert` testing.
-- **Honest Limitations**:
-  - At `363.37M` total live parameters and `~3.11B` cumulative pretraining tokens, **`Adhara2-0.3B` is a compact research preview**, not a substitute for `7B–700B` frontier models on broad trivia, complex coding, or deep multi-step reasoning.
-  - Pure-weight zero-context single-turn `memory_only` recall prior to sleep sits at `50.0%` (`0.0%` strict 24-token exact-match generation), and `corrected` accuracy after standalone replay in `eval_lifetime` drops to `25.0%`. In live deployment (`neural.serve`), persistent cross-session recall relies on combining online fast weights, per-user Evidence Ledger resolution (`auto`), guarded sleep consolidation (`33.3% → 66.7%`), and dedicated micro-experts.
-  - Bilingual fluency favors Chinese (`70%` corpus mix) followed by English (`25%`).
-- **Roadmap**: Scale the exact same zero-pretrained self-growing architecture to **`Adhara2-1B → 4B → 8B`** dense backbones (`neural/config.py` presets & `scripts/train_a800.sh` already included) with FSDP2/ZeRO-3 and 128K context parallelism.
-- **Deployment Security**: Place authentication in front of mutation endpoints (`/api/learning/*`, `/api/sleep`, `/api/brain/*`) before exposing a live instance to untrusted networks.
-
----
-
-## Citation
-
-```bibtex
-@misc{hoilai_adhara2_0_3b_2026,
-  title   = {Adhara2-0.3B: When Training Ends, Growth Begins},
-  author  = {HoiLai (hoilai-ltd) and Adhara2 Contributors},
-  year    = {2026},
-  license = {Apache-2.0},
-  url     = {https://huggingface.co/hoilai-ltd/Adhara2-0.3B}
-}
-```
+This small model can generate incorrect, repetitive or fabricated content. It can forget lessons and overfit to a question's wording. Use it for research with non-sensitive data. The server does not authenticate user IDs. Protect writable endpoints, separate private models from public instances and review training data before use. The release has no built-in semantic denylist. Public previews should use a clean, read-only source. Training records and personal weights can both disclose user data. Never publish a personal directory or assume that resetting fast weights removes information learned by other parameters.

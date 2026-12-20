@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import re
 import subprocess
 from typing import Any, ContextManager
 
@@ -382,33 +381,36 @@ def query_hardware_telemetry() -> dict[str, Any]:
             stderr=subprocess.DEVNULL,
         )
         if out:
-            card_rows = re.findall(
-                r"\|\s*(\d+)\s+(910\w*|Ascend\w*)\s*\|\s*\w+\s*\|\s*(\d+(?:\.\d+)?)\s+(\d+)",
-                out,
-                re.IGNORECASE,
-            )
-            bus_rows = re.findall(
-                r"\|\s*[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9A-Fa-f]\s*\|\s*(\d+)\s+\d+\s*/\s*\d+\s+(\d+)\s*/\s*(\d+)",
-                out,
-            )
+            card_rows, bus_rows, hbm_matches = [], [], []
+            for line in out.splitlines():
+                cols = [part.strip() for part in line.strip().strip("|").split("|")]
+                if len(cols) < 3:
+                    continue
+                chip = cols[0].split()
+                row = cols[2].replace("/", " / ").split()
+                for j, part in enumerate(row[1:-1], 1):
+                    if part == "/" and row[j-1].isdigit() and row[j+1].isdigit():
+                        hbm_matches.append((row[j-1], row[j+1]))
+                if (len(chip) >= 2 and chip[0].isdigit() and chip[1].lower().startswith(("ascend", "910"))
+                        and len(row) >= 2 and row[0].replace(".", "", 1).isdigit() and row[1].isdigit()):
+                    card_rows.append((chip[0], chip[1], row[0], row[1]))
+                if (cols[1].count(":") == 2 and len(row) >= 4 and row[-2] == "/"
+                        and all(part.isdigit() for part in (row[0], row[-3], row[-1]))):
+                    bus_rows.append((row[0], row[-3], row[-1]))
             if card_rows:
                 base_name = f"Huawei Ascend {card_rows[0][1]}"
                 name = f"{len(card_rows)}x {base_name}" if len(card_rows) > 1 else base_name
                 power_w = round(sum(float(r[2]) for r in card_rows), 1)
                 temp_c = max(float(r[3]) for r in card_rows)
             else:
-                name_m = re.search(r"\|\s*\d+\s+(910\w*|Ascend\w*)", out, re.IGNORECASE)
-                name = f"Huawei Ascend {name_m.group(1)}" if name_m else "Huawei Ascend NPU"
-                pt_m = re.search(r"\|\s*OK\s*\|\s*(\d+(?:\.\d+)?)\s+(\d+)", out)
-                power_w = float(pt_m.group(1)) if pt_m else 0.0
-                temp_c = float(pt_m.group(2)) if pt_m else 0.0
+                name = "Huawei Ascend NPU"
+                power_w = temp_c = 0.0
 
             if bus_rows:
                 util_pct = round(sum(float(r[0]) for r in bus_rows) / len(bus_rows), 1)
                 mem_used = sum(float(r[1]) for r in bus_rows)
                 mem_total = sum(float(r[2]) for r in bus_rows)
             else:
-                hbm_matches = re.findall(r"(\d+)\s*/\s*(\d+)", out)
                 mem_used = 0.0
                 mem_total = 0.0
                 for u_s, t_s in hbm_matches:
@@ -416,8 +418,7 @@ def query_hardware_telemetry() -> dict[str, Any]:
                     if t_val >= 8192 and t_val >= mem_total:
                         mem_used = float(u_s)
                         mem_total = t_val
-                util_m = re.search(r"\|\s*0\s+\d+\s+(\d+)\s+\d+\s*/\s*\d+", out)
-                util_pct = float(util_m.group(1)) if util_m else 0.0
+                util_pct = 0.0
 
             devices = [
                 {

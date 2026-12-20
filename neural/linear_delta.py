@@ -19,7 +19,6 @@ O(1)-memory operator:
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
 import torch
@@ -119,6 +118,17 @@ class GatedDeltaNetLayer(nn.Module):
         self.top_k_banks: int = 2
 
         self._reset_parameters(config.n_layers)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> GatedDeltaNetLayer:
+        live, prior = self.live_S, self.S_init.detach()
+        super()._apply(fn, recurse=recurse)
+        if self.live_S.dtype in (torch.float16, torch.bfloat16):
+            current = live.to(device=self.live_S.device, dtype=torch.float32)
+            if not live.is_meta and prior.dtype != self.live_S.dtype:
+                pristine = (live == prior).all().to(self.live_S.device) & (self.live_updates == 0)
+                current = torch.where(pristine, self.live_S.float(), current)
+            self.live_S = current
+        return self
 
     def _reset_parameters(self, n_layers: int) -> None:
         nn.init.normal_(self.qkv_proj.weight, std=0.02)

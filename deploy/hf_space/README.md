@@ -7,25 +7,15 @@ sdk: docker
 app_port: 7860
 license: apache-2.0
 pinned: false
-short_description: HoiLai Adhara2 — from-scratch, self-growing, live-weight neural brain
+short_description: Read-only preview of the Adhara2 research model
 ---
 
-# Adhara2 — Hugging Face Space Demo
+# Adhara2 Space preview
 
-This folder packages **HoiLai Adhara2 (弧矢七)** as a ready-to-deploy **Docker Space** (works on Hugging Face's free `CPU basic` tier as well as GPU Spaces).
+Use the repository root as the Docker build context. Copy `deploy/hf_space/Dockerfile` and this README to the Space root. Keep `neural/`, `evaluation/`, `requirements.txt` and `deploy/hf_space/entrypoint.py` in place.
 
-## How to Deploy to a Hugging Face Space
+Set `ADHARA_HF_REPO` to `hoilai-ltd/Adhara2-0.3B` to load the public model. Optionally pin `ADHARA_HF_REVISION` to a commit. The entrypoint downloads `soul.pt`, `config.json`, `tokenizer.json` and optional training metadata. Choose a fresh `ADHARA_SOUL_DIR` when changing the revision because existing files are reused. Without a repository or base URL, a fresh container starts with randomly initialized `tiny` weights.
 
-1. Create a new Space under [`hoilai-ltd`](https://huggingface.co/hoilai-ltd) with **SDK = Docker** and **License = Apache-2.0**.
-2. Copy the repository root plus `deploy/hf_space/Dockerfile` (to root `Dockerfile`) and this `deploy/hf_space/README.md` (to root `README.md`) into your Space repo.
-3. In the Space **Settings → Variables**, configure:
-   - `ADHARA_HF_REPO` (optional): e.g. `hoilai-ltd/Adhara2-0.3B` — downloaded at container boot via plain HTTPS (`urllib.request`, zero external LLM libraries).
-   - `ADHARA_HF_REVISION` (optional, default `main`): branch/tag/commit of the weight repository.
-   - `ADHARA_PRESET` (optional, default `tiny`): fallback preset if `ADHARA_HF_REPO` is empty so the interactive `/chat` and `/brain` UI still boots cleanly.
-   - `ADHARA_DEVICE` (optional, default `cpu`): `cpu` or `cuda` (for GPU Spaces).
-   - `ADHARA_DTYPE` (optional, default `fp32`): `fp32` on CPU, `bf16` on Ampere+ GPU.
+Use `ADHARA_DEVICE=cpu` and `ADHARA_DTYPE=fp32` for the default CPU configuration. GPU deployments can specify `cuda` and a supported precision.
 
-## Public Space Safety Defaults
-
-- The entrypoint launches with `--auto-save-every 0 --auto-sleep-every 0` so multi-user public visits stay isolated inside per-user in-memory slots without mutating the base checkpoint.
-- Open `/chat` for the live chat interface, `/brain` for the real-time Titans fast-weight visualizer, and `/` for the telemetry overview.
+The entrypoint enables `--read-only`. It blocks learning, sleep, saving and structural changes. Serve clean base weights only. For personal learning run a separate private instance with access control. Open `/chat` for conversation, `/brain` for telemetry or `/` for the dashboard.

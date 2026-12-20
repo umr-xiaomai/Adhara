@@ -64,7 +64,7 @@ export TOKENIZERS_PARALLELISM="false"
 
 STAGE1_CORPUS="$CORPORA_DIR/stage1_fluency_multiturn.jsonl"
 STAGE2_CORPUS="$CORPORA_DIR/stage2_logic_street_smart.jsonl"
-PREF_PAIRS="$REPO_DIR/config/preference_logic_pairs.jsonl"
+PREF_PAIRS="${ADHARA_PREF_PAIRS:-$CORPORA_DIR/preference_logic_pairs.jsonl}"
 
 cd "$REPO_DIR"
 mkdir -p "$SOUL_DIR" "$CORPORA_DIR"
@@ -264,7 +264,7 @@ if [ ! -f "$SOUL_DIR/.stage1_done" ]; then
             --device npu \
             --dtype "$DTYPE" \
             ${EXTRA_CKPT_ARGS[@]+"${EXTRA_CKPT_ARGS[@]}"} \
-            --eval-prompt "我加班到很晚，今天不想听建议，陪我说两句就好。" \
+            --eval-prompt "${ADHARA_EVAL_PROMPT:-}" \
             --eval-think
     fi
 
@@ -294,6 +294,7 @@ if [ ! -f "$SOUL_DIR/.stage2_done" ]; then
         run_ddp \
             --corpus "$STAGE2_CORPUS" \
             --recall-every "${ADHARA_RECALL_EVERY:-8}" \
+            --transfer-every "${ADHARA_TRANSFER_EVERY:-32}" \
             --recall-weight "${ADHARA_RECALL_WEIGHT:-0.1}" \
             --soul-dir "$SOUL_DIR" \
             --memory-chunk-size "$CHUNK_SIZE" \
@@ -313,7 +314,7 @@ if [ ! -f "$SOUL_DIR/.stage2_done" ]; then
             --device npu \
             --dtype "$DTYPE" \
             ${EXTRA_CKPT_ARGS[@]+"${EXTRA_CKPT_ARGS[@]}"} \
-            --eval-prompt "美术室有两盒彩笔，一盒十二支，另一盒只知道更少。两盒一共有几支？" \
+            --eval-prompt "${ADHARA_EVAL_PROMPT:-}" \
             --eval-think
     fi
 

@@ -8,9 +8,7 @@ Exposes ONE unified model (`adhara`):
                                  when she chooses to think, <think>...</think> is emitted so
                                  Open WebUI folds her inner thought cleanly.
 
-Automatically detects Open WebUI background housekeeping tasks (e.g. auto-title / follow-up
-prompts starting with "### Task:") and runs them with memorize=False so housekeeping prompts
-never pollute Adhara's live VRAM dynamic weights.
+Clients mark housekeeping calls explicitly with memorize=false.
 """
 
 from __future__ import annotations
@@ -18,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import re
 import time
 from collections.abc import Callable
 from typing import Any
@@ -48,6 +45,7 @@ class OpenAIChatRequest(BaseModel):
     top_p: float | None = Field(default=0.85, gt=0.0, le=1.0)
     max_tokens: int | None = Field(default=256, ge=1, le=2048)
     stream: bool = False
+    memorize: bool = True
     user: str | None = Field(default=None, max_length=128)
 
 
@@ -63,11 +61,20 @@ def _extract_text(content: Any) -> str:
     return str(content or "").strip()
 
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
-
-
 def _strip_think(text: str) -> str:
-    return _THINK_BLOCK_RE.sub("", text).strip()
+    parts = []
+    pos = 0
+    # ASCII-only case folding keeps indices aligned for all Unicode content.
+    tags = text.translate(str.maketrans("THINK", "think"))
+    while (start := tags.find("<think>", pos)) >= 0:
+        end = tags.find("</think>", start + 7)
+        if end < 0:
+            break
+        parts.append(text[pos:start])
+        pos = end + 8
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+    return ("".join(parts) + text[pos:]).strip()
 
 
 def _extract_recent_turns(
@@ -93,17 +100,6 @@ def _extract_recent_turns(
                 pairs.append((pending_u, cleaned_a))
             pending_u = None
     return pairs[-max_turns:]
-
-
-def _is_webui_housekeeping(text: str) -> bool:
-    """Detect Open WebUI internal title/tag/follow-up prompts so they don't write to live memory."""
-    low = text.lstrip().lower()
-    return (
-        low.startswith("### task:")
-        or "generate a concise, 3-5 word title" in low
-        or "suggest 3-5 relevant follow-up" in low
-        or "generate 1-3 broad tags" in low
-    )
 
 
 def create_openai_router(
@@ -163,20 +159,12 @@ def create_openai_router(
         if not user_text:
             raise HTTPException(status_code=400, detail="empty user message")
 
-        housekeeping = _is_webui_housekeeping(user_text)
-        # Single unified model: Adhara herself autonomously chooses whether to think (<MEM>) or answer directly (<AI>)
-        think_mode = False if housekeeping else "auto"
-        memorize = not housekeeping
+        think_mode = "auto"
+        memorize = req.memorize and not bool(getattr(req, "task", None))
         max_new = min(1024, int(req.max_tokens or 384))
-        if housekeeping:
-            max_new = min(64, max_new)
         temp = float(req.temperature if req.temperature is not None else 0.55)
         top_p = float(req.top_p if req.top_p is not None else 0.85)
-        recent_turns = (
-            []
-            if housekeeping
-            else _extract_recent_turns(req.messages, last_user_idx=last_user_idx, max_turns=48, max_chars=2400)
-        )
+        recent_turns = _extract_recent_turns(req.messages, last_user_idx=last_user_idx, max_turns=48, max_chars=2400)
 
         call_kwargs: dict[str, Any] = {
             "text": user_text,

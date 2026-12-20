@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 import unicodedata
 from copy import copy
 from dataclasses import dataclass
@@ -15,7 +14,7 @@ from .rlvr import AdaptiveCurriculumProposer, safe_eval_arithmetic
 from .sleep_guard import score_practice
 from .sleep_replay import ReplayEpisode, SleepConsolidator, SurpriseReplayBuffer, _NonFiniteSleepUpdate
 
-_EXPRESSION = re.compile(r"(?<![\d./-])([0-9]{1,4})\s*([+*-])\s*([0-9]{1,4})(?![\d./-])")
+from .numerics import binary_examples
 
 
 @dataclass
@@ -78,7 +77,7 @@ def plan_lesson(buffer: SurpriseReplayBuffer, tokenizer, config, seed: int) -> L
         if ep.source not in {"live_chat", "owner_input", "human_correction"} or not ep.evidence_key:
             continue
         text = unicodedata.normalize("NFKC", ep.evidence_key).replace("×", "*").replace("−", "-")
-        expressions = _EXPRESSION.findall(text)
+        expressions = list(binary_examples(text))
         for left, op, right in expressions:
             observed.add(_key(int(left), op, int(right)))
             if ep.practice_pending:

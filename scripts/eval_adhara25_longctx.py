@@ -23,24 +23,18 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from neural.config import AI_ID, BOS_ID, EOS_ID, USER_ID
+from neural.config import AI_ID, BOS_ID, USER_ID
 from neural.device_utils import autocast_context, resolve_device
 from neural.model import AdharaNeuralBrain
 
-_EVAL_SUBJECTS = [
-    "Project Heliodor", "Project Obsidian", "Project Cyanite", "Project Peridot",
-    "Project Amethyst", "Project Topaz", "Project Zircon", "Project Spinel",
-    "苍穹观测站", "灵犀核心", "启明中继站", "青冥阵列",
-]
+_DATA = json.loads((ROOT / "evaluation" / "long_context.json").read_text(encoding="utf-8"))
+_EVAL_SUBJECTS = _DATA["subjects"]
+_EVAL_FILLER_SENTENCES = _DATA["filler"]
 
-_EVAL_FILLER_SENTENCES = [
-    "Distributed storage systems balance throughput, durability, and tail latency across heterogeneous media.",
-    "Numerical precision in deep sequence models depends on careful variance scaling and bounded recurrent transitions.",
-    "Modern compilers lower high-level tensor graphs into fused memory-bound kernels with static buffer reuse.",
-    "在长时间运行的分布式训练集群中，检查点原子落盘与梯度范数监控可以避免数小时算力白白浪费。",
-    "线性状态空间与块稀疏检索的混合结构能够在保持恒定推理显存的同时提供跨段精确回忆能力。",
-    "海洋观测浮标每隔十分钟记录一次表层水温、盐度与风速数据，并通过低轨卫星回传至地面站。",
-]
+
+def _codes(rng, count):
+    # Sample from one pool so a candidate's prefix cannot reveal its role.
+    return [str(x) for x in rng.sample(range(10000, 100000), count)]
 
 
 def _make_filler_tokens(tok, target_tokens: int, rng: random.Random) -> list[int]:
@@ -138,14 +132,13 @@ def eval_niah(
         status = "ok"
         for d_idx, depth in enumerate(depths):
             subj = _EVAL_SUBJECTS[(ctx_len + d_idx) % len(_EVAL_SUBJECTS)]
-            gold_code = f"ZQX-{rng.randint(1000, 9999)}"
-            distractor_code = f"KMV-{rng.randint(1000, 9999)}"
-            needle_txt = f"\n[MEMORY RECORD] The passcode for {subj} is {gold_code}.\n"
-            query_txt = f"\nBased on the records above, what is the latest passcode for {subj}?"
+            gold_code, distractor_code = _codes(rng, 2)
+            needle_txt = "\n" + _DATA["record"].format(subj=subj, value=gold_code)
+            query_txt = "\n" + _DATA["question"].format(subj=subj)
             needle_ids = tok.encode(needle_txt, allow_special=False)
             query_ids = tok.encode(query_txt, allow_special=False)
-            cand_gold = tok.encode(f"The latest passcode for {subj} is {gold_code}.", allow_special=False)
-            cand_dist = tok.encode(f"The latest passcode for {subj} is {distractor_code}.", allow_special=False)
+            cand_gold = tok.encode(_DATA["candidate"].format(subj=subj, value=gold_code), allow_special=False)
+            cand_dist = tok.encode(_DATA["candidate"].format(subj=subj, value=distractor_code), allow_special=False)
 
             budget = max(64, ctx_len - len(needle_ids) - len(query_ids) - len(cand_gold) - 8)
             pre_len = int(budget * depth)
@@ -224,14 +217,12 @@ def eval_no_context_deltanet_and_overwrite(
 
     for i in range(n_cases):
         subj = _EVAL_SUBJECTS[i % len(_EVAL_SUBJECTS)]
-        v_old = f"OLD-{rng.randint(1000, 9999)}"
-        v_new = f"NEW-{rng.randint(1000, 9999)}"
-        v_dist = f"DST-{rng.randint(1000, 9999)}"
+        v_old, v_new, v_dist = _codes(rng, 3)
 
         # --- Case A: single write -> hard-evict attention KV -> no-context query ---
         pref_a = (
             [BOS_ID, USER_ID]
-            + tok.encode(f"[MEMORY RECORD] The passcode for {subj} is {v_old}.\n", allow_special=False)
+            + tok.encode(_DATA["record"].format(subj=subj, value=v_old), allow_special=False)
             + _make_filler_tokens(tok, 128, rng)
         )
         with autocast_context(device, amp_dtype):
@@ -245,10 +236,10 @@ def eval_no_context_deltanet_and_overwrite(
             for kv in p_out["present_kv"]
         ]
         q_ids = [USER_ID] + tok.encode(
-            f"Based on the records above, what is the latest passcode for {subj}?", allow_special=False
+            _DATA["question"].format(subj=subj), allow_special=False
         ) + [AI_ID]
-        c_old = tok.encode(f"The latest passcode for {subj} is {v_old}.", allow_special=False)
-        c_dist = tok.encode(f"The latest passcode for {subj} is {v_dist}.", allow_special=False)
+        c_old = tok.encode(_DATA["candidate"].format(subj=subj, value=v_old), allow_special=False)
+        c_dist = tok.encode(_DATA["candidate"].format(subj=subj, value=v_dist), allow_special=False)
         lp_g = _score_candidate_logp(model, q_ids, c_old, device, amp_dtype, past_kv=mem_kv_a, position_offset=0)
         lp_d = _score_candidate_logp(model, q_ids, c_dist, device, amp_dtype, past_kv=mem_kv_a, position_offset=0)
         single_margins.append(lp_g - lp_d)
@@ -258,10 +249,10 @@ def eval_no_context_deltanet_and_overwrite(
         # --- Case B: write old -> distractor -> overwrite with new -> hard-evict KV -> must prefer NEW over OLD ---
         pref_b = (
             [BOS_ID, USER_ID]
-            + tok.encode(f"[MEMORY RECORD] The passcode for {subj} is {v_old}.\n", allow_special=False)
+            + tok.encode(_DATA["record"].format(subj=subj, value=v_old), allow_special=False)
             + _make_filler_tokens(tok, 96, rng)
             + tok.encode(
-                f"\n[MEMORY UPDATE] Correction: the passcode for {subj} changed from {v_old} to {v_new}.\n",
+                _DATA["update"].format(subj=subj, old=v_old, new=v_new),
                 allow_special=False,
             )
             + _make_filler_tokens(tok, 96, rng)
@@ -276,7 +267,7 @@ def eval_no_context_deltanet_and_overwrite(
             ("delta", kv[1], None, 0, None) if (isinstance(kv, tuple) and len(kv) >= 4 and kv[0] == "delta") else None
             for kv in p_out_b["present_kv"]
         ]
-        c_new = tok.encode(f"The latest passcode for {subj} is {v_new}.", allow_special=False)
+        c_new = tok.encode(_DATA["candidate"].format(subj=subj, value=v_new), allow_special=False)
         lp_new = _score_candidate_logp(model, q_ids, c_new, device, amp_dtype, past_kv=mem_kv_b, position_offset=0)
         lp_old = _score_candidate_logp(model, q_ids, c_old, device, amp_dtype, past_kv=mem_kv_b, position_offset=0)
         overwrite_margins.append(lp_new - lp_old)
@@ -295,12 +286,7 @@ def eval_no_context_deltanet_and_overwrite(
 @torch.no_grad()
 def eval_embedding_isotropy(model: AdharaNeuralBrain, tok) -> dict[str, Any]:
     """Compare cosine separation of native SemanticHead vs raw decoder hidden mean-pooling."""
-    pairs = [
-        ("What drink do I like best?", "Which beverage is my favorite?"),
-        ("How do I sort a list in Python?", "Python array ordering syntax"),
-        ("我最喜欢喝什么饮料？", "平时哪种饮品最合我口味？"),
-        ("如何备份数据库防止数据丢失？", "服务器持久化存储容灾方案"),
-    ]
+    pairs = _DATA["pairs"]
     out: dict[str, Any] = {}
     for space in ("hidden", "semantic"):
         if space == "semantic" and model.semantic_head is None:

@@ -1,21 +1,5 @@
 #!/usr/bin/env python3
-"""Adhara2 — 18yo Street-Smart Pure Language-Logic & Multi-Turn Corpus Builder.
-
-Philosophy (100% pure language logic, zero encyclopedia/code bloat):
-  Train our 20-layer `mid` (386M) brain on RTX 4090 (48 GB, 72h) like a sharp,
-  articulate 18-year-old adult who hasn't been to school yet:
-    - Fluent, natural multi-turn human conversation & crisp word order (70% ZH / 25% EN / 5% OTHER)
-    - Deep everyday logical reasoning & autonomous <MEM> thinking chains
-    - Catching flawed user inputs (false premises, multi-turn contradictions, missing info, typos)
-    - Honest active-learning instinct ("I haven't learned that yet—explain it to me!" -> learns live)
-    - ZERO encyclopedia dumps, ZERO coding homework, ZERO medical/legal exams, ZERO AI disclaimers.
-
-Uses ModelScope SDK (20+ MB/s in China, zero HF 429 rate limits) with verified repo IDs.
-Outputs:
-  1. stage1_fluency_multiturn.jsonl  — High-fluency multi-turn dialogue + everyday logic backbone
-  2. stage2_logic_street_smart.jsonl — Heavy <MEM> reasoning, flawed-premise traps, 4-10 turn context,
-                                           honest active learning, and everyday emotional warmth
-"""
+"""Build training splits from external corpora and optional user-provided seeds."""
 
 from __future__ import annotations
 
@@ -26,9 +10,7 @@ import hashlib
 import json
 import os
 import random
-import re
 import shutil
-import sys
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -39,82 +21,27 @@ RAW_DIR = CORPORA_ROOT / "raw"
 OUT_STAGE1 = CORPORA_ROOT / "stage1_fluency_multiturn.jsonl"
 OUT_STAGE2 = CORPORA_ROOT / "stage2_logic_street_smart.jsonl"
 
-SEED_IDENTITY = REPO_ROOT / "config" / "corpus_self_identity.jsonl"
-SEED_STREET_SMART = REPO_ROOT / "config" / "corpus_street_smart_18yo.jsonl"
-SEED_THINK = REPO_ROOT / "config" / "corpus_thinking_seed.jsonl"
-SEED_DEV_CONCEPTS = REPO_ROOT / "config" / "corpus_dev_concepts_nocode.jsonl"
-SEED_TIME_AWARENESS = REPO_ROOT / "config" / "corpus_time_awareness.jsonl"
-SYNTH_DIR = CORPORA_ROOT / "synthetic"
-OUT_SLEEP_ANCHORS = CORPORA_ROOT / "sleep_anchors.jsonl"
+def excluded(text: str) -> bool:
+    """Optional literal corpus exclusions, supplied by the dataset owner."""
+    folded = text.casefold()
+    return any(fragment in folded for fragment in EXCLUSIONS)
 
-# 1. Strict zero-refusal, zero-competitor, zero-AI-disclaimer filter (CN simplified+traditional + EN)
-POLLUTION_RE = re.compile(
-    r"DeepSeek|OpenAI|ChatGPT|GPT-?3|GPT-?4|Claude|Anthropic|Open[-\s]*Assistant|LAION|"
-    r"文心一言|通义千问|讯飞星火|智谱清言|ChatGLM|BELLE|Qwen|Llama|Vicuna|Alpaca|Mistral|Gemini|Copilot|SoulChat|"
-    r"豆包|月之暗面|Kimi|MiniMax|混元大模型|商汤日日新|书生浦语|InternLM|"
-    r"开源协议开发的|基于开源协议|开源\s*AI\s*助手|开源的人工智能|an?\s+open[- ]source\s+AI\s+assistant|"
-    r"作为\s*(?:一个|一個|一名|一款)?\s*(?:大型|大|生成式|文本|文字處理)?\s*(?:AI|人工智能|机器|機器|程序|程式|模型|语言模型|語言模型|智能体|智能助手|聊天机器人|计算机|软件)|"
-    r"由[^\n。！？!?]{0,16}(?:公司|团队|團隊)开发|"
-    r"as\s+an?\s+(?:generative\s+|large\s+|text\s+)?(?:ai|artificial intelligence|language model|llm|machine|bot|assistant|chatbot)|"
-    r"developed by (?:openai|laion|anthropic|google|meta)|trained by (?:openai|laion|anthropic|google|meta)|"
-    r"我是\s*(?:一个|一個|一名|一款)?\s*(?:基于|基於|由|通用|文字處理|语言模型|語言模型)?[^\n。！？!?]{0,16}(?:人工智能|AI|智能)(?:语言模型|語言模型|助手|程序|系统|系統)|"
-    r"我是\s*(?:一个|一個|一名|一款)?\s*(?:文本)?(?:人工智能|AI|智能)(?:语言模型|語言模型|助手|程序|系统)?|"
-    r"我(?:只是|仅仅是|僅僅是|不过是)\s*(?:一个|一個|一名|一款)?\s*(?:文本)?(?:AI|人工智能|程序|模型|算法|机器|机器人|软件|工具)|"
-    r"(?:由于|由於)我(?:是|只是)\s*(?:一个|一個|一名)?\s*(?:AI|人工智能|语言模型|語言模型|模型|程序)|"
-    r"我(?:没有|沒有|无法拥有|無法擁有|不具备|不具備|不会有|不能拥有|不能体验|并无)(?:真实|真實)?(?:的)?(?:感情|情绪|情緒|情感|感受|主观|个人观点|喜好|偏好|意识|身体)|"
-    r"(?:很抱歉|非常抱歉|对不起|對不起|抱歉|不好意思)[，,。！!]?\s*(?:作为.*?)?(?:由于|由於)?我(?:无法|無法|不能|不便|不支持|没有办法|无法满足|无法回答|无法提供|没法)|"
-    r"我(?:无法|無法)(?:回答|提供|满足|给出|评价|表达|预测|判断|协助|完成|执行|生成|为您|分析图片|分析圖片)|"
-    r"我不能(?:回答|提供|满足|给出|评价|表达|协助|完成|执行|生成|为您|这么做)|"
-    r"不道德和不负责任|不符合我的原则|超出(?:了)?我的能力范围|"
-    r"有什么(?:我)?可以帮您(?:的吗)?|还有什么可以为您效劳|请问我有什么可以帮助到你|"
-    r"i(?:'m| am)\s+(?:just\s+|only\s+|merely\s+)?an?\s+(?:open[- ]source\s+)?(?:ai|artificial intelligence|language model|machine|program|bot|assistant)|"
-    r"i\s+(?:do not|don't|cannot|can't)\s+have\s+(?:any\s+)?(?:personal\s+)?(?:feelings|emotions|beliefs|opinions|preferences|consciousness|experiences)|"
-    r"(?:i'm sorry|i apologize|sorry),?\s*(?:but\s+)?i\s+(?:cannot|can't|am unable to|won't|will not)|"
-    r"i\s+(?:cannot|can't|am unable to)\s+(?:fulfill|comply|assist with|answer that|provide personal|express opinions)|"
-    r"against my (?:programming|guidelines|policy|principles)|"
-    r"纯\s*CPU\s*就能|不用庞大的矩阵浮点神经网络|本地\s*Ubuntu\s*服务器\s*CPU|位打包稀疏向量",
-    re.IGNORECASE,
-)
 
-CLINICAL_ROLE_RE = re.compile(
-    r"来访者|心理咨询师|咨询师|疗法指南|咨询阶段|咨询目标|理情行为疗法|单元咨询|认知行为疗法方案|"
-    r"探讨你的感受|用日记记录|找到更多的力量|感到舒适的方式|迈进的一大步|"
-    r"你愿意和我分享一下.{0,12}看法|觉察自己的情绪|接纳自己的情绪|正念冥想练习|认知重构|情绪日记"
-)
+EXCLUSIONS = tuple(s.strip().casefold() for s in os.environ.get("ADHARA_EXCLUDE_TEXT", "").splitlines()
+                   if s.strip())
 
-# 2. Pure language-logic filter: drop coding assignments, heavy STEM/LaTeX, medical/law exam dumps,
-#    and mechanical translation/template tasks so 100% of 386M weights focus on language, logic & dialogue!
-TRIVIA_CODE_ACADEMIC_RE = re.compile(
-    r"```|def\s+\w+\s*\(|class\s+\w+\s*[\(:]|#include\s*<|public\s+static\s+void|console\.log\(|"
-    r"SELECT\s+.+\s+FROM\s+|CREATE\s+TABLE|import\s+(?:numpy|pandas|torch|react|java\.|os\b)|"
-    r"\\frac\{|\\int_|\\sum_|\\begin\{|\\mathbb\{|\\sqrt\{|\\alpha|\\beta|\\theta|"
-    r"微积分|拉格朗日|泰勒展开|偏导数|黎曼猜想|矩阵特征值|傅里叶变换|薛定谔方程|麦克斯韦方程|"
-    r"临床表现|给药剂量|静脉滴注|病理切片|心肌梗死|抗生素联合|适应症|不良反应|鉴别诊断|"
-    r"刑法第\d+条|民法典第\d+条|民事诉讼法|行政复议法|股份有限公司法|证券法规定|"
-    r"translate\s+the\s+following|transcribe\s+the|regular\s+expression|"
-    r"(?:write|generate|create)\s+(?:a\s+|an\s+|some\s+)?(?:python|java|c\+\+|c#|sql|javascript|typescript|php|ruby|swift|kotlin|rust|go)\s+(?:code|function|script|class|program)|"
-    r"翻译以下|将以下.*翻译|把下面这段.*翻译|写一段.*(?:Python|Java|C\+\+|C#|SQL|HTML|CSS|JS|PHP|TypeScript)代码|"
-    r"生成一封.*商务邮件|写一篇关于.*的(?:新闻稿|公文|通知|演讲稿|党政|调研报告)|"
-    r"use\s+stream\s+of\s+consciousness\s+to\s+answer|given\s+the\s+question:|possible\s+a:|"
-    r"what\s+is\s+the\s+answer:\s*which\s+|^\s*article\s*:\s*|^\s*passage\s*:\s*|"
-    r"choose\s+the\s+correct\s+(?:answer|option)|select\s+the\s+best\s+option|"
-    r"^\s*(?:请将|请把|将|把)?(?:以上|上述|上面|下面)(?:的)?(?:对话|文章|文本|段落|内容)",
-    re.IGNORECASE,
-)
 
-# Avoid stiff bureaucratic 6+ bullet-point essays so replies stay human and conversational
-LONG_LIST_RE = re.compile(r"(?:^|\n)\s*(?:6\.|7\.|8\.|六、|七、|6、|7、)")
-THINK_TAG_RE = re.compile(
-    r"(?:<think>(.*?)</think>|<\|begin_of_thought\|>(.*?)<\|end_of_thought\|>)\s*(?:<\|begin_of_solution\|>)?(.*?)(?:<\|end_of_solution\|>)?$",
-    re.DOTALL | re.IGNORECASE,
-)
-CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-LATIN_RE = re.compile(r"[A-Za-z]")
+def contains_code(text: str) -> bool:
+    parts = text.lower().split()
+    return ("```" in text or "#include" in text or
+            ("select" in parts and "from" in parts) or
+            any(word in {"class", "def"} and name.partition("(")[0].rstrip(":").isidentifier()
+                for word, name in zip(parts, parts[1:])))
 
 
 def detect_lang(text: str) -> str:
-    cjk = len(CJK_RE.findall(text))
-    lat = len(LATIN_RE.findall(text))
+    cjk = sum("\u4e00" <= c <= "\u9fff" for c in text)
+    lat = sum(c.isascii() and c.isalpha() for c in text)
     tot = max(1, len(text))
     if cjk / tot >= 0.14 or cjk >= 8:
         return "zh"
@@ -254,30 +181,33 @@ def iter_records(path: Path, max_rows: int | None = None) -> Iterator[dict[str, 
 def clean_text(s: Any) -> str:
     if not isinstance(s, str):
         return ""
-    return re.sub(r"\n{3,}", "\n\n", s.replace("\r\n", "\n")).strip()
+    lines = []
+    for line in s.replace("\r\n", "\n").split("\n"):
+        if line or not lines or lines[-1]:
+            lines.append(line)
+    return "\n".join(lines).strip()
 
 
 def split_think_and_reply(raw: str) -> tuple[str, str]:
-    m = THINK_TAG_RE.match(raw.strip())
-    if not m:
-        return "", raw.strip()
-    thought = m.group(1) if m.group(1) is not None else (m.group(2) or "")
-    reply = m.group(3) or ""
-    return clean_text(thought), clean_text(reply)
+    value = raw.strip()
+    for start, stop in (("<think>", "</think>"), ("<|begin_of_thought|>", "<|end_of_thought|>")):
+        if value[:len(start)].lower() != start:
+            continue
+        pos = value.lower().find(stop)
+        if pos >= len(start):
+            reply = value[pos+len(stop):].strip().removeprefix("<|begin_of_solution|>").removesuffix("<|end_of_solution|>")
+            return clean_text(value[len(start):pos]), clean_text(reply)
+    return "", value
 
 
 def is_pure_language_logic(text: str, *, allow_longer: bool = False) -> bool:
-    """Enforce zero disclaimers, zero clinical jargon, zero code/trivia dumps."""
-    if not text or len(text) < 2:
+    if len(text) < 2 or excluded(text) or contains_code(text):
         return False
-    if POLLUTION_RE.search(text):
-        return False
-    if CLINICAL_ROLE_RE.search(text):
-        return False
-    if TRIVIA_CODE_ACADEMIC_RE.search(text):
-        return False
-    if not allow_longer and LONG_LIST_RE.search(text):
-        return False
+    if not allow_longer:
+        for line in text.splitlines():
+            number, sep, _ = line.strip().partition(".")
+            if sep and number.isdecimal() and (len(number) > 3 or int(number) >= 6):
+                return False
     return True
 
 
@@ -593,91 +523,10 @@ def balance_70_25_5(
     return out
 
 
-def synthesize_context_recall_turns(
-    source_rows: list[dict[str, Any]],
-    *,
-    max_items: int = 4000,
-    seed: int = 2027,
-) -> list[dict[str, Any]]:
-    """Synthesize multi-turn exact-recall / quote-back training dialogues from real turns.
-
-    Trains crisp cross-turn induction heads so asking '我刚才说了什么？' / 'What did I just say?'
-    accurately attends back across <SEP> and recalls the user's real prior utterance instead of
-    hallucinating generic filler.
-    """
-    rng = random.Random(seed)
-    zh_prompts = [
-        "我刚才说了什么？",
-        "我上一句问了啥？",
-        "复述一下我刚才那句话。",
-        "你记得我刚才说的是什么吗？",
-        "我前面刚问了你啥来着？",
-    ]
-    en_prompts = [
-        "What did I just say?",
-        "Can you repeat what I just asked you?",
-        "Wait, what was my last message?",
-    ]
-    candidates = [r for r in source_rows if isinstance(r, dict)]
-    rng.shuffle(candidates)
-    out: list[dict[str, Any]] = []
-    for rec in candidates:
-        if len(out) >= max_items:
-            break
-        if "messages" in rec and len(rec["messages"]) >= 2:
-            u1 = str(rec["messages"][0].get("content") or "").strip()
-            a1 = str(rec["messages"][1].get("content") or "").strip()
-            base_msgs = [
-                {"role": "user", "content": u1},
-                {"role": "assistant", "content": a1},
-            ]
-            if len(rec["messages"]) >= 4:
-                u2 = str(rec["messages"][2].get("content") or "").strip()
-                a2 = str(rec["messages"][3].get("content") or "").strip()
-                if 2 <= len(u2) <= 140 and 2 <= len(a2) <= 260:
-                    base_msgs.extend([{"role": "user", "content": u2}, {"role": "assistant", "content": a2}])
-                    last_u = u2
-                else:
-                    last_u = u1
-            else:
-                last_u = u1
-        else:
-            u1 = str(rec.get("q") or "").strip()
-            a1 = str(rec.get("a") or "").strip()
-            base_msgs = [{"role": "user", "content": u1}, {"role": "assistant", "content": a1}]
-            last_u = u1
-
-        if not (2 <= len(last_u) <= 140 and 2 <= len(base_msgs[1]["content"]) <= 280):
-            continue
-        lang = detect_lang(last_u)
-        if lang == "zh":
-            q_ask = rng.choice(zh_prompts)
-            thought = f"回看上一轮对方发的原话是：“{last_u}”。直接准确复述给他，别瞎编。"
-            ans = f"你刚才说的是：“{last_u}”呀！"
-        elif lang == "en":
-            q_ask = rng.choice(en_prompts)
-            thought = f"Look back at the user's previous turn: \"{last_u}\". Quote it back accurately."
-            ans = f"You just said: \"{last_u}\"."
-        else:
-            continue
-        out.append(
-            {
-                "messages": base_msgs
-                + [
-                    {"role": "user", "content": q_ask},
-                    {"role": "assistant", "thought": thought, "content": ans},
-                ]
-            }
-        )
-    print(f"[RECALL-SYNTH] generated {len(out):,} exact multi-turn quote-back dialogues")
-    return out
-
-
 def write_and_audit(
     records: list[dict[str, Any]],
     out_path: Path,
     *,
-    seed_allowlist: set[str],
     seed: int = 42,
 ) -> None:
     rng = random.Random(seed)
@@ -696,7 +545,7 @@ def write_and_audit(
                 "messages" in rec and any(m.get("thought") for m in rec["messages"])
             ):
                 with_thought += 1
-            if line not in seed_allowlist and (POLLUTION_RE.search(line) or CLINICAL_ROLE_RE.search(line)):
+            if excluded(line):
                 leaks += 1
                 continue
             f.write(line + "\n")
@@ -713,16 +562,9 @@ def build_all(*, smoke: bool = False, scale: str = "standard", workers: int = 8,
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     is_large = str(scale).lower() == "large"
 
-    # 1. Load curated street-smart 18yo, self-identity, dev-concepts (no-code), and time-awareness seeds
-    id_seeds = load_seed_lines(SEED_IDENTITY)
-    ss_seeds = load_seed_lines(SEED_STREET_SMART)
-    th_seeds = load_seed_lines(SEED_THINK)
-    dev_seeds = load_seed_lines(SEED_DEV_CONCEPTS)
-    time_seeds = load_seed_lines(SEED_TIME_AWARENESS)
-
+    seeds = load_seed_lines(CORPORA_ROOT / "seeds.jsonl")
     # Load optional API-synthesized targeted golden corpora if already built in CORPORA_ROOT/synthetic
     synth_dir = CORPORA_ROOT / "synthetic"
-    out_sleep_anchors = CORPORA_ROOT / "sleep_anchors.jsonl"
     synth_empathy = load_seed_lines(synth_dir / "synth_empathy_counseling.jsonl")
     synth_dev = load_seed_lines(synth_dir / "synth_dev_concepts_nocode.jsonl")
     synth_time = load_seed_lines(synth_dir / "synth_time_window_memory.jsonl")
@@ -731,33 +573,11 @@ def build_all(*, smoke: bool = False, scale: str = "standard", workers: int = 8,
     codex_learn = load_seed_lines(synth_dir / "codex_supplement_live_learning.jsonl")
     codex_empathy = load_seed_lines(synth_dir / "codex_supplement_deep_empathy.jsonl")
 
-    seed_allowlist = {
-        json.dumps(r, ensure_ascii=False)
-        for r in (id_seeds + ss_seeds + th_seeds + dev_seeds + time_seeds)
-    }
-    print(
-        f"[SEEDS] scale={scale} workers={workers} | identity={len(id_seeds)} | "
-        f"street_smart_18yo={len(ss_seeds)} | think={len(th_seeds)} | "
-        f"dev_nocode={len(dev_seeds)}+{len(synth_dev)} | time={len(time_seeds)}+{len(synth_time)} | "
-        f"synth_empathy={len(synth_empathy)} | synth_logic={len(synth_logic)}",
-        flush=True,
-    )
-
-    # Save curated 128-row sleep_anchors.jsonl for online anti-forgetting sleep consolidation
-    anchor_pool = (id_seeds[:28] + ss_seeds[:36] + th_seeds[:20] + dev_seeds[:24] + time_seeds[:20])[:128]
-    if anchor_pool:
-        out_sleep_anchors.write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in anchor_pool) + "\n",
-            encoding="utf-8",
-        )
-        print(f"[ANCHORS] wrote {len(anchor_pool)} sleep anchor episodes -> {out_sleep_anchors.name}", flush=True)
-
     if smoke:
-        # Fast offline smoke build using only local seeds (validates pipeline in <2s)
-        s1 = (id_seeds * 4) + (ss_seeds * 6) + (th_seeds * 4) + (dev_seeds * 4) + (time_seeds * 4)
-        s2 = (id_seeds * 4) + (ss_seeds * 8) + (th_seeds * 4) + (dev_seeds * 4) + (time_seeds * 4)
-        write_and_audit(s1, OUT_STAGE1, seed_allowlist=seed_allowlist, seed=101)
-        write_and_audit(s2, OUT_STAGE2, seed_allowlist=seed_allowlist, seed=202)
+        if not seeds:
+            raise ValueError("provide a nonempty seeds.jsonl in ADHARA_CORPORA_DIR for the offline smoke build")
+        write_and_audit(list(seeds), OUT_STAGE1, seed=101)
+        write_and_audit(list(seeds), OUT_STAGE2, seed=202)
         return
 
     # 2. Download verified ModelScope pure language-logic & multi-turn dialogue datasets
@@ -915,13 +735,12 @@ def build_all(*, smoke: bool = False, scale: str = "standard", workers: int = 8,
     if is_large:
         collect_from_dir(aya_split_dir, buckets=s1_buckets, max_per_lang=s1_caps, keep_thought=False, force_lang="other", seen_keys=s1_seen, workers=workers, source_tag="aya-ja-ko-fr-de-ru")
 
-    # Stage 1 target mix + exact multi-turn recall synthesis + targeted golden corpora & seeds
+    # Stage 1 mix plus optional external supplements
     avail_total = min(
         int(len(s1_buckets["zh"]) / 0.70) if s1_buckets["zh"] else 100_000,
         int(len(s1_buckets["en"]) / 0.25) if s1_buckets["en"] else 100_000,
     )
     s1_rows = balance_70_25_5(s1_buckets, target_total=min(s1_target, max(100_000, avail_total)), seed=101)
-    s1_rows.extend(synthesize_context_recall_turns(s1_rows, max_items=16_000 if is_large else 4_000, seed=101))
     # Oversample targeted high-value empathy/dev-concepts/time-awareness/logic corpora cleanly so
     # empathy+counseling lands at ~6-8% and dev-concepts + time-awareness are thoroughly internalized!
     if synth_empathy:
@@ -938,12 +757,8 @@ def build_all(*, smoke: bool = False, scale: str = "standard", workers: int = 8,
         s1_rows.extend(codex_learn * (8 if is_large else 3))
     if codex_empathy:
         s1_rows.extend(codex_empathy * (8 if is_large else 3))
-    s1_rows.extend(id_seeds * (55 if is_large else 18))
-    s1_rows.extend(ss_seeds * (70 if is_large else 25))
-    s1_rows.extend(th_seeds * (35 if is_large else 12))
-    s1_rows.extend(dev_seeds * (55 if is_large else 20))
-    s1_rows.extend(time_seeds * (65 if is_large else 20))
-    write_and_audit(s1_rows, OUT_STAGE1, seed_allowlist=seed_allowlist, seed=101)
+    s1_rows.extend(seeds)
+    write_and_audit(s1_rows, OUT_STAGE1, seed=101)
     s1_buckets.clear()
     s1_seen.clear()
     s1_rows.clear()
@@ -981,13 +796,12 @@ def build_all(*, smoke: bool = False, scale: str = "standard", workers: int = 8,
     if is_large:
         collect_from_dir(aya_split_dir, buckets=s2_buckets, max_per_lang=s2_caps, keep_thought=False, max_rows_per_file=10_000, force_lang="other", seen_keys=s2_seen, workers=workers, source_tag="aya-splits-s2")
 
-    # Stage 2 target mix + exact multi-turn recall + everyday arithmetic + targeted golden corpora & seeds
+    # Stage 2 mix plus optional external supplements
     avail_s2 = min(
         int(len(s2_buckets["zh"]) / 0.70) if s2_buckets["zh"] else 60_000,
         int(len(s2_buckets["en"]) / 0.25) if s2_buckets["en"] else 60_000,
     )
     s2_rows = balance_70_25_5(s2_buckets, target_total=min(s2_target, max(60_000, avail_s2)), seed=202)
-    s2_rows.extend(synthesize_context_recall_turns(s2_rows, max_items=12_000 if is_large else 4_000, seed=202))
     if synth_empathy:
         s2_rows.extend(synth_empathy * (6 if is_large else 2))
     if synth_dev:
@@ -1002,23 +816,8 @@ def build_all(*, smoke: bool = False, scale: str = "standard", workers: int = 8,
         s2_rows.extend(codex_learn * (12 if is_large else 4))
     if codex_empathy:
         s2_rows.extend(codex_empathy * (10 if is_large else 4))
-    rng_math = random.Random(2026)
-    everyday_math: list[dict[str, Any]] = []
-    for a in range(1, 11):
-        for b in range(1, 11):
-            everyday_math.append({"q": f"{a}+{b}=?", "a": f"{a}+{b}={a + b}。"})
-            if rng_math.random() < 0.4:
-                everyday_math.append({"q": f"{a}×{b}等于多少？", "a": f"{a}×{b}={a * b}。"})
-    for _ in range(400 if is_large else 300):
-        a, b = rng_math.randint(11, 99), rng_math.randint(11, 99)
-        everyday_math.append({"q": f"{a}+{b}等于多少？", "thought": f"个位 {a%10}+{b%10}={a%10+b%10}，十位 {a//10*10}+{b//10*10}={(a//10+b//10)*10}，合起来 {a+b}。", "a": f"{a}+{b}={a+b}。"})
-    s2_rows.extend(everyday_math)
-    s2_rows.extend(id_seeds * (45 if is_large else 18))
-    s2_rows.extend(ss_seeds * (100 if is_large else 45))
-    s2_rows.extend(th_seeds * (45 if is_large else 18))
-    s2_rows.extend(dev_seeds * (55 if is_large else 20))
-    s2_rows.extend(time_seeds * (65 if is_large else 20))
-    write_and_audit(s2_rows, OUT_STAGE2, seed_allowlist=seed_allowlist, seed=202)
+    s2_rows.extend(seeds)
+    write_and_audit(s2_rows, OUT_STAGE2, seed=202)
 
     if make_gzip:
         for p in (OUT_STAGE1, OUT_STAGE2):

@@ -7,8 +7,6 @@ import torch
 from fastapi.testclient import TestClient
 
 from neural.config import BASE_VOCAB_SIZE, BOS_ID, EOS_ID, NeuralBrainConfig
-from neural.evidence import EvidenceLedger
-from neural.learning import detect_implicit_dissatisfaction
 from neural.model import AdharaNeuralBrain
 from neural.serve import NeuralSoulSession, create_app
 from neural.sleep_guard import guarded_sleep
@@ -108,44 +106,6 @@ def test_micro_experts_zero_forgetting_birth_freeze_and_persistence(tmp_path):
     assert reloaded_legacy.parameter_summary()["micro_experts_total"] == 0
 
 
-def test_semantic_evidence_lookup_punctuation_paraphrase_and_anti_ambiguity(tmp_path):
-    ledger = EvidenceLedger(tmp_path, "owner")
-    ledger.record("我的储物柜编号是多少？", "B305", source="human_correction", source_id="e1", now=10.0)
-    ledger.record("Where is Café A?", "Zurich", source="verified_lab", source_id="e2", now=20.0)
-
-    # Exact lookup stays strictly exact (v4.4 contract untouched)
-    assert ledger.lookup("我的储物柜编号是多少")["status"] == "unknown"
-    assert ledger.lookup("where is cafe a")["status"] == "unknown"
-
-    # Semantic lookup catches punctuation/case/paraphrase variants cleanly
-    zh_hit = ledger.lookup_semantic("我的储物柜编号是多少")
-    assert zh_hit["status"] == "known"
-    assert zh_hit["answer"] == "B305"
-    assert zh_hit["match_type"] == "semantic"
-    assert zh_hit["matched_question"] == "我的储物柜编号是多少？"
-    assert zh_hit["similarity"] >= 0.95
-
-    zh_wrapper = ledger.lookup_semantic("请问一下我的储物柜编号是多少呀")
-    assert zh_wrapper["status"] == "known" and zh_wrapper["answer"] == "B305"
-
-    en_hit = ledger.lookup_semantic("where is café a")
-    assert en_hit["status"] == "known" and en_hit["answer"] == "Zurich"
-
-    # Respects as_of time-travel snapshots
-    assert ledger.lookup_semantic("where is café a", as_of=15.0)["status"] == "unknown"
-
-    # Unrelated question never false-positives even with a high-similarity dummy embedding
-    miss = ledger.lookup_semantic("今天晚饭吃什么好", embed_fn=lambda _s: [1.0, 0.0, 0.0])
-    assert miss["status"] == "unknown"
-
-    # Ambiguity guard: two nearly tied candidates with different answers refuse to guess
-    ledger2 = EvidenceLedger(tmp_path, "ambig")
-    ledger2.record("Alpha locker code 1", "A1", source="human_correction", source_id="a1", now=1.0)
-    ledger2.record("Alpha locker code 2", "A2", source="human_correction", source_id="a2", now=2.0)
-    ambig = ledger2.lookup_semantic("Alpha locker code 3", min_score=0.5)
-    assert ambig["status"] == "unknown" and ambig["match_type"] == "ambiguous"
-
-
 def test_guarded_simpo_sleep_improves_margin_and_rolls_back_on_probe_regression():
     model, tok = _tiny_brain(46)
     model.grow_micro_experts(rank=8, label="style_persona")
@@ -210,38 +170,25 @@ def test_guarded_simpo_sleep_improves_margin_and_rolls_back_on_probe_regression(
         assert torch.equal(model.blocks[1].ffn.micro_experts[0].up.weight, exp_up_saved)
 
 
-def test_service_v45_semantic_recall_implicit_feedback_prefer_and_grow_expert(tmp_path):
-    assert detect_implicit_dissatisfaction("太长了，简短一点") == "too_verbose"
-    assert detect_implicit_dissatisfaction("别说教了，陪我聊聊就行") == "lecturing"
-    assert detect_implicit_dissatisfaction("你出戏了，保持人设") == "ooc"
-    assert detect_implicit_dissatisfaction("今天天气不错") is None
-
+def test_service_model_generation_explicit_feedback_and_grow_expert(tmp_path, operator_policy):
     torch.manual_seed(451)
     session = NeuralSoulSession(
         tmp_path, preset="tiny", device="cpu", auto_save_every=0, auto_sleep_every=0, max_ram_users=2,
     )
     client = TestClient(create_app(session))
 
-    # 1. Semantic evidence recall in auto mode (punctuation drop still hits!)
+    # Explicit teaching updates weights without a reply cache.
     r_teach = client.post("/api/learning/teach", json={"question": "我的储物柜编号是多少？", "answer": "B305"})
     assert r_teach.status_code == 200 and r_teach.json()["learned"]
 
-    sem_reply = client.post("/api/chat", json={"text": "我的储物柜编号是多少"}).json()
-    assert sem_reply["reply"] == "B305"
-    assert sem_reply["reply_origin"] == "evidence"
-    assert sem_reply["learning"]["match_type"] == "semantic"
+    sem_reply = client.post("/api/chat", json={"text": "我的储物柜编号是多少", "max_new_tokens": 2}).json()
+    assert sem_reply["reply_origin"] == "model" and not sem_reply["context_turns"]
+    assert client.post("/api/learning/lookup", json={"question": "我的储物柜编号是多少"}).status_code == 404
 
-    sem_lookup = client.post(
-        "/api/learning/lookup", json={"question": "我的储物柜编号是多少", "semantic": True}
-    ).json()
-    assert sem_lookup["status"] == "known" and sem_lookup["answer"] == "B305"
-
-    # 2. Model turn -> implicit dissatisfaction detection + explicit correction auto-harvests preference pair
     t1 = session.chat("介绍一下你的爱好", max_new_tokens=6, think=False)
     assert t1["reply_origin"] == "model" and t1["turn_id"]
     t2 = session.chat("太长了，简短一点", max_new_tokens=4, think=False)
-    assert t2["learning"]["implicit_feedback"]["kind"] == "too_verbose"
-    assert t2["learning"]["implicit_feedback"]["target_turn_id"] == t1["turn_id"]
+    assert "implicit_feedback" not in t2["learning"]
 
     # Explicit correction harvests a SimPO preference pair automatically
     if t1["reply"].strip():

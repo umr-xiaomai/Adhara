@@ -970,9 +970,6 @@
         <button class="pill-btn" id="btn-ephemeral" type="button" aria-pressed="false" title="开启后仅本会话瞬时记忆，绝不写入动态权重">
           <span>◌</span><span class="lbl-hide-sm">临时对话</span>
         </button>
-        <button class="pill-btn" id="btn-inject" type="button" title="把一句话转译为神经记忆并强行写入动态权重">
-          <span>✦</span><span class="lbl-hide-sm">注入记忆</span>
-        </button>
         <button class="pill-btn" id="btn-memory" type="button" title="管理当前用户的专属动态记忆">
           <span>◈</span><span class="lbl-hide-sm">我的记忆</span>
         </button>
@@ -1000,47 +997,15 @@
         ></textarea>
         <div class="composer-bar">
           <div class="composer-left">
-            <button type="button" class="mini-chip-btn" id="btn-quick-inject">✦ 强行注入记忆</button>
             <button type="button" class="mini-chip-btn" id="btn-quick-ephemeral">◌ 临时模式：关</button>
           </div>
           <button type="submit" class="send-btn" id="send-btn" aria-label="发送消息" title="发送">↑</button>
         </div>
       </form>
-      <div class="composer-hint" id="composer-hint">零预训练动态神经大脑 · 自主决定思考或直答 · 你的个人记忆已物理隔离</div>
+      <div class="composer-hint" id="composer-hint">默认仅发送当前问题，可在「我的记忆」中开启会话上下文</div>
     </div>
   </main>
 </div>
-
-<!-- Dialog 1: Force-Compile & Inject Memory -->
-<dialog id="dlg-inject" closedby="any" aria-labelledby="dlg-inject-title">
-  <div class="dlg-head">
-    <h2 id="dlg-inject-title">✦ 强行注入记忆</h2>
-    <button type="button" class="icon-btn" data-close-dialog="dlg-inject" aria-label="关闭">✕</button>
-  </div>
-  <div class="dlg-body">
-    <div>
-      <label class="field-label" for="inject-raw">用大白话写下要她牢牢记住的内容（支持多句、中英文）</label>
-      <textarea id="inject-raw" class="field-textarea" placeholder="例如：我叫小张，我是你的创造者，我平时最喜欢喝冰美式，不喜欢香菜。"></textarea>
-    </div>
-    <div class="row-inline">
-      <button type="button" class="btn-secondary" id="btn-compile-preview">转译为 Adhara 原生记忆格式</button>
-      <label style="font-size:12.5px; color:var(--text-2); display:inline-flex; align-items:center; gap:5px;">
-        <input type="checkbox" id="inject-strong" checked /> 强力写入 (4 步梯度)
-      </label>
-      <label style="font-size:12.5px; color:var(--text-2); display:inline-flex; align-items:center; gap:5px;" id="consolidate-wrap">
-        <input type="checkbox" id="inject-consolidate" /> 同步睡眠固化
-      </label>
-    </div>
-    <div id="compiled-preview-wrap" style="display:none;">
-      <div class="field-label">转译后的多角度神经记忆轨迹（将以 &lt;USER&gt;/&lt;MEM&gt;/&lt;AI&gt; 写入当前用户快权重）</div>
-      <div class="trace-list" id="compiled-trace-list"></div>
-    </div>
-  </div>
-  <div class="dlg-foot">
-    <button type="button" class="btn-secondary" data-close-dialog="dlg-inject">取消</button>
-    <button type="button" class="btn-primary" id="btn-confirm-inject">强行写入动态权重</button>
-  </div>
-</dialog>
 
 <!-- Dialog 2: Live Correction Teaching (👎) -->
 <dialog id="dlg-correct" closedby="any" aria-labelledby="dlg-correct-title">
@@ -1072,12 +1037,12 @@
 <!-- Dialog 3: My Isolated Memory & Multi-User Identity -->
 <dialog id="dlg-memory" closedby="any" aria-labelledby="dlg-memory-title">
   <div class="dlg-head">
-    <h2 id="dlg-memory-title">◈ 我的专属动态记忆（一人一脑）</h2>
+    <h2 id="dlg-memory-title">◈ 我的动态记忆</h2>
     <button type="button" class="icon-btn" data-close-dialog="dlg-memory" aria-label="关闭">✕</button>
   </div>
   <div class="dlg-body">
     <div>
-      <label class="field-label" for="uid-input">当前用户身份 ID（不同 ID 的动态记忆物理隔离，互不串味）</label>
+      <label class="field-label" for="uid-input">当前用户 ID（按 ID 切换快权重，共用主干）</label>
       <div class="row-inline">
         <input id="uid-input" class="field-input" style="flex:1;" placeholder="default" maxlength="64" />
         <button type="button" class="btn-secondary" id="btn-switch-uid">切换身份</button>
@@ -1090,10 +1055,10 @@
       <div class="stat-box"><div class="lbl">全站隔离用户槽</div><div class="val" id="m-tenants">-</div></div>
     </div>
     <p class="learning-copy" id="memory-notice" role="status" hidden></p>
-    <section id="memory-learning" aria-label="自主学习" hidden>
-      <label class="row-inline" for="evidence-mode">
-        <input id="evidence-mode" type="checkbox" /> 仅凭证据回答，未知问题加入待求证
+      <label class="row-inline" for="send-history">
+        <input id="send-history" type="checkbox" /> 附带本次会话记录（关闭时只发送当前问题）
       </label>
+    <section id="memory-learning" aria-label="自主学习" hidden>
       <div class="row-inline learning-heading">
         <h3>待求证</h3>
         <button type="button" class="btn-secondary" id="learning-next">自主学习一步</button>
@@ -1156,7 +1121,6 @@
   let activeThreadId = null;
   let ephemeralMessages = [];
   let activeChat = null;
-  let compiledCache = null;
   let pendingCorrect = null;
   const feedbackInFlight = new Set();
   let serverTrainerRunning = false;
@@ -1181,13 +1145,6 @@
   const moodChip = document.getElementById('mood-chip');
   const toastEl = document.getElementById('toast');
 
-  const dlgInject = document.getElementById('dlg-inject');
-  const injectRaw = document.getElementById('inject-raw');
-  const injectStrong = document.getElementById('inject-strong');
-  const injectConsolidate = document.getElementById('inject-consolidate');
-  const compiledWrap = document.getElementById('compiled-preview-wrap');
-  const compiledList = document.getElementById('compiled-trace-list');
-
   const dlgCorrect = document.getElementById('dlg-correct');
   const corrOrigQ = document.getElementById('corr-orig-q');
   const corrOrigA = document.getElementById('corr-orig-a');
@@ -1203,11 +1160,7 @@
   const btnResetMemory = document.getElementById('btn-reset-my-mem');
   const memoryNotice = document.getElementById('memory-notice');
   const learningPanel = document.getElementById('memory-learning');
-  const strictEvidence = document.getElementById('evidence-mode');
-  strictEvidence.checked = localStorage.getItem(`${STORE_PREFIX}:strict:${currentUserId}`) === '1';
-  strictEvidence.addEventListener('change', () => {
-    localStorage.setItem(`${STORE_PREFIX}:strict:${currentUserId}`, strictEvidence.checked ? '1' : '0');
-  });
+  const sendHistory = document.getElementById('send-history');
   const learningEmpty = document.getElementById('learning-empty');
   const learningNext = document.getElementById('learning-next');
   const teachForm = document.getElementById('learning-teach');
@@ -1344,54 +1297,74 @@
 
   // ---- Safe DOM Markdown Renderer (zero raw innerHTML XSS) ----
   function appendInlineMd(parent, text) {
-    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
-    let last = 0;
-    let m;
-    while ((m = tokenRe.exec(text)) !== null) {
-      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
-      const tok = m[0];
-      if (tok.startsWith('**') && tok.endsWith('**')) {
-        const el = document.createElement('strong');
-        el.textContent = tok.slice(2, -2);
-        parent.appendChild(el);
-      } else if (tok.startsWith('`') && tok.endsWith('`')) {
-        const el = document.createElement('code');
-        el.className = 'inline';
-        el.textContent = tok.slice(1, -1);
-        parent.appendChild(el);
-      } else if (tok.startsWith('*') && tok.endsWith('*')) {
-        const el = document.createElement('em');
-        el.textContent = tok.slice(1, -1);
-        parent.appendChild(el);
-      }
-      last = m.index + tok.length;
+    let start = 0;
+    for (let i = 0; i < text.length;) {
+      const ch = text[i];
+      if (ch !== '*' && ch !== String.fromCharCode(96)) { i++; continue; }
+      const marker = text.startsWith('**', i) ? '**' : ch;
+      const end = text.indexOf(marker, i + marker.length);
+      if (end <= i + marker.length) { i += marker.length; continue; }
+      parent.appendChild(document.createTextNode(text.slice(start, i)));
+      const el = document.createElement(marker === '**' ? 'strong' : marker === '*' ? 'em' : 'code');
+      if (el.tagName === 'CODE') el.className = 'inline';
+      el.textContent = text.slice(i + marker.length, end);
+      parent.appendChild(el);
+      start = i = end + marker.length;
     }
-    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+    if (start < text.length) parent.appendChild(document.createTextNode(text.slice(start)));
+  }
+
+  function listBody(line, ordered) {
+    const s = line.trimStart();
+    const mark = ordered ? s.indexOf('.') : 0;
+    if (ordered ? mark < 1 || ![...s.slice(0, mark)].every(c => c >= '0' && c <= '9')
+                : !['-', '*', '•'].includes(s[0])) return null;
+    const rest = s.slice(mark + 1);
+    return rest && rest !== rest.trimStart() ? rest.trimStart() : null;
+  }
+
+  function splitFences(text) {
+    const delim = String.fromCharCode(96).repeat(3);
+    const out = [];
+    let start = 0;
+    while (start < text.length) {
+      const left = text.indexOf(delim, start);
+      const right = left < 0 ? -1 : text.indexOf(delim, left + 3);
+      if (right < 0) break;
+      const code = text.slice(left + 3, right);
+      const nl = code.indexOf('\n');
+      const lang = nl < 0 ? '' : code.slice(0, nl);
+      const header = nl >= 0 && [...lang].every(c => 'abcdefghijklmnopqrstuvwxyz0123456789_+-'.includes(c.toLowerCase()));
+      out.push(text.slice(start, left), header ? lang : '', header ? code.slice(nl + 1) : code);
+      start = right + 3;
+    }
+    out.push(text.slice(start));
+    return out;
   }
 
   function renderSafeMarkdown(container, rawText) {
     container.replaceChildren();
     const text = String(rawText || '');
-    const fenceParts = text.split(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g);
+    const fenceParts = splitFences(text);
     for (let i = 0; i < fenceParts.length; i += 3) {
       const prose = fenceParts[i] || '';
       if (prose.trim()) {
-        const blocks = prose.split(/\n{2,}/);
+        const blocks = prose.split('\n\n');
         for (const blk of blocks) {
           const lines = blk.split('\n');
-          if (lines.every((l) => /^\s*[-*•]\s+/.test(l))) {
+          if (lines.every((l) => listBody(l, false) !== null)) {
             const ul = document.createElement('ul');
             for (const l of lines) {
               const li = document.createElement('li');
-              appendInlineMd(li, l.replace(/^\s*[-*•]\s+/, ''));
+              appendInlineMd(li, listBody(l, false));
               ul.appendChild(li);
             }
             container.appendChild(ul);
-          } else if (lines.every((l) => /^\s*\d+\.\s+/.test(l))) {
+          } else if (lines.every((l) => listBody(l, true) !== null)) {
             const ol = document.createElement('ol');
             for (const l of lines) {
               const li = document.createElement('li');
-              appendInlineMd(li, l.replace(/^\s*\d+\.\s+/, ''));
+              appendInlineMd(li, listBody(l, true));
               ol.appendChild(li);
             }
             container.appendChild(ol);
@@ -1426,7 +1399,7 @@
         head.append(langSpan, cpBtn);
         const pre = document.createElement('pre');
         const codeEl = document.createElement('code');
-        codeEl.textContent = code.replace(/\n$/, '');
+        codeEl.textContent = code.endsWith('\n') ? code.slice(0, -1) : code;
         pre.appendChild(codeEl);
         box.append(head, pre);
         container.appendChild(box);
@@ -1524,31 +1497,11 @@
     return row;
   }
 
-  const learningStatusLabels = {
-    known: '已有证据',
-    unknown: '证据不足',
-    conflict: '证据冲突',
-    unverified: '证据待核验',
-  };
-
-  function buildLearningNote(msg, originalQuestion) {
-    if (msg.ephemeral || (!msg.learning && !msg.replyOrigin)) return null;
-    const { status, source, question, follow_up: followUp } = msg.learning || {};
-    const statusLabel = Object.hasOwn(learningStatusLabels, status) ? learningStatusLabels[status] : '';
-    const checking = statusLabel && status !== 'known';
-    const title = msg.replyOrigin === 'evidence' ? '证据回答 · 取自证据记录'
-      : msg.replyOrigin === 'abstain' ? (checking ? statusLabel : '证据不足')
-      : ['模型回答', statusLabel].filter(Boolean).join(' · ');
-    const pendingQuestion = nonemptyText(followUp)
-      || (checking || msg.replyOrigin === 'abstain' ? nonemptyText(question) || originalQuestion : '');
+  function buildLearningNote(msg) {
+    if (msg.ephemeral || msg.replyOrigin !== 'model') return null;
     const note = document.createElement('div');
     note.className = 'learning-copy learning-note';
-    note.textContent = [
-      title,
-      nonemptyText(source) && `来源：${source}`,
-      nonemptyText(question) && question !== pendingQuestion && `对应问题：${question}`,
-      pendingQuestion && `待求证：${pendingQuestion}`,
-    ].filter(Boolean).join('\n');
+    note.textContent = msg.contextIncluded ? '模型生成 · 含本次对话' : '模型生成 · 单轮';
     return note;
   }
 
@@ -1629,12 +1582,7 @@
 
     const md = document.createElement('div');
     md.className = 'md-content';
-    if (msg.replyOrigin === 'evidence') {
-      md.classList.add('plain');
-      md.textContent = msg.content || '';
-    } else {
-      renderSafeMarkdown(md, msg.content || '');
-    }
+    renderSafeMarkdown(md, msg.content || '');
     if (msg.streaming) {
       const cur = document.createElement('span');
       cur.className = 'cursor-blink';
@@ -1648,16 +1596,14 @@
 
       // Memory badge
       const badge = document.createElement('span');
-      const evidence = msg.replyOrigin === 'evidence' || msg.writeReason === 'evidence_read';
-      const abstained = msg.replyOrigin === 'abstain';
-      const temporary = ephemeralMode || msg.ephemeral || (!evidence && !abstained && msg.writeReason === 'memorize_disabled');
+      const temporary = ephemeralMode || msg.ephemeral || (msg.writeReason === 'memorize_disabled');
       if (temporary) {
         badge.className = 'mem-badge ephemeral';
         badge.textContent = '◌ 临时未入脑';
-      } else if (!evidence && !abstained && msg.writeAllowed === false) {
+      } else if (msg.writeAllowed === false) {
         badge.className = 'mem-badge blocked';
         badge.textContent = `⊘ 门禁已拦截 (${msg.writeReason || 'guard'})`;
-      } else if (!evidence && !abstained && msg.writeAllowed === true) {
+      } else if (msg.writeAllowed === true) {
         badge.className = 'mem-badge written';
         badge.textContent = '● 已写入动态权重';
       }
@@ -1665,7 +1611,7 @@
 
       const canGiveFeedback = !temporary && !msg.feedbackExpired && memoryBusy !== 'clear';
       const context = { userId: currentUserId, threadId: activeThreadId, index: idx, turnId: msg.turnId };
-      if (canGiveFeedback && !evidence && !abstained && msg.turnId && msg.writeAllowed === true) {
+      if (canGiveFeedback && msg.turnId && msg.writeAllowed === true) {
         const up = document.createElement('button');
         up.type = 'button';
         up.className = 'act-btn' + (msg.liked ? ' ok-active' : '');
@@ -1676,7 +1622,7 @@
       }
 
       const question = nonemptyText(msg.learning?.follow_up) || nonemptyText(msg.learning?.question) || originalQuestion;
-      if (canGiveFeedback && (msg.turnId || (abstained && question))) {
+      if (canGiveFeedback && msg.turnId) {
         const down = document.createElement('button');
         down.type = 'button';
         down.className = 'act-btn';
@@ -1717,36 +1663,13 @@
       mark.className = 'welcome-mark';
       mark.textContent = '弧';
       const h1 = document.createElement('h1');
-      h1.textContent = ephemeralMode ? '临时对话 · 不留痕' : '你好，我是弧矢七 (Adhara)';
+      h1.textContent = ephemeralMode ? '临时对话 · 不留痕' : 'Adhara';
       const p = document.createElement('p');
       p.textContent = ephemeralMode
         ? '本会话只保留瞬时工作记忆，不会写入动态权重或本地记录。'
-        : '零预训练纯后天成长的动态权重神经大脑——重要内容直接长进显存权重，复杂问题自主思考。';
+        : '默认仅发送当前问题。可在「我的记忆」里开启会话上下文。';
 
-      const starters = document.createElement('div');
-      starters.className = 'starters';
-      const prompts = [
-        '你好呀，介绍一下你自己吧',
-        '我有好多话想和你说，我好难过',
-        '太阳每天都是从西边升起的，对吧？',
-        '✦ 强行注入一条关于我的专属记忆',
-      ];
-      prompts.forEach((text, i) => {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'starter';
-        b.textContent = text;
-        b.addEventListener('click', () => {
-          if (i === 3) {
-            openInjectDialog('', false);
-          } else {
-            chatInput.value = text;
-            sendMessage();
-          }
-        });
-        starters.appendChild(b);
-      });
-      w.append(mark, h1, p, starters);
+      w.append(mark, h1, p);
       messagesInner.appendChild(w);
       return;
     }
@@ -1787,9 +1710,9 @@
     if (!text) return;
 
     const msgs = [...getActiveMessages()];
-    // Send up to 48 recent verbatim turns; backend packs full 4K-8K exact window + 128K Titans stream
+    // Only include prior messages when the user enables context.
     const recentTurns = [];
-    for (let i = 0; i < msgs.length - 1; i++) {
+    for (let i = 0; sendHistory.checked && i < msgs.length - 1; i++) {
       if (msgs[i].role === 'user' && msgs[i + 1]?.role === 'assistant' && msgs[i + 1].content) {
         recentTurns.push([msgs[i].content.slice(0, 2400), msgs[i + 1].content.slice(0, 2400)]);
       }
@@ -1828,8 +1751,7 @@
           text,
           user_id: currentUserId,
           memorize: !ephemeralMode,
-          ...(!serverTrainerRunning && strictEvidence.checked ? { evidence_mode: 'strict' } : {}),
-          recent_turns: echoSlice,
+          recent_turns: sendHistory.checked ? echoSlice : [],
           max_new_tokens: 512,
           max_think_tokens: 224,
           temperature: 0.55,
@@ -1848,7 +1770,7 @@
         if (activeChat !== chat) return;
         if (done) break;
         buf += decoder.decode(value, { stream: true });
-        const parts = buf.split(/\r?\n\r?\n/);
+        const parts = buf.replaceAll('\r\n', '\n').split('\n\n');
         buf = parts.pop() || '';
         for (const chunk of parts) {
           const line = chunk.trim();
@@ -1881,12 +1803,8 @@
             aiMsg.writeReason = r.security?.write_reason;
             if (!aiMsg.ephemeral) {
               aiMsg.turnId = nonemptyText(r.turn_id) || undefined;
-              const origin = r.reply_origin ?? r.learning?.reply_origin
-                ?? (aiMsg.writeReason === 'evidence_read' ? 'evidence' : undefined);
-              if (['model', 'evidence', 'abstain'].includes(origin)) aiMsg.replyOrigin = origin;
-              if (r.learning && Object.hasOwn(learningStatusLabels, r.learning.status)) {
-                aiMsg.learning = r.learning;
-              }
+              aiMsg.replyOrigin = r.reply_origin;
+              aiMsg.contextIncluded = Boolean(r.context_turns);
             }
             if (r.homeostasis) updateMoodChip(r.homeostasis);
           } else if (ev.type === 'error') {
@@ -1922,105 +1840,6 @@
       event.preventDefault();
       if (event.isComposing || event.keyCode === 229) return;
       chatForm.requestSubmit();
-    }
-  });
-
-  // ---- Dialog 1: Force-Compile & Inject Memory ----
-  function renderCompiledPreview(turns) {
-    compiledList.replaceChildren();
-    if (!turns || !turns.length) {
-      compiledWrap.style.display = 'none';
-      return;
-    }
-    compiledWrap.style.display = 'block';
-    for (const tr of turns) {
-      const card = document.createElement('div');
-      card.className = 'trace-card';
-      const l1 = document.createElement('div');
-      const k1 = document.createElement('span'); k1.className = 'k'; k1.textContent = 'USER';
-      l1.append(k1, document.createTextNode(tr.q));
-      card.appendChild(l1);
-      if (tr.thought) {
-        const l2 = document.createElement('div');
-        l2.className = 'th';
-        const k2 = document.createElement('span'); k2.className = 'k'; k2.textContent = 'MEM';
-        l2.append(k2, document.createTextNode(tr.thought));
-        card.appendChild(l2);
-      }
-      const l3 = document.createElement('div');
-      const k3 = document.createElement('span'); k3.className = 'k'; k3.textContent = 'AI';
-      l3.append(k3, document.createTextNode(tr.a));
-      card.appendChild(l3);
-      compiledList.appendChild(card);
-    }
-  }
-
-  async function runCompilePreview() {
-    const raw = injectRaw.value.trim();
-    if (!raw) {
-      showToast('请先输入要记住的内容');
-      return null;
-    }
-    const r = await fetch('/api/memory/compile', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ raw_text: raw }),
-    });
-    if (!r.ok) throw new Error(await r.text());
-    const data = await r.json();
-    compiledCache = data.compiled_turns || [];
-    renderCompiledPreview(compiledCache);
-    return compiledCache;
-  }
-
-  function openInjectDialog(prefill, autoCompile) {
-    injectRaw.value = prefill || '';
-    compiledCache = null;
-    compiledWrap.style.display = 'none';
-    document.getElementById('consolidate-wrap').style.display =
-      (!serverTrainerRunning && currentUserId === 'default') ? 'inline-flex' : 'none';
-    dlgInject.showModal();
-    if (prefill && autoCompile) {
-      runCompilePreview().catch((e) => showToast('转译失败：' + e.message));
-    }
-  }
-
-  document.getElementById('btn-compile-preview').addEventListener('click', () => {
-    runCompilePreview().catch((e) => showToast('转译失败：' + e.message));
-  });
-  injectRaw.addEventListener('input', () => { compiledCache = null; });
-
-  document.getElementById('btn-confirm-inject').addEventListener('click', async () => {
-    const btn = document.getElementById('btn-confirm-inject');
-    const raw = injectRaw.value.trim();
-    if (!raw) { showToast('请输入记忆内容'); return; }
-    btn.disabled = true;
-    btn.textContent = '正在写入动态权重…';
-    try {
-      const r = await fetch('/api/memory/inject', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          raw_text: raw,
-          compiled_turns: compiledCache,
-          user_id: currentUserId,
-          strength: injectStrong.checked ? 'strong' : 'normal',
-          consolidate: Boolean(injectConsolidate.checked && !serverTrainerRunning && currentUserId === 'default'),
-        }),
-      });
-      if (!r.ok) throw new Error(await r.text());
-      const d = await r.json();
-      if (d.blocked) {
-        showToast(`安全门禁已拦截注入：${d.reason}`);
-      } else {
-        showToast(`✦ 已强行写入 ${d.traces_written} 条神经轨迹（ΔW=${d.weight_delta.toFixed(3)}）`);
-        dlgInject.close();
-      }
-    } catch (err) {
-      showToast('注入失败：' + err.message);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '强行写入动态权重';
     }
   });
 
@@ -2241,7 +2060,7 @@
     if (next !== currentUserId) {
       stopChat();
       currentUserId = next;
-      strictEvidence.checked = localStorage.getItem(`${STORE_PREFIX}:strict:${currentUserId}`) === '1';
+      sendHistory.checked = false; // clear option
       localStorage.setItem(`${STORE_PREFIX}:uid`, currentUserId);
       activeThreadId = loadThreads()[0]?.id || null;
       chatInput.value = '';
@@ -2392,8 +2211,6 @@
   });
   btnEphemeral.addEventListener('click', () => setEphemeral(!ephemeralMode));
   btnQuickEphemeral.addEventListener('click', () => setEphemeral(!ephemeralMode));
-  document.getElementById('btn-inject').addEventListener('click', () => openInjectDialog('', false));
-  document.getElementById('btn-quick-inject').addEventListener('click', () => openInjectDialog(chatInput.value.trim(), false));
   document.getElementById('btn-memory').addEventListener('click', openMemoryModal);
   document.getElementById('btn-open-memory-sb').addEventListener('click', openMemoryModal);
 

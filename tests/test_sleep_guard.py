@@ -113,7 +113,7 @@ def test_guard_commits_only_new_verified_replay_and_prunes(consolidator, monkeyp
     buffer = consolidator.buffer
     trusted = (
         "verified_lab", "human_correction", "positive_feedback", "live_feed",
-        "memory_inject", "forced_memory", "human_teaching",
+        "human_teaching",
     )
     eligible = [
         buffer.add([BOS_ID, 20 + index, EOS_ID], [], surprise=0.5, source=source)
@@ -131,6 +131,8 @@ def test_guard_commits_only_new_verified_replay_and_prunes(consolidator, monkeyp
     excluded = [
         replay_duplicate, old, consolidated_without_probe,
         _episode(92, source="live_chat", reward=2.0),
+        _episode(90, source="memory_inject", reward=1.0),
+        _episode(89, source="forced_memory", reward=1.0),
         _episode(93, source="unverified", reward=2.0),
         _episode(94, source="human_correction", reward=-0.5),
         ReplayEpisode([BOS_ID, PAD_ID], [], surprise=0.5, source="verified_lab"),
@@ -299,8 +301,9 @@ def test_exception_restores_growth_and_original_replay(consolidator, monkeypatch
         raise RuntimeError("interrupted consolidation")
 
     monkeypatch.setattr(consolidator, "consolidate", interrupted)
-    with pytest.raises(RuntimeError, match="interrupted consolidation"):
+    with pytest.raises(RuntimeError) as caught:
         _sleep(consolidator, (_episode(40),))
+    assert "interrupted consolidation" in str(caught.value)
     _assert_rolled_back(consolidator, before)
 
 

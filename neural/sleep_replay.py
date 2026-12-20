@@ -687,6 +687,12 @@ class SleepConsolidator:
                         anchor_batch = rng.sample(anchors, k=n_anchor) if n_anchor > 0 else []
                         batch = live_batch + anchor_batch
                         x, y, aff = self._collate(batch, device)
+                        for idx, episode in enumerate(live_batch):
+                            if (not response_only and episode.source in {"verified_lab", "human_correction",
+                                                                         "positive_feedback", "human_teaching"}
+                                    and AI_ID in episode.token_ids):
+                                # Rehearsing the question is not a substitute for predicting the answer.
+                                y[idx].masked_fill_((x[idx] == AI_ID).cumsum(dim=0) == 0, PAD_ID)
                         if response_only:
                             # x and y are shifted by one. The AI marker predicts the first answer token.
                             live_x = x[:len(live_batch)]

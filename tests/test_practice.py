@@ -92,22 +92,17 @@ def test_owner_text_uses_user_tokens_only_and_survives_restart(tmp_path):
     assert not {tuple(ep.token_ids) for ep in lesson.examples} & {tuple(ep.token_ids) for ep in lesson.validation}
 
 
-def test_only_explicit_adjacent_owner_corrections_are_learned(tmp_path):
-    s = _session(tmp_path, online_update_every=8)
-    q = "What is the code?"
-    _chat(s, q)
-    _chat(s, "不对，你再想一想")
-    _chat(s, "不对，正确答案是蓝色。")
-    assert s.learning.ledger("default").lookup(q)["status"] == "unknown"
-    _chat(s, q)
-    _chat(s, "No, the correct answer is wrong", user_id="guest")
-    result = _chat(s, "不对，正确答案是蓝色。")
-    assert result["learning"]["correction"] == "recorded"
-    assert result["auto_sleep"]["accepted"] and result["auto_sleep"]["backbone_updated"]
-    assert s.learning.ledger("default").lookup(q)["answer"] == "蓝色"
-    _chat(s, "What time is it?")
-    _chat(s, "No, the correct answer is 5", memorize=False)
-    assert s.learning.ledger("default").lookup("What time is it?")["status"] == "unknown"
+def test_correction_requires_an_explicit_target_not_a_phrase(tmp_path):
+    s = _session(tmp_path, auto_sleep_every=0)
+    q = "What color?"
+    turn = _chat(s, q)
+    _chat(s, "No, the correct answer is blue")
+    _chat(s, "不对，正确答案是蓝色")
+    assert s.learning.journal("default").revision(q) is None
+    assert not s.replay_buffer.preference_pairs
+    assert s.feedback(turn["turn_id"], -1, corrected_target="蓝色")["learned"]
+    assert s.learning.journal("default").revision(q)["source"] == "human_correction"
+    assert all(item["a"] != "蓝色" for item in s.tenant_pool._warm["default"].short_term_stream)
 
 
 def test_legacy_and_online_cadences(tmp_path):

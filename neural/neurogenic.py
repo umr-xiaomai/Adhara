@@ -179,6 +179,7 @@ class OrthogonalNullSpaceProjector:
         self.sketch_seed = int(sketch_seed)
         # Mapping param_id -> (U_r [d_in, r], coeffs [r]) on parameter's device in FP32
         self._bases: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._protected_rows: dict[int, torch.Tensor] = {}
         self.layers_fitted: int = 0
         self.sketched_layers: int = 0
         self.exact_layers: int = 0
@@ -238,6 +239,7 @@ class OrthogonalNullSpaceProjector:
         and single-pass O(N * d * r + d * r^2) Nystrom Randomized Sketch-ONSP for wide layers.
         """
         self._bases.clear()
+        self._protected_rows = {}
         self.layers_fitted = 0
         self.sketched_layers = 0
         self.exact_layers = 0
@@ -312,6 +314,15 @@ class OrthogonalNullSpaceProjector:
                 x_ids, y_ids, aff = collate_fn((ep,), device)
                 # The collator shifts targets. Include the final token's activation too.
                 full_ids = torch.cat((x_ids, y_ids[:, -1:]), dim=1)
+                # Protect only the token rows the anchors actually use. A
+                # change to these rows would invalidate all downstream bases.
+                embedding = getattr(model, "tok_emb", None)
+                if isinstance(embedding, nn.Embedding) and embedding.weight.requires_grad:
+                    key = id(embedding.weight)
+                    rows = full_ids.reshape(-1).unique()
+                    if key in self._protected_rows:
+                        rows = torch.cat([self._protected_rows[key], rows]).unique()
+                    self._protected_rows[key] = rows
                 _ = model(full_ids, affect=aff, use_live_memory=False)
         finally:
             for h in hooks:
@@ -412,6 +423,8 @@ class OrthogonalNullSpaceProjector:
             pid = id(param)
             if pid in self._bases and param.requires_grad:
                 out[pid] = param.detach().clone()
+            elif param.requires_grad and pid in self._protected_rows:
+                out[pid] = param.index_select(0, self._protected_rows[pid])
         return out
 
     @torch.no_grad()
@@ -428,6 +441,10 @@ class OrthogonalNullSpaceProjector:
         for param in model.parameters():
             pid = id(param)
             w_prev = before_weights.get(pid)
+            if w_prev is not None and pid in self._protected_rows:
+                rows = self._protected_rows[pid]
+                param.index_copy_(0, rows, param.index_select(0, rows).lerp(w_prev, self.strength))
+                continue
             basis = self._bases.get(pid)
             if w_prev is None or basis is None or not param.requires_grad:
                 continue

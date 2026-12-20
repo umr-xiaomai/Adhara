@@ -70,13 +70,31 @@ class NeuralLongTermMemory(nn.Module):
 
         self.reset_parameters(config.memory_init_std, config.n_layers)
 
-    def _apply(self, fn: Any) -> NeuralLongTermMemory:
+    def _apply(self, fn: Any, recurse: bool = True) -> NeuralLongTermMemory:
         """Ensure dynamically grown memory bank tensors follow model.to(device/dtype) automatically."""
-        super()._apply(fn)
+        # Fast updates can be smaller than one BF16/FP16 ULP of the
+        # pretrained prior. Keep the write accumulators in FP32 even when
+        # projections run at lower precision. Device moves still apply.
+        live = {name: getattr(self, name) for name in ("live_W1", "live_W2", "live_S1", "live_S2")}
+        priors = {"live_W1": self.W1_init.detach(), "live_W2": self.W2_init.detach()}
+        super()._apply(fn, recurse=recurse)
+        for name, old in live.items():
+            target = getattr(self, name)
+            if target.dtype in (torch.float16, torch.bfloat16):
+                # On a pristine layer the live state must start at the same
+                # rounded prior used by differentiable training episodes.
+                # Preserve every bit of learned FP32 state across dtype casts.
+                moved = old.to(device=target.device, dtype=torch.float32)
+                if name in priors and not old.is_meta and priors[name].dtype != target.dtype:
+                    untouched = (old == priors[name]).all().to(target.device) & (self.live_updates == 0)
+                    moved = torch.where(untouched, target.float(), moved)
+                setattr(self, name, moved)
         for bank in self.grown_banks:
             for key in ("W1", "W2", "S1", "S2", "centroid"):
                 if key in bank and isinstance(bank[key], torch.Tensor):
-                    bank[key] = fn(bank[key])
+                    moved = fn(bank[key])
+                    bank[key] = (bank[key].to(device=moved.device, dtype=torch.float32)
+                                 if moved.dtype in (torch.float16, torch.bfloat16) else moved)
         return self
 
     @property
@@ -259,7 +277,7 @@ class NeuralLongTermMemory(nn.Module):
         self.live_S2.mul_(1.0 - alpha)
 
     def _project(
-        self, x: torch.Tensor, affect: torch.Tensor
+        self, x: torch.Tensor, affect: torch.Tensor | None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq_len, _ = x.shape
         # Unit L2 normalization prevents exploding gradients and prevents v -> 0 collapse
@@ -267,8 +285,13 @@ class NeuralLongTermMemory(nn.Module):
         k = F.normalize(self.k_proj(x), p=2.0, dim=-1, eps=1e-6)
         v = F.normalize(self.v_proj(x), p=2.0, dim=-1, eps=1e-6)
 
-        affect_exp = affect.to(dtype=x.dtype, device=x.device).unsqueeze(1).expand(bsz, seq_len, -1)
-        gate_raw = self.gate_proj(torch.cat([x, affect_exp], dim=-1))
+        gate_input = x
+        if self.affect_dim:
+            if affect is None:
+                raise ValueError("missing affect for configured memory gate")
+            affect_exp = affect.to(dtype=x.dtype, device=x.device).unsqueeze(1).expand(bsz, seq_len, -1)
+            gate_input = torch.cat([x, affect_exp], dim=-1)
+        gate_raw = self.gate_proj(gate_input)
         alpha = torch.sigmoid(gate_raw[..., 0])
         eta = self.max_lr * torch.sigmoid(gate_raw[..., 1])
         theta = torch.sigmoid(gate_raw[..., 2])
@@ -385,7 +408,7 @@ class NeuralLongTermMemory(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        affect: torch.Tensor,
+        affect: torch.Tensor | None,
         *,
         use_live_memory: bool = False,
         doc_ids: torch.Tensor | None = None,
@@ -568,7 +591,7 @@ class NeuralLongTermMemory(nn.Module):
     def episode_step(
         self,
         x: torch.Tensor,
-        affect: torch.Tensor,
+        affect: torch.Tensor | None,
         state: _MemoryState | None,
         *,
         write: bool,
@@ -606,10 +629,10 @@ class NeuralLongTermMemory(nn.Module):
             )
             # Match the precision stored by the live core between writes.
             state = (
-                W1.squeeze(0).to(self.W1_init.dtype),
-                W2.squeeze(0).to(self.W2_init.dtype),
-                S1.squeeze(0).to(self.W1_init.dtype),
-                S2.squeeze(0).to(self.W2_init.dtype),
+                W1.squeeze(0).to(self.live_W1.dtype),
+                W2.squeeze(0).to(self.live_W2.dtype),
+                S1.squeeze(0).to(self.live_S1.dtype),
+                S2.squeeze(0).to(self.live_S2.dtype),
             )
 
         W1, W2, _, _ = state
@@ -627,7 +650,7 @@ class NeuralLongTermMemory(nn.Module):
     def memorize_online(
         self,
         x: torch.Tensor,
-        affect: torch.Tensor,
+        affect: torch.Tensor | None,
         *,
         steps: int = 1,
         reward_scale: float = 1.0,

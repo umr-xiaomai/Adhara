@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 import random
-import re
 import shutil
 import sys
 from pathlib import Path
@@ -19,9 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.build_corpus import CLINICAL_ROLE_RE, POLLUTION_RE
-
-CODE_FENCE_RE = re.compile(r"```|\bdef\s+\w+\s*\(|\bclass\s+\w+\s*[\(:]|#include|SELECT\s+.+\s+FROM", re.IGNORECASE)
+from scripts.build_corpus import contains_code, excluded
 
 
 def audit_jsonl(path: Path) -> tuple[list[str], dict[str, Any]]:
@@ -64,11 +61,11 @@ def audit_jsonl(path: Path) -> tuple[list[str], dict[str, Any]]:
             if not content:
                 ok = False
                 break
-            if POLLUTION_RE.search(content) or CLINICAL_ROLE_RE.search(content) or CODE_FENCE_RE.search(content):
+            if excluded(content) or contains_code(content):
                 leaks += 1
                 ok = False
                 break
-            if thought and (POLLUTION_RE.search(thought) or CLINICAL_ROLE_RE.search(thought) or CODE_FENCE_RE.search(thought)):
+            if thought and (excluded(thought) or contains_code(thought)):
                 leaks += 1
                 ok = False
                 break
@@ -94,7 +91,7 @@ def audit_jsonl(path: Path) -> tuple[list[str], dict[str, Any]]:
         obj = json.loads(ln)
         clauses_in_doc: set[str] = set()
         for m in obj["messages"]:
-            for piece in re.split(r"[。！？!?.\n]+", m["content"]):
+            for piece in m["content"].translate(str.maketrans("。！？!?.", "\n" * 6)).splitlines():
                 c = piece.strip()
                 if len(c) >= 14:
                     clauses_in_doc.add(c)

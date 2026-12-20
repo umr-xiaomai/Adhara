@@ -1,16 +1,7 @@
-"""Live GPU-Resident Dynamic-Memory Server for Project Adhara v4.0.
+"""Serve a neural checkpoint with per-user fast weights and guarded owner updates.
 
-Loads AdharaNeuralBrain + live dynamic VRAM memory (live_W1, live_W2, live_S1, live_S2)
-+ Homeostasis + SurpriseReplayBuffer + SleepConsolidator directly into GPU VRAM
-(or CPU RAM fallback).
-
-- Zero pretrained base weights
-- Zero hardcoded reply strings or regex dialogue scripts
-- Memory writes directly into model VRAM parameters after every conversation turn
-- Periodic / on-demand slow-wave sleep consolidation transfers fast memory to slow weights
-
-Launch example:
-    python -m neural.serve --soul-dir souls/adhara_v4 --host 0.0.0.0 --port 8766 --device auto
+Generate each reply from the model. After generation, eligible turns can update
+the fast weights and contribute to subsequent supervised or verified training.
 """
 
 from __future__ import annotations
@@ -39,13 +30,12 @@ from typing import Annotated
 
 from .homeostasis import ConsciousnessState, Homeostasis
 
-from .config import AI_ID, BOS_ID, EOS_ID, MEM_ID, PRESETS, SEP_ID, USER_ID, NeuralBrainConfig, default_latent_state
+from .config import BOS_ID, EOS_ID, PRESETS, SEP_ID, USER_ID, NeuralBrainConfig, default_latent_state
 from .continual import adapt_owner
 from .corpus import normalize_record, parse_raw_text
-from .evidence import EvidenceCorruptionError, normalize_question
-from .learning import LearningLoop, create_learning_router, detect_implicit_dissatisfaction, explicit_correction
+from .supervision import JournalError, normalize_question
+from .learning import LearningLoop, create_learning_router
 from .practice import practice_sleep
-from .memory_compiler import MemoryCompiler
 from .model import AdharaNeuralBrain
 from .openai_compat import create_openai_router
 from .sleep_replay import ReplayEpisode, SleepConsolidator, SurpriseReplayBuffer
@@ -61,25 +51,10 @@ from .device_utils import (
 from .webui_proxy import mount_openwebui_proxy, proxy_http_request
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
-DEFAULT_PROFILE_PATH = CONFIG_DIR / "default_profile.json"
+EVAL_DIR = Path(__file__).resolve().parents[1] / "evaluation"
 SHORT_TERM_STREAM_TOKEN_BUDGET = 131_072
 
 ChatText = Annotated[str, StringConstraints(min_length=1, max_length=32000, strip_whitespace=True)]
-
-
-def _format_time_gap(elapsed_seconds: float) -> str:
-    """Compact ASCII relative time-gap cue for temporal awareness across pauses (zero CJK)."""
-    sec = float(elapsed_seconds)
-    if sec < 600.0:
-        return ""
-    if sec < 3600.0:
-        return f"[+{int(sec // 60)}m] "
-    if sec < 86400.0:
-        return f"[+{int(sec // 3600)}h] "
-    if sec < 604800.0:
-        return f"[+{int(sec // 86400)}d] "
-    return f"[+{int(sec // 604800)}w] "
 
 
 def _resolve_serve_dtype(dtype_arg: str, device: torch.device) -> torch.dtype:
@@ -90,8 +65,6 @@ def _load_profile(soul_dir: Path) -> dict[str, Any]:
     soul_profile = soul_dir / "profile.json"
     if soul_profile.is_file():
         return json.loads(soul_profile.read_text(encoding="utf-8"))
-    if DEFAULT_PROFILE_PATH.is_file():
-        return json.loads(DEFAULT_PROFILE_PATH.read_text(encoding="utf-8"))
     return {"display_name": "Adhara", "temperament_genome": {}}
 
 
@@ -106,7 +79,7 @@ class ChatPayload(BaseModel):
     top_k: int = Field(default=50, ge=0, le=500)
     repetition_penalty: float = Field(default=1.12, ge=1.0, le=2.0)
     memorize: bool = True
-    evidence_mode: Literal["auto", "strict", "off"] = "auto"
+    use_history: bool = False
     think: Literal["auto", "always", "never"] | bool = "auto"
     user_id: str = Field(default="default", max_length=128)
     recent_turns: list[tuple[str, str]] | None = None
@@ -114,30 +87,6 @@ class ChatPayload(BaseModel):
     continuous_thought_steps: int = Field(default=0, ge=0, le=128)
     search_candidates: int = Field(default=0, ge=0, le=32)
     max_history_tokens: int | None = Field(default=None, ge=1)
-
-
-class MemoryCompilePayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    raw_text: str = Field(min_length=1, max_length=4000)
-
-
-class CompiledMemoryTurn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    q: str = Field(min_length=1, max_length=1200)
-    thought: str = Field(default="", max_length=1200)
-    a: str = Field(min_length=1, max_length=1500)
-
-
-class MemoryInjectPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    raw_text: str = Field(default="", max_length=4000)
-    compiled_turns: list[CompiledMemoryTurn] | None = None
-    user_id: str = Field(default="default", max_length=128)
-    strength: Literal["normal", "strong"] = "strong"
-    consolidate: bool = False
 
 
 class FeedbackPayload(BaseModel):
@@ -227,7 +176,6 @@ class NeuralSoulSession:
         self.online_update_every = max(0, int(online_update_every)) if learning_enabled else 0
         self.online_experts_only = bool(online_experts_only)
         self.sleep_practice = bool(learning_enabled and sleep_practice)
-        self._correction_target: str | None = None
         self.max_history_tokens: int | None = (
             int(max_history_tokens) if (max_history_tokens is not None and int(max_history_tokens) > 0) else None
         )
@@ -235,7 +183,7 @@ class NeuralSoulSession:
 
         configure_accelerator(self.device)
 
-        self.profile = _load_profile(self.soul_dir)
+        self.profile = _load_profile(self.soul_dir) if learning_enabled else {}
         self.homeostasis = Homeostasis(self.profile)
 
         ckpt_path = self.soul_dir / "soul.pt"
@@ -251,23 +199,29 @@ class NeuralSoulSession:
             self.meta = {"created_from_scratch": True, "pretrained_base": None, "train_steps": 0}
 
         self._latent_state: list[float] = default_latent_state(self.model.config.affect_dim)
-        self._restore_homeostasis()
+        if learning_enabled:
+            self._restore_homeostasis()
 
         self.model.eval()
-        self.replay_buffer = SurpriseReplayBuffer.load(self.soul_dir / "replay_buffer.json")
+        self.replay_buffer = (SurpriseReplayBuffer.load(self.soul_dir / "replay_buffer.json")
+                              if learning_enabled else SurpriseReplayBuffer())
         # A portable checkpoint may lack replay, while rejected teaching may only be in replay.
         self.replay_buffer.teaching_turns = max(
             self.replay_buffer.teaching_turns, int(self.meta.get("teaching_turns", 0)),
         )
-        self._sleep_anchors: list[ReplayEpisode] = self._load_sleep_anchors()
-        self._sleep_probes = self._load_sleep_probes()
+        self._sleep_anchors: list[ReplayEpisode] = self._load_sleep_anchors() if learning_enabled else []
+        self._sleep_probes = self._load_sleep_probes() if learning_enabled else []
         self.consolidator = SleepConsolidator(
             self.model,
             self.replay_buffer,
             anchor_episodes=self._sleep_anchors,
         )
+        # Titans measures half squared error summed across the value
+        # dimension. DeltaNet already reports its mean across dimensions.
+        # Use the same units for admission, leaving raw diagnostics intact.
+        self._surprise_width = (1 if self.model.config.linear_attn_ratio > 0
+                                else max(1, self.model.config.memory_dim))
         self.admission_gate = WriteAdmissionGate()
-        self.memory_compiler = MemoryCompiler()
         self.tenant_pool = PerUserMemoryPool(
             self.model,
             self.soul_dir,
@@ -284,28 +238,14 @@ class NeuralSoulSession:
         self.sleep_count = int(self.meta.get("sleep_cycles", 0))
         self._turn_records: dict[str, dict[str, Any]] = {}
         self._turn_order: deque[str] = deque(maxlen=256)
-        self._embed_cache: dict[str, list[float]] = {}
-        self._last_soft_rejected: dict[str, tuple[str, str, float]] = {}
         self.learning = LearningLoop(self)
-
-    def embed_text(self, text: str) -> list[float]:
-        """Compute cached unit-normalized sentence embedding via Adhara's own neural states."""
-        key = str(text or "").strip()
-        if not key:
-            return []
-        cached = self._embed_cache.get(key)
-        if cached is not None:
-            return cached
-        vec = self.model.encode_text_embedding(self.tokenizer, key, use_live_memory=False).tolist()
-        if len(self._embed_cache) >= 512:
-            self._embed_cache.clear()
-        self._embed_cache[key] = vec
-        return vec
 
     def _load_sleep_probes(self) -> list[ReplayEpisode]:
         path = self.soul_dir / "sleep_probes.jsonl"
         if not path.is_file():
-            path = CONFIG_DIR / "sleep_probes.jsonl"
+            path = EVAL_DIR / "sleep_probes.jsonl"
+        if not path.is_file():
+            return []
         probes = []
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
@@ -323,6 +263,8 @@ class NeuralSoulSession:
     @contextmanager
     def _owner_memory(self):
         """Owner-only operations cannot consume or prune a mounted guest's memory."""
+        if not self.learning_enabled:
+            raise PermissionError("learning_disabled")
         previous = self.tenant_pool.active_user_id
         slot = self.tenant_pool.activate("default", self.homeostasis, latent_state=self._latent_state)
         try:
@@ -332,15 +274,8 @@ class NeuralSoulSession:
                 self.tenant_pool.activate(previous, self.homeostasis, latent_state=self._latent_state)
 
     def _load_sleep_anchors(self, max_anchors: int = 128) -> list[ReplayEpisode]:
-        """Load curated fluency/identity anchor episodes to prevent catastrophic drift during sleep."""
+        """Load operator-provided anchor episodes to prevent catastrophic drift during sleep."""
         candidates: list[Path] = [self.soul_dir / "sleep_anchors.jsonl"]
-        if self.tokenizer.vocab_size >= 1000:
-            candidates.extend(
-                [
-                    CONFIG_DIR / "corpus_identity_v41.jsonl",
-                    CONFIG_DIR / "corpus_v42_core_logic.jsonl",
-                ]
-            )
         anchors: list[ReplayEpisode] = []
         default_aff = default_latent_state(self.model.config.affect_dim)
         for path in candidates:
@@ -474,7 +409,7 @@ class NeuralSoulSession:
         top_k: int = 50,
         repetition_penalty: float = 1.12,
         memorize: bool = True,
-        evidence_mode: Literal["auto", "strict", "off"] = "auto",
+        use_history: bool = False,
         think: Literal["auto", "always", "never"] | bool = "auto",
         recent_turns: Sequence[tuple[str, str]] | None = None,
         on_stream_event: Callable[[dict[str, Any]], None] | None = None,
@@ -487,40 +422,12 @@ class NeuralSoulSession:
         t0 = time.perf_counter()
         with self._lock:
             now = time.time()
-            slot = self.tenant_pool.activate(user_id, self.homeostasis, latent_state=self._latent_state)
+            slot = self.tenant_pool.activate(user_id if self.learning_enabled else "default", self.homeostasis,
+                                             latent_state=self._latent_state)
             memorize = memorize and self.learning_enabled
-            prior_turn = self._correction_target
-            if slot.user_id == "default":
-                self._correction_target = None
-            learning = self.learning.resolve(slot.user_id, text, evidence_mode)
-            origin = learning["reply_origin"]
-            if origin == "model" and memorize:
+            learning = {"reply_origin": "model"}
+            if memorize:
                 self.homeostasis.tick(now, state=ConsciousnessState.AWAKE, cognitive_load=0.30)
-                dissat = detect_implicit_dissatisfaction(text)
-                if dissat is not None:
-                    prev_tid = next(
-                        (
-                            tid
-                            for tid in reversed(self._turn_order)
-                            if self._turn_records[tid]["user_id"] == slot.user_id
-                            and self._turn_records[tid]["origin"] == "model"
-                            and (now - float(self._turn_records[tid]["created_at"])) <= 600.0
-                        ),
-                        None,
-                    )
-                    if prev_tid is not None:
-                        prev_rec = self._turn_records[prev_tid]
-                        prev_reply = str(prev_rec.get("reply_text") or "").strip()
-                        if prev_reply:
-                            self._last_soft_rejected[slot.user_id] = (
-                                str(prev_rec["user_text"]),
-                                prev_reply,
-                                now,
-                            )
-                            learning["implicit_feedback"] = {
-                                "kind": dissat,
-                                "target_turn_id": prev_tid,
-                            }
             affect = self.affect_vector()
 
             eff_ctx = self.model.effective_inference_ctx_len
@@ -530,67 +437,27 @@ class NeuralSoulSession:
             max_echo_turns = max(48, min(512, history_token_budget // 128))
             max_turn_chars = max(2400, min(32768, history_token_budget * 2))
 
-            # Build working-memory verbatim echo scaled cleanly to the model's context budget
-            # plus salient earlier anchors from this user's short-term stream.
-            echo_turns: list[tuple[str, str]] = []
-            if recent_turns:
-                for u_prev, a_prev in list(recent_turns)[-max_echo_turns:]:
-                    u_s = str(u_prev or "").strip()[:max_turn_chars]
-                    a_s = str(a_prev or "").strip()[:max_turn_chars]
-                    if u_s and a_s:
-                        echo_turns.append((u_s, a_s))
-            elif slot.short_term_stream:
-                prev_turn_ts: float | None = None
-                for item in slot.short_term_stream[-max_echo_turns:]:
-                    u_s = str(item.get("u") or "").strip()[:max_turn_chars]
-                    a_s = str(item.get("a") or "").strip()[:max_turn_chars]
-                    t_ts = float(item.get("ts") or 0.0)
-                    if u_s and a_s:
-                        gap = _format_time_gap(t_ts - prev_turn_ts) if (prev_turn_ts and t_ts > prev_turn_ts) else ""
-                        echo_turns.append((f"{gap}{u_s}", a_s))
-                        if t_ts > 0.0:
-                            prev_turn_ts = t_ts
-
-            # Pull up to 4 pinned or high-surprise anchor turns from older stream history
-            anchor_turns: list[tuple[str, str]] = []
-            if len(slot.short_term_stream) > len(echo_turns):
-                older_pool = slot.short_term_stream[: max(0, len(slot.short_term_stream) - len(echo_turns))]
-                salient = [
-                    it
-                    for it in older_pool
-                    if bool(it.get("pinned", False)) or float(it.get("surprise", 0.0)) >= 0.45
-                ]
-                salient.sort(key=lambda it: (1 if it.get("pinned") else 0, float(it.get("surprise", 0.0))), reverse=True)
-                for it in salient[:4]:
-                    au = str(it.get("u") or "").strip()[:480]
-                    aa = str(it.get("a") or "").strip()[:480]
-                    if au and aa:
-                        anchor_turns.append((au, aa))
-
-            # Lightweight relative time-gap perception when returning after >= 10 minutes
+            # The caller controls context. Never read a ledger, training
+            # examples, a previous session or even old pinned turns here.
+            echo_turns = []
+            history = recent_turns
+            if history is None and use_history:
+                history = [(t["u"], t["a"]) for t in slot.short_term_stream]
+            for u_prev, a_prev in list(history or ())[-max_echo_turns:]:
+                u_s = str(u_prev or "").strip()[:max_turn_chars]
+                a_s = str(a_prev or "").strip()[:max_turn_chars]
+                if u_s and a_s:
+                    echo_turns.append((u_s, a_s))
             prompt_user_text = text
-            if slot.short_term_stream:
-                last_ts = float(slot.short_term_stream[-1].get("ts") or 0.0)
-                if last_ts > 0.0 and now > last_ts:
-                    gap_prefix = _format_time_gap(now - last_ts)
-                    if gap_prefix:
-                        prompt_user_text = f"{gap_prefix}{text}"
-
             thought = ""
             chose_to_think = False
             think_probability = 0.0
             search_telemetry: dict[str, Any] | None = None
 
-            if origin != "model":
-                direct_reply = learning.pop("answer", "")
-                gen = {"new_token_ids": [], "memory_surprise": 0.0, "stopped_reason": origin}
-                if direct_reply and on_stream_event is not None:
-                    on_stream_event({"type": "reply_delta", "text": direct_reply})
-            elif int(search_candidates) > 1:
+            if int(search_candidates) > 1:
                 prompt_ids = self.tokenizer.encode_conversation_prompt(
                     prompt_user_text,
                     recent_turns=echo_turns or None,
-                    anchor_turns=anchor_turns or None,
                     autonomous=False,
                     start_thinking=False,
                     max_history_tokens=history_token_budget,
@@ -629,7 +496,6 @@ class NeuralSoulSession:
                 prompt_ids = self.tokenizer.encode_conversation_prompt(
                     prompt_user_text,
                     recent_turns=echo_turns or None,
-                    anchor_turns=anchor_turns or None,
                     autonomous=True,
                     max_history_tokens=history_token_budget,
                 )
@@ -684,7 +550,6 @@ class NeuralSoulSession:
                 prompt_ids = self.tokenizer.encode_conversation_prompt(
                     prompt_user_text,
                     recent_turns=echo_turns or None,
-                    anchor_turns=anchor_turns or None,
                     autonomous=False,
                     start_thinking=True,
                     max_history_tokens=history_token_budget,
@@ -719,7 +584,6 @@ class NeuralSoulSession:
                 prompt_ids = self.tokenizer.encode_conversation_prompt(
                     prompt_user_text,
                     recent_turns=echo_turns or None,
-                    anchor_turns=anchor_turns or None,
                     autonomous=False,
                     start_thinking=False,
                     max_history_tokens=history_token_budget,
@@ -741,7 +605,7 @@ class NeuralSoulSession:
                     dec_r = self.tokenizer.decode(gen["new_token_ids"], skip_special=True)
                     if dec_r:
                         on_stream_event({"type": "reply_delta", "text": dec_r})
-            reply = direct_reply if origin != "model" else self.tokenizer.decode(gen["new_token_ids"], skip_special=True)
+            reply = self.tokenizer.decode(gen["new_token_ids"], skip_special=True)
             pred_head = [float(v) for v in (gen.get("predicted_affect") or [])]
             if len(pred_head) == 2:
                 pred_valence = pred_head[0]
@@ -771,20 +635,15 @@ class NeuralSoulSession:
                 add_bos=True,
                 add_eos=True,
             )
+            write_surprise = float(gen["memory_surprise"]) / self._surprise_width
             write_allowed = False
             write_reason = "memorize_disabled"
-            if origin == "evidence":
-                write_reason = "evidence_read"
-            elif origin == "abstain":
-                if memorize:
-                    write_reason = self.learning.request_gap(slot, learning["question"])
-                    learning["queued"] = write_reason == "pending"
-            elif memorize:
+            if memorize:
                 decision = self.admission_gate.evaluate(
                     user_text=text,
                     reply_text=reply,
                     current_trust=slot.trust_score,
-                    surprise_estimate=float(gen["memory_surprise"]),
+                    surprise_estimate=write_surprise,
                 )
                 slot.trust_score = decision.trust_after
                 write_allowed = decision.allow_write
@@ -832,9 +691,6 @@ class NeuralSoulSession:
                         text,
                         reply,
                         tokens=len(turn_ids),
-                        surprise=float(mem_telemetry["surprise_before"]),
-                        ts=now,
-                        pinned=False,
                         max_tokens=SHORT_TERM_STREAM_TOKEN_BUDGET,
                     )
                 else:
@@ -862,7 +718,7 @@ class NeuralSoulSession:
                 )
 
             turn_id = None
-            if write_allowed or (memorize and origin == "evidence"):
+            if write_allowed:
                 turn_id = uuid4().hex
                 if len(self._turn_order) == self._turn_order.maxlen:
                     evicted = self._turn_order.popleft()
@@ -870,35 +726,21 @@ class NeuralSoulSession:
                 self._turn_order.append(turn_id)
                 self._turn_records[turn_id] = {
                     "user_id": slot.user_id, "user_text": text, "reply_text": reply,
-                    "origin": origin, "created_at": now,
+                    "created_at": now,
                     "surprise": float(mem_telemetry["surprise_before"]),
                 }
 
             if write_allowed and self.auto_learn_every and slot.live_turns % self.auto_learn_every == 0:
                 try:
                     learning["next"] = self.learning.next_unlocked(slot.user_id)
-                except (ValueError, PermissionError, OverflowError, EvidenceCorruptionError) as exc:
+                except (ValueError, PermissionError, OverflowError, JournalError) as exc:
                     learning["next"] = {"action": "paused", "reason": str(exc)}
 
             sleep_report = None
             if write_allowed and slot.user_id == "default":
-                correction = None
-                if self.sleep_practice:
-                    answer = explicit_correction(text)
-                    if answer:
-                        result = self.learning.correct_previous(slot, prior_turn, answer, now)
-                        if result.get("learned"):
-                            correction = result["question"]
-                            learning["correction"] = "recorded"
-                        elif result:
-                            learning["correction"] = result["status"]
-                    elif len(text) <= 512 and text.rstrip().endswith(("?", "？")):
-                        self._correction_target = turn_id
                 sleep_due = self.auto_sleep_every and slot.live_turns % self.auto_sleep_every == 0
                 online_due = self.online_update_every and slot.live_turns % self.online_update_every == 0
-                if correction and self.online_update_every:
-                    sleep_report = self._adapt_unlocked(correction_key=correction)
-                elif self.online_update_every and (online_due or (sleep_due and self.sleep_practice)):
+                if self.online_update_every and (online_due or (sleep_due and self.sleep_practice)):
                     sleep_report = self._sleep_unlocked(
                         steps=6, batch_size=4, relax_blend=0.0, train_experts_only=True,
                         practice_first=bool(sleep_due), practice_only=not online_due,
@@ -913,7 +755,8 @@ class NeuralSoulSession:
 
             return {
                 "turn_id": turn_id,
-                "reply_origin": origin,
+                "reply_origin": "model",
+                "context_turns": len(echo_turns),
                 "learning": learning,
                 "thought": thought,
                 "reply": reply,
@@ -941,6 +784,7 @@ class NeuralSoulSession:
                     "user_id": slot.user_id,
                     "write_allowed": write_allowed,
                     "write_reason": write_reason,
+                    "surprise_per_dimension": round(write_surprise, 6) if math.isfinite(write_surprise) else None,
                     "trust_score": round(slot.trust_score, 4),
                 },
                 "homeostasis": self.homeostasis_dict(),
@@ -978,9 +822,9 @@ class NeuralSoulSession:
                 return {**record["result"], "duplicate": True, "learned": False}
             question = record["user_text"]
             outcome = {}
-            if corrected_target or (value > 0 and record["origin"] == "model" and record["reply_text"].strip()):
-                current = self.learning.ledger(slot.user_id).lookup(question)
-                if any(p["recorded_at"] > record["created_at"] for p in current["provenance"]):
+            if corrected_target or (value > 0 and record["reply_text"].strip()):
+                current = self.learning.journal(slot.user_id).revision(question)
+                if current and current["time"] > record["created_at"]:
                     raise ValueError("stale feedback; use teach to revise the current answer")
                 outcome = self.learning.learn(
                     slot, question, corrected_target or record["reply_text"], thought=corrected_thought,
@@ -990,7 +834,6 @@ class NeuralSoulSession:
                 old_reply = str(record.get("reply_text") or "").strip()
                 if (
                     corrected_target
-                    and record["origin"] == "model"
                     and old_reply
                     and corrected_target.strip() != old_reply
                 ):
@@ -1013,26 +856,7 @@ class NeuralSoulSession:
                             evidence_key=key,
                         )
                         self.replay_buffer.save(self.soul_dir / "replay_buffer.json")
-                elif value > 0 and record["origin"] == "model" and old_reply:
-                    soft = self._last_soft_rejected.get(slot.user_id)
-                    if soft is not None and soft[1] != old_reply and (time.time() - soft[2]) <= 600.0:
-                        key = normalize_question(question)
-                        slot.replay_buffer.add_preference(
-                            key, old_reply, soft[1], source="implicit_correction", evidence_key=key,
-                        )
-                        if slot.user_id == "default":
-                            self.replay_buffer.add_preference(
-                                key, old_reply, soft[1], source="implicit_correction", evidence_key=key,
-                            )
-                            self.replay_buffer.save(self.soul_dir / "replay_buffer.json")
-                        self._last_soft_rejected.pop(slot.user_id, None)
             elif value < 0:
-                if record["origin"] == "evidence":
-                    raise ValueError("provide corrected_target to revise a recorded answer")
-                if record["origin"] == "model" and str(record.get("reply_text") or "").strip():
-                    self._last_soft_rejected[slot.user_id] = (
-                        question, str(record["reply_text"]).strip(), time.time(),
-                    )
                 outcome["status"] = self.learning.request_gap(slot, question)
             mem_telemetry = outcome.get("memory", {})
             self.homeostasis.react(float(value), social=True)
@@ -1065,6 +889,8 @@ class NeuralSoulSession:
             return result
 
     def feed_live(self, raw_text: str, *, memory_steps: int = 2, consolidate_steps: int = 0) -> dict[str, Any]:
+        if not self.learning_enabled:
+            raise PermissionError("learning_disabled")
         samples = parse_raw_text(raw_text)
         if not samples:
             return {"samples_ingested": 0, "consolidated": None}
@@ -1075,8 +901,16 @@ class NeuralSoulSession:
             surprises_after: list[float] = []
             ingested = 0
 
+            slot = self.tenant_pool._warm["default"]
             for sample in samples:
                 ids = sample.encode(self.tokenizer)
+                decision = self.admission_gate.evaluate(
+                    user_text=self.tokenizer.decode(ids, skip_special=True), reply_text="",
+                    current_trust=slot.trust_score, surprise_estimate=0.0,
+                )
+                if not decision.allow_write:
+                    slot.blocked_writes += 1
+                    continue
                 if len(ids) < 2:
                     continue
                 sample_affect = list(affect)
@@ -1188,7 +1022,6 @@ class NeuralSoulSession:
         self.learning.last_sleep = report
         if report["accepted"]:
             self.meta["probe_baselines"] = baselines
-            self._embed_cache.clear()
             self.homeostasis.energy = min(1.0, self.homeostasis.energy + 0.5)
             self.sleep_count += 1
             self._save_unlocked()
@@ -1293,163 +1126,22 @@ class NeuralSoulSession:
                 raise PermissionError("learning_disabled")
             uid = sanitize_user_id(user_id)
             result = self.tenant_pool.reset_user(uid, self.homeostasis, latent_state=self._latent_state)
-            self.learning.ledger(uid).reset()
+            self.learning.journal(uid).reset()
             self.learning.lab(uid).reset()
             for tid in list(self._turn_order):
                 if self._turn_records[tid]["user_id"] == uid:
                     del self._turn_records[tid]
                     self._turn_order.remove(tid)
-            self._last_soft_rejected.pop(uid, None)
             if uid == "default":
-                self._correction_target = None
                 self.replay_buffer.episodes.clear()
                 self.replay_buffer.preference_pairs.clear()
                 self.replay_buffer.teaching_turns = 0
-                self._embed_cache.clear()
                 self.learning.last_sleep = None
                 self.meta.pop("last_growth_turn", None)
                 self.meta.pop("last_growth_event", None)
                 self.meta.pop("practice_attempts", None)
                 self._save_unlocked()
             return result
-
-    def compile_memory(self, raw_text: str) -> dict[str, Any]:
-        return self.memory_compiler.compile(raw_text)
-
-    def inject_memory(
-        self,
-        *,
-        raw_text: str = "",
-        compiled_turns: Sequence[dict[str, str]] | None = None,
-        user_id: str | None = None,
-        strength: Literal["normal", "strong"] = "strong",
-        consolidate: bool = False,
-    ) -> dict[str, Any]:
-        """Force-compile and inject a memory directly into the target user's dynamic VRAM weights."""
-        if compiled_turns:
-            turns = [
-                {
-                    "q": str(t.get("q") or "").strip(),
-                    "thought": str(t.get("thought") or "").strip(),
-                    "a": str(t.get("a") or "").strip(),
-                }
-                for t in compiled_turns
-                if str(t.get("q") or "").strip() and str(t.get("a") or "").strip()
-            ]
-            matched_rules = ["user_edited"]
-        else:
-            comp = self.memory_compiler.compile(raw_text)
-            turns = comp["compiled_turns"]
-            matched_rules = comp["matched_rules"]
-
-        if not turns:
-            raise ValueError("no valid memory traces to inject")
-
-        with self._lock:
-            now = time.time()
-            slot = self.tenant_pool.activate(user_id, self.homeostasis, latent_state=self._latent_state)
-            # Still protect against prompt-injection / unsafe poisoning payloads
-            combined_check = raw_text or " ".join(t["q"] + " " + t["a"] for t in turns)
-            decision = self.admission_gate.evaluate(
-                user_text=combined_check,
-                reply_text=turns[0]["a"],
-                current_trust=max(slot.trust_score, 0.5),
-                surprise_estimate=0.0,
-            )
-            if not decision.allow_write and decision.reason in {"prompt_injection", "unsafe_poisoning"}:
-                slot.trust_score = decision.trust_after
-                slot.blocked_writes += 1
-                return {
-                    "ok": False,
-                    "blocked": True,
-                    "reason": decision.reason,
-                    "user_id": slot.user_id,
-                    "compiled_turns": turns,
-                }
-
-            affect = self.affect_vector()
-            mem_steps = 4 if strength == "strong" else 2
-            reward_scale = 1.9 if strength == "strong" else 1.35
-            surp_before_list: list[float] = []
-            surp_after_list: list[float] = []
-            total_delta = 0.0
-
-            for tr in turns:
-                ids = self.tokenizer.encode_chat_turn(
-                    tr["q"],
-                    tr["a"],
-                    thought_text=tr["thought"] or None,
-                    add_bos=True,
-                    add_eos=True,
-                )
-                if len(ids) < 3:
-                    continue
-                stats = self.model.memorize_online(
-                    ids,
-                    affect=affect,
-                    steps=mem_steps,
-                    reward_scale=reward_scale,
-                )
-                surp_before_list.append(float(stats["surprise_before"]))
-                surp_after_list.append(float(stats["surprise_after"]))
-                total_delta += float(stats["weight_delta"])
-
-                slot.replay_buffer.add(
-                    ids,
-                    affect,
-                    surprise=max(0.8, float(stats["surprise_before"])),
-                    reward=1.8,
-                    source="forced_memory",
-                    pinned=True,
-                    now=now,
-                )
-                slot.append_short_term_turn(
-                    tr["q"],
-                    tr["a"],
-                    tokens=len(ids),
-                    surprise=max(0.8, float(stats["surprise_before"])),
-                    ts=now,
-                    pinned=True,
-                    max_tokens=SHORT_TERM_STREAM_TOKEN_BUDGET,
-                )
-                if slot.user_id == "default":
-                    self.replay_buffer.add(
-                        ids,
-                        affect,
-                        surprise=max(0.8, float(stats["surprise_before"])),
-                        reward=1.8,
-                        source="forced_memory",
-                        pinned=True,
-                        now=now,
-                    )
-
-            slot.live_turns += 1
-            self.turn_count += 1
-            self.tenant_pool.commit_active(
-                self.homeostasis,
-                latent_state=self._latent_state,
-                persist_disk=(slot.user_id != "default"),
-            )
-
-            sleep_report = None
-            if consolidate and slot.user_id == "default" and len(self.replay_buffer) >= 1:
-                sleep_report = self._sleep_unlocked(steps=6, batch_size=min(4, len(self.replay_buffer)), relax_blend=0.05)
-            elif slot.user_id == "default" and self.auto_save_every > 0:
-                self._save_unlocked()
-
-            return {
-                "ok": True,
-                "blocked": False,
-                "user_id": slot.user_id,
-                "matched_rules": matched_rules,
-                "compiled_turns": turns,
-                "traces_written": len(surp_before_list),
-                "mean_surprise_before": round(sum(surp_before_list) / max(1, len(surp_before_list)), 5),
-                "mean_surprise_after": round(sum(surp_after_list) / max(1, len(surp_after_list)), 5),
-                "weight_delta": round(total_delta, 5),
-                "total_vram_updates": self.model.memory_stats()["total_updates"],
-                "consolidated": sleep_report,
-            }
 
     def brain_telemetry(self) -> dict[str, Any]:
         """Rich per-layer live neural & VRAM fast-memory telemetry for the Brain Visualizer."""
@@ -1544,6 +1236,16 @@ def create_app(session: NeuralSoulSession, *, openwebui_upstream: str | None = N
         allow_headers=["*"],
     )
     app.include_router(create_openai_router(session.chat))
+
+    if not session.learning_enabled:
+        from fastapi.responses import JSONResponse
+
+        @app.middleware("http")
+        async def read_only(request: Request, call_next):
+            if (request.method not in {"GET", "HEAD", "OPTIONS"}
+                    and request.url.path not in {"/api/chat", "/api/chat/stream", "/v1/chat/completions"}):
+                return JSONResponse({"detail": "learning_disabled"}, status_code=403)
+            return await call_next(request)
 
     @app.get("/")
     async def index(request: Request) -> Any:
@@ -1666,25 +1368,6 @@ def create_app(session: NeuralSoulSession, *, openwebui_upstream: str | None = N
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
 
-    @app.post("/api/memory/compile")
-    async def api_memory_compile(payload: MemoryCompilePayload) -> dict[str, Any]:
-        return session.compile_memory(payload.raw_text)
-
-    @app.post("/api/memory/inject")
-    async def api_memory_inject(payload: MemoryInjectPayload) -> dict[str, Any]:
-        try:
-            turns = [t.model_dump() for t in payload.compiled_turns] if payload.compiled_turns else None
-            return await asyncio.to_thread(
-                session.inject_memory,
-                raw_text=payload.raw_text,
-                compiled_turns=turns,
-                user_id=payload.user_id,
-                strength=payload.strength,
-                consolidate=payload.consolidate,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
     @app.get("/api/security/status")
     async def api_security_status() -> dict[str, Any]:
         return await asyncio.to_thread(session.security_status)
@@ -1712,7 +1395,7 @@ def create_app(session: NeuralSoulSession, *, openwebui_upstream: str | None = N
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except (OverflowError, EvidenceCorruptionError) as exc:
+        except (OverflowError, JournalError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1729,13 +1412,7 @@ def create_app(session: NeuralSoulSession, *, openwebui_upstream: str | None = N
     @app.post("/api/sleep")
     async def api_sleep(payload: SleepPayload | None = None) -> dict[str, Any]:
         req = payload or SleepPayload()
-        return await asyncio.to_thread(
-            session.sleep,
-            steps=req.steps,
-            batch_size=req.batch_size,
-            relax_blend=req.relax_blend,
-            train_experts_only=req.train_experts_only,
-        )
+        return await asyncio.to_thread(session.sleep, **req.model_dump())
 
     @app.post("/api/brain/grow")
     async def api_brain_grow(count: int = 1) -> dict[str, Any]:
@@ -1757,6 +1434,9 @@ def create_app(session: NeuralSoulSession, *, openwebui_upstream: str | None = N
             while True:
                 raw = await websocket.receive_json()
                 kind = str(raw.get("type") or "chat")
+                if not session.learning_enabled and kind not in {"chat", "status"}:
+                    await websocket.send_json({"type": "error", "detail": "learning_disabled"})
+                    continue
                 if kind == "chat":
                     req = ChatPayload.model_validate({k: v for k, v in raw.items() if k != "type"})
                     res = await asyncio.to_thread(
@@ -1776,9 +1456,7 @@ def create_app(session: NeuralSoulSession, *, openwebui_upstream: str | None = N
                     await websocket.send_json({"type": "feedback", "data": res})
                 elif kind == "sleep":
                     req = SleepPayload.model_validate({k: v for k, v in raw.items() if k != "type"})
-                    res = await asyncio.to_thread(
-                        session.sleep, steps=req.steps, batch_size=req.batch_size, relax_blend=req.relax_blend
-                    )
+                    res = await asyncio.to_thread(session.sleep, **req.model_dump())
                     await websocket.send_json({"type": "sleep", "data": res})
                 elif kind == "status":
                     await websocket.send_json({"type": "status", "data": session.status()})
@@ -1795,13 +1473,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Run Project Adhara v4.0 live GPU dynamic-memory server.")
     p.add_argument("--soul-dir", required=True, help="Directory of v4.0 soul checkpoint (or new soul path).")
     p.add_argument("--preset", default="base", choices=sorted(PRESETS), help="Preset if bootstrapping a new soul.")
-    p.add_argument("--host", default="0.0.0.0", help="Bind host.")
+    p.add_argument("--host", default="127.0.0.1", help="Bind host.")
+    p.add_argument("--read-only", action="store_true", help="Disable learning and checkpoint changes.")
     p.add_argument("--port", type=int, default=8766, help="Bind port.")
     p.add_argument("--device", default="auto", choices=["auto", "cuda", "npu", "cpu"], help="Execution device.")
     p.add_argument("--dtype", default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="Serving precision.")
     p.add_argument("--online-memory-steps", type=int, default=3, help="VRAM memory descent steps per turn.")
     p.add_argument("--auto-sleep-every", type=int, default=64, help="Auto sleep consolidation interval (0 disables).")
-    p.add_argument("--no-sleep-practice", action="store_true", help="Disable owner chat lessons and automatic correction parsing.")
+    p.add_argument("--no-sleep-practice", action="store_true", help="Disable practice on owner messages.")
     p.add_argument("--online-update-every", type=int, default=0,
                    help="Adapt every N owner turns and on feedback. Explicit corrections can update one FFN matrix.")
     p.add_argument("--online-experts-only", action="store_true",
@@ -1819,6 +1498,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         preset=args.preset,
         device=args.device,
         dtype=args.dtype,
+        learning_enabled=not args.read_only,
         online_memory_steps=args.online_memory_steps,
         auto_sleep_every=args.auto_sleep_every,
         online_update_every=args.online_update_every,

@@ -1,10 +1,8 @@
 # Adhara-Frontier 后续演进备忘录（Adhara2.5 → Adhara3 路线图）
 
-> 本文档记录 `Adhara-Frontier` 终极六层理论蓝图中，**已落地部分**与**刻意延后至下一阶段的 3 项重型升级**。每次启动大版本迭代（`Adhara2.6` / `Adhara3`）前务必核对本文档的触发条件与验收门槛，避免过早工程膨胀或遗漏关键设计。
+> 本文记录 Adhara2.5 的研究实现与后续实验设计。公开的 Adhara2-0.3B 使用较早的架构。当前实测见[权重学习报告](../evaluation/weight_only_audit.json)。后文的性能与验收目标需要分别在相应模型和硬件上验证。
 
----
-
-## 一、已在 `Adhara2.5` 完成落地的前沿核心原语（已实测通过）
+## 一、Adhara2.5 代码中的可选研究模块
 
 | 能力 | 落点文件 | 核心实现 |
 |---|---|---|
@@ -14,7 +12,7 @@
 | **有界滑窗全块潜空间递归推理核 (`O(L·W) LatentRecurrentCore` + 阻尼外推)** | `neural/sparse_modules.py`、`neural/model.py`、`neural/config.py` | 递归核内注意力切为有界滑窗分块 SDPA（`latent_recur_window` / `local_window_size`），彻底消除 `(B,1,L,L)` 稠密掩码与 KV 无限膨胀；支持 `grad_checkpoint`、`qk_norm=True` 与精确 `kv_cache_bytes_for_context` 记账；超出 `max_steps` 外推采用单调残差阻尼与 eval 不动点早停 `converged`。 |
 | **连续潜空间思维链 (`ContinuousThoughtProjector`) + 原生过程价值头 (`ProcessValueHead`) + 服务层全量长窗闭环** | `neural/sparse_modules.py`、`neural/model.py`、`neural/serve.py` | `generate_autonomous`、`generate_with_thought` 与 `forward(..., continuous_thought_steps=...)` 全链路打通 Coconut 连续 `<MEM>` 思考（含 `max_think_tokens=0` 纯连续模式）；`serve.py` 解除硬编码 `6144` token 与 `48` 轮截断（按底座 `effective_inference_ctx_len * 0.72` 自动缩放，保留可选 `max_history_tokens` 覆盖）。 |
 | **防作弊多轮梦境 RLVR / GRPO 引擎 (`DreamingGRPOTrainer` + FSDP + TD(λ) + KV 分叉树搜索)** | `neural/rlvr.py`、`neural/trainer.py` | 支持 `train_grpo_stage(use_fsdp=...)` 与默认冻结分片 `ref_model`（零 CPU↔GPU 全量权重互换，可选 `ref_cpu_swap=True` 回退）；`ProcessValueHead` 升级为步级 `TD(λ)` 目标（多轮工具环境叠加轮末中间奖励）；`reason_with_search` 支持多检查点 PRM 剪枝与 KV-Cache 分叉束搜索；`_find_mem_anchors` 全语料均匀跨步采样（上限提升至 `8M`）。 |
-| **版本化分词器 (`ByteBPETokenizer v2`) + 大规模稳定件与续训** | `neural/tokenizer.py`、`neural/trainer.py`、`neural/config.py` | 新增 `regex_version="v2"`（单数字 `[0-9]`、词首附着空格、无 12 字硬截断 CJK）且旧 `tokenizer.json` 默认 `v1` 兼容；补齐 `qk_norm=True`、`z_loss_weight`、7B `tie_embeddings=False`、FSDP `buffer_dtype=torch.float32`、旁路 `trainer_state.pt` 无损续训；修复 `Context-Dropout` 跨 `<BOS>` 串味、`InfoNCE` 零重叠同文档双视图+跨卡 `all_gather`、`Coconut` `<BOS>` 隔离采样。 |
+| **版本化分词器 (`ByteBPETokenizer v2`) + 大规模稳定件与续训** | `neural/tokenizer.py`、`neural/trainer.py`、`neural/config.py` | 使用确定性字符扫描器，沿用序列化字段 `regex_version`。v2 按单个 ASCII 数字切分，词首附着空格，CJK 无 12 字硬截断。旧 `tokenizer.json` 默认 `v1` 兼容；补齐 `qk_norm=True`、`z_loss_weight`、7B `tie_embeddings=False`、FSDP `buffer_dtype=torch.float32`、旁路 `trainer_state.pt` 无损续训；修复 `Context-Dropout` 跨 `<BOS>` 串味、`InfoNCE` 零重叠同文档双视图+跨卡 `all_gather`、`Coconut` `<BOS>` 隔离采样。 |
 | **随机草图正交零空间 (`Sketch-ONSP`)** | `neural/neurogenic.py` | 对 `d_in > 256` 的宽层自动切换为单遍流式 Nyström 低秩草图 SVD（$O(N \cdot d \cdot r + d \cdot r^2)$），无需分配 $(d, d)$ 稠密协方差矩阵，直接兼容 0.5B → 百亿级规模。 |
 | **跨代不变规范神经总线 (`GICSB v2` + 便携快权重 + 跨词表对齐)** | `neural/soul_bus.py`、`neural/model.py`、`neural/growth.py` | 纯实数张量 `.soulbus.pt` (`adhara_soul_cartridge_v2`) 跨代零文本热插拔，支持 `soul_bus_memory=True` 联合迁移 `bus_live_S` 与 PCIe 扩宽补零；`align_soul_bus_cross_gen` 支持跨词表公共前 `V_common` 维 Write-ABI 对齐。 |
 
@@ -26,8 +24,7 @@
 
 - **目标**：把 `neural/linear_delta.py` 中当前的一阶线性外积状态 $S_t \in \mathbb{R}^{D_k \times D_v}$ 升级为带非线性隐层与显式擦写的二阶快速联想网络，配合 **多跳 Context-Dropout（Multi-Hop Context-Dropout）** 预训练，使模型在完全踢掉上下文后不仅能直接回忆 $A \to B$，还能在快权重内部完成隐式多跳组合推理（由 $A \to B$ 与 $B \to C$ 直接推出 $A \to C$）。
 - **为什么当前 `Adhara2.5` 暂不做**：
-  - 当前纯 PyTorch 分块 WY 并行依赖于一阶线性状态方程 $(I + L) U = \beta(V - g K S_{\text{prev}})$，才能做到单张 RTX 3060 流畅跑 128K（2.27 GiB 显存）且原生兼容昇腾 NPU Cube 核；
-  - 若在纯 PyTorch 里直接加入逐 token 非线性内循环，吞吐会倒退 3×–5×（重演 Adhara2 Titans MLP 的性能陷阱）。
+  - 当前分块 WY 并行依赖一阶线性状态方程 $(I + L) U = \beta(V - g K S_{\text{prev}})$。引入逐 token 非线性内循环后，需要重新测量吞吐与显存占用。
 - **触发条件（何时开工）**：
   1. 拥有专用定制算子支持（CUDA **Triton / CUTLASS** 分块融合核，或华为昇腾 **Ascend C** 定制算子）；
   2. `Adhara2.5` 线性 Gated DeltaNet 在真实长文语料上已验证完成 32K–128K 大海捞针与单跳无上下文回忆基线。
@@ -61,7 +58,7 @@
 
 ### 待办 3：闭环梦境自我博弈引擎大规模扩展（核心已落地 `neural/rlvr.py`，后续扩展课程提案器与容器沙盒）
 
-- **当前进展**：核心算法引擎（`DreamingGRPOTrainer`、`ExactMathVerifier`、`SymbolicRuleVerifier`、`PythonUnitTestVerifier`、`reason_with_search` PRM 回溯、连续 `<MEM>` 思维端到端 RLVR 梯度 + Sketch-ONSP 保护）已在 `neural/rlvr.py` 实现并验证通过（纯 0/1 客观验证器自我博弈从 `25% → 100%`）。
+- **当前进展**：核心算法引擎（`DreamingGRPOTrainer`、`ExactMathVerifier`、`SymbolicRuleVerifier`、`PythonUnitTestVerifier`、`reason_with_search` PRM 回溯、连续 `<MEM>` 思维端到端 RLVR 梯度 + Sketch-ONSP 保护）已在 `neural/rlvr.py` 实现。仍须独立评估在未见任务上的迁移。
 - **后续规模化待办（0.5B+ 基座就绪后开启）**：
   1. **醒时事件捕获**：由 `EventDrivenPlasticity` 记录高惊讶度失败任务、工具/代码执行报错、以及高 `epistemic_uncertainty` 未解难题；
   2. **睡眠期自主出题 + 客观验证器自我博弈**：由内部课程提案器围绕薄弱点生成反事实变体题，接入客观沙盒验证器（Python/C++ 编译器与单测、Lean 4 形式化数学证明器、MuJoCo/LIBERO 物理仿真器），在睡眠期执行 **潜空间递归/树搜索 + 过程级 GRPO / RLVR**；
@@ -94,7 +91,7 @@
 ### 已落地基础原型（`neural/soul_bus.py` + `config.soul_bus_dim`）
 1. **双边读/写 ABI 严格对齐（修复单边 `P_in` 漏洞）**：
    - **读口对齐（Read-ABI）**：$\mathcal{L}_{\text{read}} = \sum_s \| z_s^{(B)}(x) - \operatorname{sg}(z_s^{(A)}(x)) \|_2^2$；
-   - **写口雅可比对齐（Write-ABI）**：在公共无监督校准文本上向总线注入各向同性高斯微扰 $\delta z_s$，最小化两代输出 Logit 偏移差异 $\text{MSE}(\Delta \ell^{(B)}, \operatorname{sg}(\Delta \ell^{(A)})) + \text{KL}$，仅训练新代薄接口 $(P_{\text{in}}^{(B)}, P_{\text{out}}^{(B)})$、**完全冻结新代主干**（0% 拖低新代智商天花板）。
+   - **写口雅可比对齐（Write-ABI）**：在公共无监督校准文本上向总线注入各向同性高斯微扰 $\delta z_s$，最小化两代输出 Logit 偏移差异 $\text{MSE}(\Delta \ell^{(B)}, \operatorname{sg}(\Delta \ell^{(A)})) + \text{KL}$，仅训练新代薄接口 $(P_{\text{in}}^{(B)}, P_{\text{out}}^{(B)})$、**完全冻结新代主干**，测量迁移前后原任务性能的变化。
 2. **相对深度锚点槽位（免疫层数变化）**：
    - 总线插槽绑定至上半层固定相对深度锚点（`soul_bus_slots`），无论 `4L → 6L` 还是 `24L → 48L`，槽位编号永久一一对应。
 3. **PCIe 风格追加扩容（取代脆弱超网络）**：
@@ -103,6 +100,6 @@
    - 启用 `soul_bus_memory=True` 后，每个 `CanonicalSoulBusSlot` 挂载固定 `head_dim=16` 的 Delta-Rule 快权重状态 `bus_live_S`（形状 `(bus_dim // 16, 16, 16)`）；`memorize_bus_online()` 支持零文本事实覆盖更新，`.soulbus.pt` (`v2`) 同时导出与挂载微专家和 `bus_live_S`，PCIe 扩宽时新通道自动零填充并向下兼容 `v1` 灵魂卡。
 
 ### 后续大代际演进待办（`Adhara3 → Adhara4` 触发）
-1. **公共流形安全微调校准（Public-Manifold Safe Calibration + Sketch-ONSP）**：在百亿级跨代热插拔后，可选在极少量官方公共校准文本（绝不碰用户私密记录）的质心邻域上，对新代总线接口做 5–10 步 Sketch-ONSP 微磨合，将跨代非线性误差从 ~3% 进一步压向 `0.0%`；
+1. **公共流形安全微调校准（Public-Manifold Safe Calibration + Sketch-ONSP）**：在百亿级跨代热插拔后，可选在极少量官方公共校准文本（绝不碰用户私密记录）的质心邻域上，对新代总线接口做 5–10 步 Sketch-ONSP 微磨合，测量能否进一步降低跨代非线性误差；
 2. **社区可移植技能卡商店（Portable Soul Cartridge Hub）**：以 `.soulbus.pt` 作为社区统一插件格式，确保开发者在 `0.5B` 上训出的技能微专家与快权重可直接热插拔进未来 `4B / 8B / 70B` 底座。
 

@@ -12,9 +12,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
-import re
-import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -31,13 +28,10 @@ from typing import Annotated, Literal
 
 from .config import NeuralBrainConfig
 from .device_utils import query_hardware_telemetry
-from .memory_compiler import MemoryCompiler
 from .openai_compat import create_openai_router
 from .serve import (
     ChatPayload,
     FeedbackPayload,
-    MemoryCompilePayload,
-    MemoryInjectPayload,
     NeuralSoulSession,
     SleepPayload,
 )
@@ -45,13 +39,25 @@ from .webui_proxy import mount_openwebui_proxy, proxy_http_request
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-_STEP_RE = re.compile(
-    r"step\s+(\d+)/(\d+)\s*\|\s*loss=([0-9.]+)(?:\s*\|\s*val=([0-9.]+))?"
-    r"\s*\|\s*mem_surp=([0-9.]+)\s*\|\s*lr=([0-9.eE+-]+)\s*\|\s*([0-9,]+)\s*tok/s"
-    r"(?:\s*\|\s*eta=([0-9.]+)m)?(?:\s*\|\s*(?:vram|mem)=([0-9.]+)MB)?"
-)
-_SAMPLE_RE = re.compile(r"^\s*\[sample\]\s*(.+?)\s*->\s*(.*)$")
-_THOUGHT_RE = re.compile(r"^\s*\[thought\]\s*(.*)$")
+def _step_metrics(line: str):
+    _, marker, row = line.partition("step ")
+    if not marker:
+        return None
+    progress, *fields = (part.strip() for part in row.split("|"))
+    try:
+        step, total = map(int, progress.split("/"))
+        pairs = dict(field.split("=", 1) for field in fields if "=" in field)
+        speed = next(f.removesuffix("tok/s").strip() for f in fields if f.endswith("tok/s"))
+        vram = pairs.get("vram", pairs.get("mem"))
+        return dict(step=step, target=total, loss=float(pairs["loss"]),
+                    val=float(pairs["val"]) if "val" in pairs else None,
+                    mem_surp=float(pairs["mem_surp"]), lr=float(pairs["lr"]),
+                    tok_s=float(speed.replace(",", "")),
+                    eta_m=float(pairs["eta"].removesuffix("m")) if "eta" in pairs else None,
+                    vram_mb=float(vram.removesuffix("MB")) if vram else None)
+    except (KeyError, ValueError, StopIteration):
+        return None
+
 
 ChatText = Annotated[str, StringConstraints(min_length=1, max_length=2000, strip_whitespace=True)]
 
@@ -82,24 +88,34 @@ def _read_gpu_info() -> dict[str, Any]:
     }
 
 
-def _is_trainer_running() -> bool:
+def _running_python(names: set[str], proc: Path = Path("/proc")) -> bool:
+    """Match complete interpreter arguments, ignoring unrelated command text."""
     try:
-        out = subprocess.check_output(
-            ["pgrep", "-f", "[n]eural.trainer"], stderr=subprocess.DEVNULL, timeout=2, text=True
-        ).strip()
-        return bool(out)
-    except Exception:
+        for entry in proc.iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                args = (entry / "cmdline").read_bytes().decode(errors="replace").split("\0")
+            except OSError:
+                continue
+            if not Path(args[0]).name.startswith(("python", "torchrun")):
+                continue
+            for arg in args[1:]:
+                if Path(arg).name in names:
+                    return True
+    except OSError:
         return False
+    return False
+
+
+def _is_trainer_running() -> bool:
+    return _running_python({"neural.trainer", "neural.train_memory", "neural.preference",
+                            "trainer.py", "train_memory.py", "preference.py"})
 
 
 def _is_preparing() -> bool:
-    try:
-        out = subprocess.check_output(
-            ["pgrep", "-f", "[b]uild_v43_4090_logic"], stderr=subprocess.DEVNULL, timeout=2, text=True
-        ).strip()
-        return bool(out)
-    except Exception:
-        return False
+    return _running_python({"build_corpus.py", "build_v43_4090_logic.py", "scripts.build_corpus",
+                            "build_long_context_corpus.py", "scripts.build_long_context_corpus"})
 
 
 def _parse_train_log(log_path: Path) -> dict[str, Any]:
@@ -117,40 +133,21 @@ def _parse_train_log(log_path: Path) -> dict[str, Any]:
     for line in lines:
         if "=== STAGE" in line or "=== ALL STAGES" in line:
             stage = line.strip()
-        m = _STEP_RE.search(line)
-        if m:
-            step = int(m.group(1))
-            last_step = step
+        metrics = _step_metrics(line)
+        if metrics:
+            last_step = metrics["step"]
+            history.append(metrics)
             pending_thought = ""
-            history.append(
-                {
-                    "step": step,
-                    "target": int(m.group(2)),
-                    "loss": float(m.group(3)),
-                    "val": float(m.group(4)) if m.group(4) else None,
-                    "mem_surp": float(m.group(5)),
-                    "lr": float(m.group(6)),
-                    "tok_s": float(m.group(7).replace(",", "")),
-                    "eta_m": float(m.group(8)) if m.group(8) else None,
-                    "vram_mb": float(m.group(9)) if m.group(9) else None,
-                }
-            )
             continue
-        tm = _THOUGHT_RE.match(line)
-        if tm and last_step > 0:
-            pending_thought = tm.group(1)
-            continue
-        sm = _SAMPLE_RE.match(line)
-        if sm and last_step > 0:
-            samples.append(
-                {
-                    "step": last_step,
-                    "prompt": sm.group(1),
-                    "thought": pending_thought,
-                    "reply": sm.group(2),
-                }
-            )
-            pending_thought = ""
+        stripped = line.strip()
+        if last_step and stripped.startswith("[thought]"):
+            pending_thought = stripped.removeprefix("[thought]").strip()
+        if last_step and stripped.startswith("[sample]"):
+            prompt, sep, reply = stripped.removeprefix("[sample]").partition("->")
+            if sep:
+                samples.append(dict(step=last_step, prompt=prompt.strip(),
+                                    thought=pending_thought, reply=reply.strip()))
+                pending_thought = ""
 
     return {
         "stage": stage,
@@ -171,7 +168,6 @@ class MonitorHub:
         self._cached_layers_mtime: float = 0.0
         self._cached_layers: list[dict[str, Any]] = []
         self._cached_params: dict[str, int] = {}
-        self.memory_compiler = MemoryCompiler()
 
     def ensure_session(self) -> NeuralSoulSession:
         ckpt = self._ckpt_path()
@@ -514,6 +510,7 @@ def create_monitor_app(hub: MonitorHub, *, openwebui_upstream: str | None = "htt
                 repetition_penalty=payload.repetition_penalty,
                 memorize=payload.memorize,
                 think=payload.think,
+                use_history=payload.use_history,
                 recent_turns=payload.recent_turns,
                 user_id=payload.user_id,
             )
@@ -546,6 +543,7 @@ def create_monitor_app(hub: MonitorHub, *, openwebui_upstream: str | None = "htt
                     repetition_penalty=payload.repetition_penalty,
                     memorize=payload.memorize,
                     think=payload.think,
+                    use_history=payload.use_history,
                     recent_turns=payload.recent_turns,
                     on_stream_event=_emit,
                     user_id=payload.user_id,
@@ -568,28 +566,6 @@ def create_monitor_app(hub: MonitorHub, *, openwebui_upstream: str | None = "htt
                     await worker_task
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
-
-    @app.post("/api/memory/compile")
-    async def api_memory_compile(payload: MemoryCompilePayload) -> dict[str, Any]:
-        return hub.memory_compiler.compile(payload.raw_text)
-
-    @app.post("/api/memory/inject")
-    async def api_memory_inject(payload: MemoryInjectPayload) -> dict[str, Any]:
-        try:
-            sess = await asyncio.to_thread(hub.ensure_session)
-            turns = [t.model_dump() for t in payload.compiled_turns] if payload.compiled_turns else None
-            return await asyncio.to_thread(
-                sess.inject_memory,
-                raw_text=payload.raw_text,
-                compiled_turns=turns,
-                user_id=payload.user_id,
-                strength=payload.strength,
-                consolidate=False,  # never mutate soul.pt on disk while GPU trainer is writing it
-            )
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/feedback")
     async def api_feedback(payload: FeedbackPayload) -> dict[str, Any]:

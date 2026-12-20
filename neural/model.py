@@ -360,6 +360,15 @@ class SwiGLUMicroExpert(nn.Module):
         if self.frozen:
             self.set_frozen(True)
 
+    def _apply(self, fn: Any, recurse: bool = True) -> SwiGLUMicroExpert:
+        # New experts are routed with FP32 centroids. Restoring them at
+        # projection precision changes the gate and can flip a prediction.
+        centroid = self.centroid
+        super()._apply(fn, recurse=recurse)
+        if not centroid.is_meta and self.centroid.dtype in (torch.bfloat16, torch.float16):
+            self.centroid = centroid.to(device=self.centroid.device, dtype=torch.float32)
+        return self
+
     def set_frozen(self, frozen: bool) -> None:
         self.frozen = bool(frozen)
         for p in self.parameters():
@@ -3627,6 +3636,7 @@ class AdharaNeuralBrain(nn.Module):
         *,
         tokenizer: ByteBPETokenizer | None = None,
         extra_meta: dict[str, Any] | None = None,
+        write_meta_file: bool = True,
         state_dict_override: dict[str, Any] | None = None,
         trainer_state_id: str | None = None,
     ) -> Path:
@@ -3691,7 +3701,7 @@ class AdharaNeuralBrain(nn.Module):
         tmp = root / "soul.pt.tmp"
         torch.save(payload, tmp)
         os.replace(tmp, target)
-        if extra_meta is not None:
+        if write_meta_file and extra_meta is not None:
             meta_tmp = root / "meta.json.tmp"
             meta_tmp.write_text(json.dumps(extra_meta, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(meta_tmp, root / "meta.json")

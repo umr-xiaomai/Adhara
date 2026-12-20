@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import heapq
 import json
-import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -25,47 +24,71 @@ from .config import (
     EOS_ID,
     ID_TO_SPECIAL,
     MEM_ID,
-    PAD_ID,
     SEP_ID,
     SPECIAL_TOKENS,
     SYS_ID,
     USER_ID,
 )
 
-# Lightweight Unicode-safe chunk splitter supporting Chinese, English, accented Latin,
-# Cyrillic, Japanese Kana, Korean Hangul, Arabic, numbers, whitespace, and punctuation
-# without any static dictionary.
-# Legacy v1 pre-tokenization splitter (kept bit-identical for Adhara2 / old tokenizer.json compat).
-_CHUNK_RE_V1 = re.compile(
-    r"[^\S\r\n]+|\r?\n"
-    r"|[A-Za-z_\u00c0-\u024f\u0400-\u04ff][A-Za-z0-9_\u00c0-\u024f\u0400-\u04ff']{0,23}"
-    r"|[0-9]{1,8}"
-    r"|[\u4e00-\u9fff]{1,12}"
-    r"|[\u3040-\u30ff]{1,12}"
-    r"|[\uac00-\ud7af]{1,12}"
-    r"|[\u0600-\u06ff]{1,16}"
-    r"|."
-)
-# Modern v2 pre-tokenization splitter:
-# - Single-digit splitting [0-9] for stronger multi-digit arithmetic & math reasoning
-# - Leading-space-attached English/code identifiers to avoid 1.5x-2x sequence inflation
-# - Longer CJK/Kana/Hangul/Arabic runs to prevent arbitrary 12-char boundary breaks
-_CHUNK_RE_V2 = re.compile(
-    r"\r?\n"
-    r"|[0-9]"
-    r"| ?[A-Za-z_\u00c0-\u024f\u0400-\u04ff][A-Za-z_\u00c0-\u024f\u0400-\u04ff']{0,31}"
-    r"|[\u4e00-\u9fff]{1,64}"
-    r"|[\u3040-\u30ff]{1,64}"
-    r"|[\uac00-\ud7af]{1,64}"
-    r"|[\u0600-\u06ff]{1,64}"
-    r"|[^\S\r\n]+"
-    r"|."
-)
-_CHUNK_RE_MAP = {"v1": _CHUNK_RE_V1, "v2": _CHUNK_RE_V2}
-_CHUNK_RE = _CHUNK_RE_V1
-_SPECIAL_PATTERN = re.compile(
-    "(" + "|".join(re.escape(tok) for tok in sorted(SPECIAL_TOKENS, key=len, reverse=True)) + ")"
-)
+# The serialized "regex_version" field is a legacy wire identifier. Both
+# versions now use the same deterministic scanner for training and inference.
+_SPECIALS = tuple(sorted(SPECIAL_TOKENS, key=len, reverse=True))
+
+
+def _pieces(text: str):
+    start = 0
+    i = text.find("<")
+    while i >= 0:
+        token = next((t for t in _SPECIALS if text.startswith(t, i)), None)
+        if token:
+            if start < i:
+                yield text[start:i]
+            yield token
+            start = i + len(token)
+            i = text.find("<", start)
+        else:
+            i = text.find("<", i + 1)
+    if start < len(text):
+        yield text[start:]
+
+
+def _identifier(c: str) -> bool:
+    return ("A" <= c <= "Z" or "a" <= c <= "z" or c == "_"
+            or "\u00c0" <= c <= "\u024f" or "\u0400" <= c <= "\u04ff")
+
+
+def _chunks(text: str, version: str):
+    """Preserve legacy alternation order, chunk limits and ASCII digit handling."""
+    v2 = version == "v2"
+    i, end = 0, len(text)
+    while i < end:
+        start = i
+        c = text[i]
+        i += 1
+        if c == "\r" and i < end and text[i] == "\n":
+            i += 1
+        elif "0" <= c <= "9":
+            if not v2:
+                while i < end and i - start < 8 and "0" <= text[i] <= "9":
+                    i += 1
+        elif _identifier(c) or (v2 and c == " " and i < end and _identifier(text[i])):
+            if c == " ":
+                i += 1
+            limit = min(end, i + (31 if v2 else 23))
+            while i < limit and (_identifier(text[i]) or text[i] == "'" or (not v2 and "0" <= text[i] <= "9")):
+                i += 1
+        elif c.isspace() and c not in "\r\n":
+            while i < end and text[i].isspace() and text[i] not in "\r\n":
+                i += 1
+        else:
+            for lo, hi, cap in ((chr(0x4e00), chr(0x9fff), 12), ("\u3040", "\u30ff", 12),
+                                ("\uac00", "\ud7af", 12), ("\u0600", "\u06ff", 16)):
+                if lo <= c <= hi:
+                    limit = min(end, start + (64 if v2 else cap))
+                    while i < limit and lo <= text[i] <= hi:
+                        i += 1
+                    break
+        yield text[start:i]
 
 
 class ByteBPETokenizer:
@@ -73,10 +96,9 @@ class ByteBPETokenizer:
 
     def __init__(self, merges: Sequence[tuple[int, int]] = (), *, regex_version: str = "v1") -> None:
         rv = str(regex_version or "v1").strip().lower()
-        if rv not in _CHUNK_RE_MAP:
+        if rv not in ("v1", "v2"):
             raise ValueError(f"unsupported tokenizer regex_version={regex_version!r}; expected 'v1' or 'v2'")
         self.regex_version: str = rv
-        self._chunk_re = _CHUNK_RE_MAP[rv]
         self.merges: list[tuple[int, int]] = []
         self._merge_to_id: dict[tuple[int, int], int] = {}
         self._merge_rank: dict[tuple[int, int], int] = {}
@@ -122,15 +144,14 @@ class ByteBPETokenizer:
 
         # Count unique pre-tokenized chunks as byte-ID tuples.
         chunk_freq: Counter[bytes] = Counter()
-        chunk_re = tok._chunk_re
         for text in texts:
             if not text:
                 continue
-            for piece in _SPECIAL_PATTERN.split(text):
+            for piece in _pieces(text):
                 if not piece or piece in SPECIAL_TOKENS:
                     continue
-                for match in chunk_re.finditer(piece):
-                    raw = match.group(0).encode("utf-8")
+                for chunk in _chunks(piece, tok.regex_version):
+                    raw = chunk.encode("utf-8")
                     if len(raw) >= 2:
                         chunk_freq[raw] += 1
 
@@ -281,15 +302,15 @@ class ByteBPETokenizer:
                 out.append(EOS_ID)
             return out
 
-        pieces = _SPECIAL_PATTERN.split(text) if allow_special else [text]
+        pieces = _pieces(text) if allow_special else [text]
         for piece in pieces:
             if not piece:
                 continue
             if allow_special and piece in SPECIAL_TOKENS:
                 out.append(SPECIAL_TOKENS[piece])
                 continue
-            for match in self._chunk_re.finditer(piece):
-                raw = match.group(0).encode("utf-8")
+            for chunk in _chunks(piece, self.regex_version):
+                raw = chunk.encode("utf-8")
                 out.extend(self._encode_bytes_chunk(raw))
 
         if add_eos:
@@ -400,20 +421,12 @@ class ByteBPETokenizer:
         user_text: str,
         *,
         recent_turns: Sequence[tuple[str, str]] | None = None,
-        anchor_turns: Sequence[tuple[str, str]] | None = None,
         autonomous: bool = True,
         start_thinking: bool = False,
         max_history_tokens: int | None = None,
     ) -> list[int]:
-        """Encode current user prompt with adaptive multi-turn working memory + long-range salient anchors.
-
-        Uses the exact same structural tokens as encode_multi_turn:
-            <BOS> <USER> u1 <AI> a1 <SEP> ... <USER> current_u  (model autonomously emits <MEM> or <AI>)
-        When max_history_tokens is set, reserves up to 20% for salient earlier anchor_turns (from the
-        8K-128K short-term stream) and fills the remaining >=80% with newest verbatim recent_turns.
-        Long-term memory still lives inside live VRAM dynamic fast weights across all sessions.
-        """
-        if not recent_turns and not anchor_turns:
+        """Fit the newest supplied context before the unmodified current question."""
+        if not recent_turns or (max_history_tokens is not None and max_history_tokens <= 0):
             return self.encode_chat_turn(
                 user_text,
                 ai_text=None,
@@ -435,53 +448,25 @@ class ByteBPETokenizer:
             t_ids.append(SEP_ID)
             return t_ids
 
-        encoded_recent: list[list[int]] = []
-        recent_keys: set[tuple[str, str]] = set()
-        for prev_u, prev_a in recent_turns or ():
-            t_ids = _encode_pair(prev_u, prev_a)
-            if t_ids is not None:
-                encoded_recent.append(t_ids)
-                recent_keys.add((prev_u.strip(), prev_a.strip()))
-
-        encoded_anchors: list[list[int]] = []
-        for anc_u, anc_a in anchor_turns or ():
-            key = (anc_u.strip(), anc_a.strip())
-            if key in recent_keys:
+        encoded_turns = []
+        used = 0
+        for prev_u, prev_a in reversed(recent_turns):
+            turn = _encode_pair(prev_u, prev_a)
+            if turn is None:
                 continue
-            t_ids = _encode_pair(anc_u, anc_a)
-            if t_ids is not None:
-                encoded_anchors.append(t_ids)
-
-        if max_history_tokens is not None and max_history_tokens > 0:
-            anchor_budget = int(max_history_tokens * 0.20) if encoded_anchors else 0
-            kept_anchors: list[list[int]] = []
-            used_anchors = 0
-            for t_ids in encoded_anchors:
-                if used_anchors + len(t_ids) > anchor_budget:
-                    break
-                kept_anchors.append(t_ids)
-                used_anchors += len(t_ids)
-
-            recent_budget = max(1, max_history_tokens - used_anchors)
-            kept_recent: list[list[int]] = []
-            used_recent = 0
-            for t_ids in reversed(encoded_recent):
-                if kept_recent and used_recent + len(t_ids) > recent_budget:
-                    break
-                if not kept_recent and len(t_ids) > recent_budget:
-                    # Keep the most recent turn even if slightly long by trimming AI tail gently
-                    kept_recent.append(t_ids[: max(2, recent_budget - 1)] + [SEP_ID])
-                    break
-                kept_recent.append(t_ids)
-                used_recent += len(t_ids)
-            kept_recent.reverse()
-            encoded_turns = kept_anchors + kept_recent
-        else:
-            encoded_turns = encoded_anchors + encoded_recent
-
+            if max_history_tokens is not None and used + len(turn) > max_history_tokens:
+                if not encoded_turns and max_history_tokens >= 5:
+                    # Keep both roles for the most recent turn, even under a tight budget.
+                    ai = turn.index(AI_ID)
+                    free = max_history_tokens - 3
+                    user_tokens = min(ai - 1, max(free // 2, free - (len(turn) - ai - 2)))
+                    encoded_turns.append(turn[:1 + user_tokens] + turn[ai:ai + 1 + free - user_tokens] + [SEP_ID])
+                break
+            encoded_turns.append(turn)
+            used += len(turn)
         ids: list[int] = [BOS_ID]
-        for t_ids in encoded_turns:
-            ids.extend(t_ids)
+        for turn in reversed(encoded_turns):
+            ids.extend(turn)
         ids.append(USER_ID)
         ids.extend(self.encode(user_text, allow_special=False))
         if autonomous:

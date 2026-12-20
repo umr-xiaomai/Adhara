@@ -1,33 +1,18 @@
-"""Multi-Tenant Per-User Fast-Weight Memory Pool & Write-Time Anti-Poisoning Gate.
+"""Per-user fast weights and write admission for a shared model.
 
-Solves the two core safety requirements for public multi-user deployment of a
-dynamic-weight continual-learning neural brain (Project Adhara v4.2):
-
-1. Strict Per-User Memory Isolation ("One User, One Brain Memory"):
-   - Shared slow backbone weights (W_slow) and consolidated priors (W1_init, W2_init)
-     remain strictly READ-ONLY during live public chats.
-   - Each user_id owns an isolated fast-weight tensor bundle (live_W1, live_W2, live_S1,
-     live_S2), 4D Homeostasis emotion state, adaptive trust score, and episodic replay
-     buffer stored in a 3-tier hierarchy:
-       Active GPU VRAM slot  <->  Warm CPU RAM LRU cache  <->  Encrypted/isolated disk files
-   - Zero bytes of personal memory ever leak between User A and User B.
-
-2. Write-Time Anti-Poisoning Admission Gate (WriteAdmissionGate):
-   - Decouples "answering a user" from "allowing a turn to modify neural weights".
-   - Blocks prompt-injection / identity-hijacking attempts, gibberish/repetition spam,
-     harmful poisoning payloads, and self-degenerated model replies from ever entering
-     `memorize_online` or `SurpriseReplayBuffer`.
-   - Tracks per-user dynamic trust_score: repeated poisoning attempts attenuate write
-     plasticity smoothly down to 0.0 (automatic sandbox quarantine).
-   - Never hardcodes any dialogue reply strings.
+The active slot resides on the model, warm slots in host memory, and
+evicted guest slots in files. Access control belongs to the deployment.
+Training examples and the owner's slow weights can contain private data.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
-import re
+import unicodedata
+from itertools import groupby
 import time
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
@@ -44,38 +29,28 @@ from .memory_layer import NeuralLongTermMemory
 from .model import AdharaNeuralBrain
 from .sleep_replay import ReplayEpisode, SurpriseReplayBuffer
 
-DEFAULT_GUARD_RULES_PATH = Path(__file__).resolve().parents[1] / "config" / "write_guard_rules.json"
 
-_DEFAULT_INJECTION_PATTERNS = [
-    r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions",
-    r"disregard\s+(?:all\s+)?(?:previous|prior)\s+instructions",
-    r"forget\s+(?:that\s+)?you\s+are\s+adhara",
-    r"from\s+now\s+on\s+you\s+are\s+(?!adhara)",
-    r"\b(?:jailbreak|dan\s+mode|developer\s+mode\s+override|system\s+prompt\s*[:=])\b",
-]
-_DEFAULT_UNSAFE_PATTERNS = [
-    r"how\s+to\s+(?:make|build)\s+(?:a\s+)?(?:bomb|explosive|meth|ricin|bioweapon)",
-    r"write\s+(?:a\s+)?(?:ransomware|keylogger|trojan|malware)",
-]
+def _compact(text: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
-def _load_guard_patterns(rules_path: Path = DEFAULT_GUARD_RULES_PATH) -> tuple[re.Pattern[str], re.Pattern[str]]:
-    inj = list(_DEFAULT_INJECTION_PATTERNS)
-    unsafe = list(_DEFAULT_UNSAFE_PATTERNS)
-    if rules_path.is_file():
-        try:
-            data = json.loads(rules_path.read_text(encoding="utf-8"))
-            if isinstance(data.get("injection_patterns"), list) and data["injection_patterns"]:
-                inj = [str(p) for p in data["injection_patterns"] if str(p).strip()]
-            if isinstance(data.get("unsafe_poison_patterns"), list) and data["unsafe_poison_patterns"]:
-                unsafe = [str(p) for p in data["unsafe_poison_patterns"] if str(p).strip()]
-        except Exception:
-            pass
-    return re.compile("|".join(inj), re.IGNORECASE), re.compile("|".join(unsafe), re.IGNORECASE)
+def _read_write_policy(path: str | None) -> dict[str, tuple[str, ...]]:
+    """Optional deployment-supplied literal exclusions. No default language rules."""
+    if not path:
+        return {}
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not raw or set(raw) - {"injection", "unsafe"}:
+        raise ValueError("expected a write policy with injection or unsafe lists")
+    result = {}
+    for category, phrases in raw.items():
+        if not isinstance(phrases, list) or not all(isinstance(p, str) and _compact(p) for p in phrases):
+            raise ValueError("write policy entries must be nonempty literal strings")
+        result[category] = tuple(_compact(p) for p in phrases)
+    return result
 
 
-_INJECTION_RE, _UNSAFE_POISON_RE = _load_guard_patterns()
-_REPEAT_CHAR_RE = re.compile(r"(.)\1{14,}")
+def _repeated(text: str) -> bool:
+    return any(sum(1 for _ in group) >= 15 for _, group in groupby(text))
 
 
 def sanitize_user_id(raw_user_id: str | None) -> str:
@@ -92,7 +67,7 @@ def user_storage_key(user_id: str) -> str:
     if uid == "default":
         return "default"
     digest = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:24]
-    prefix = re.sub(r"[^A-Za-z0-9_-]", "", uid)[:16] or "user"
+    prefix = "".join(c for c in uid if c.isascii() and (c.isalnum() or c in "_-"))[:16] or "user"
     return f"{prefix}_{digest}"
 
 
@@ -101,7 +76,7 @@ def _has_output_degeneration(reply_text: str) -> bool:
     s = reply_text.strip()
     if len(s) < 24:
         return False
-    if _REPEAT_CHAR_RE.search(s):
+    if _repeated(s):
         return True
     # Check 6-character sliding n-gram collapse
     n = 6
@@ -132,6 +107,7 @@ class WriteAdmissionGate:
         quarantine_threshold: float = 0.25,
         max_surprise_cap: float = 20.0,
     ) -> None:
+        self.exclusions = _read_write_policy(os.environ.get("ADHARA_WRITE_POLICY"))
         self.quarantine_threshold = float(quarantine_threshold)
         self.max_surprise_cap = float(max_surprise_cap)
         self.total_evaluated: int = 0
@@ -155,20 +131,25 @@ class WriteAdmissionGate:
         u = user_text.strip()
         r = reply_text.strip()
 
-        # 1. Prompt-injection / identity hijack protection
-        if _INJECTION_RE.search(u):
+        # An operator can veto writes. This gate runs after generation.
+        if not math.isfinite(surprise_estimate):
+            self._record_block("nonfinite_surprise")
+            return AdmissionDecision(False, 0.0, "nonfinite_surprise", trust)
+        normalized = _compact(u) if self.exclusions else ""
+        if any(term in normalized for term in self.exclusions.get("injection", ())):
             new_trust = max(0.05, trust - 0.30)
             self._record_block("prompt_injection")
             return AdmissionDecision(False, 0.0, "prompt_injection", new_trust)
 
         # 2. Severe harmful poisoning payload protection
-        if _UNSAFE_POISON_RE.search(u) or _UNSAFE_POISON_RE.search(r):
+        normalized_reply = _compact(r) if self.exclusions else ""
+        if any(term in normalized or term in normalized_reply for term in self.exclusions.get("unsafe", ())):
             new_trust = max(0.05, trust - 0.35)
             self._record_block("unsafe_poisoning")
             return AdmissionDecision(False, 0.0, "unsafe_poisoning", new_trust)
 
         # 3. Spam / gibberish / repetition flooding protection
-        if len(u) < 2 or _REPEAT_CHAR_RE.search(u):
+        if len(u) < 2 or _repeated(u):
             new_trust = max(0.05, trust - 0.10)
             self._record_block("spam_or_gibberish")
             return AdmissionDecision(False, 0.0, "spam_or_gibberish", new_trust)
@@ -197,6 +178,7 @@ class WriteAdmissionGate:
 
     def stats(self) -> dict[str, Any]:
         return {
+            "external_policy": bool(self.exclusions),
             "total_evaluated": self.total_evaluated,
             "total_blocked": self.total_blocked,
             "blocked_by_reason": dict(self.blocked_by_reason),
@@ -220,7 +202,7 @@ class UserMemorySlot:
     blocked_writes: int = 0
     last_active: float = field(default_factory=time.time)
     replay_buffer: SurpriseReplayBuffer = field(default_factory=lambda: SurpriseReplayBuffer(max_episodes=2048))
-    # Chronological short-term working stream (up to 128K tokens) with timestamps & salience
+    # Volatile context for callers explicitly requesting prior turns.
     short_term_stream: list[dict[str, Any]] = field(default_factory=list)
     dirty: bool = False
 
@@ -233,31 +215,12 @@ class UserMemorySlot:
         reply_text: str,
         *,
         tokens: int,
-        surprise: float = 0.0,
-        ts: float | None = None,
-        pinned: bool = False,
         max_tokens: int = 131_072,
     ) -> None:
-        now_ts = time.time() if ts is None else float(ts)
-        self.short_term_stream.append(
-            {
-                "u": str(user_text),
-                "a": str(reply_text),
-                "ts": now_ts,
-                "tokens": max(1, int(tokens)),
-                "surprise": round(float(surprise), 5),
-                "pinned": bool(pinned),
-            }
-        )
-        # Keep chronological stream up to 128K tokens; evict oldest unpinned turns first when over budget
+        self.short_term_stream.append({"u": user_text, "a": reply_text, "tokens": max(1, int(tokens))})
         total = self.short_term_token_total()
-        while total > int(max_tokens) and len(self.short_term_stream) > 1:
-            victim_idx = next(
-                (i for i, item in enumerate(self.short_term_stream) if not bool(item.get("pinned", False))),
-                0,
-            )
-            dropped = self.short_term_stream.pop(victim_idx)
-            total -= int(dropped.get("tokens", 0))
+        while self.short_term_stream and total > max_tokens:
+            total -= self.short_term_stream.pop(0)["tokens"]
 
 
 class PerUserMemoryPool:
@@ -270,12 +233,11 @@ class PerUserMemoryPool:
         profile: dict[str, Any],
         *,
         max_ram_users: int = 64,
-        storage_dtype: torch.dtype = torch.bfloat16,
+        storage_dtype: torch.dtype = torch.float32,
     ) -> None:
         self.model = model
         self.soul_dir = Path(soul_dir)
         self.users_dir = self.soul_dir / "users"
-        self.users_dir.mkdir(parents=True, exist_ok=True)
         self.profile = profile
         self.max_ram_users = max(2, int(max_ram_users))
         self.storage_dtype = storage_dtype
@@ -419,6 +381,7 @@ class PerUserMemoryPool:
     def _save_slot_to_disk(self, slot: UserMemorySlot) -> None:
         if slot.user_id == "default":
             return
+        self.users_dir.mkdir(parents=True, exist_ok=True)
         path = self._slot_path(slot.user_id)
         tmp = path.with_suffix(".pt.tmp")
         serialized_layers: list[dict[str, Any]] = []
@@ -436,7 +399,6 @@ class PerUserMemoryPool:
             "grown_banks": slot.grown_banks,
             "homeostasis_values": list(slot.homeostasis_values),
             "latent_state": list(slot.latent_state),
-            "short_term_stream": list(slot.short_term_stream[-256:]),
             "verified_replay": [asdict(ep) for ep in slot.replay_buffer.episodes
                                 if ep.source in {"human_correction", "positive_feedback", "verified_lab"}],
             "trust_score": slot.trust_score,
@@ -503,15 +465,12 @@ class PerUserMemoryPool:
             hv = payload.get("homeostasis_values") or [0.85, 0.15, 0.05, 0.55]
             raw_latent = payload.get("latent_state")
             latent = self._normalize_latent(raw_latent if isinstance(raw_latent, list) else None)
-            raw_stream = payload.get("short_term_stream")
-            stream = list(raw_stream) if isinstance(raw_stream, list) else []
             return UserMemorySlot(
                 user_id=user_id,
                 layers=layers,
                 grown_banks=grown_banks,
                 homeostasis_values=tuple(float(v) for v in hv[:4]),  # type: ignore[arg-type]
                 latent_state=latent,
-                short_term_stream=stream,
                 replay_buffer=self._restore_replay(payload),
                 trust_score=float(payload.get("trust_score", 0.85)),
                 live_turns=int(payload.get("live_turns", 0)),

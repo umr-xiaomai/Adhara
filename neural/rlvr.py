@@ -24,7 +24,6 @@ import math
 import operator
 import os
 import random
-import re
 import secrets
 import subprocess
 import sys
@@ -104,8 +103,7 @@ def safe_eval_arithmetic(expr: str) -> float:
     return val
 
 
-_NUM_PATTERN = re.compile(r"[-+]?\d+(?:\.\d+)?")
-_EQ_PATTERN = re.compile(r"([-+]?\d+(?:\.\d+)?(?:\s*[+\-*/%]\s*[-+]?\d+(?:\.\d+)?)+)\s*=\s*([-+]?\d+(?:\.\d+)?)")
+from .numerics import equations, numbers
 
 
 class ExactMathVerifier:
@@ -123,10 +121,10 @@ class ExactMathVerifier:
         for marker in ("####", "Answer:", "ANSWER:", "="):
             if marker in raw:
                 tail = raw.rsplit(marker, 1)[-1]
-                nums = _NUM_PATTERN.findall(tail)
+                nums = numbers(tail)
                 if nums:
                     return float(nums[0])
-        nums = _NUM_PATTERN.findall(raw)
+        nums = numbers(raw)
         return float(nums[-1]) if nums else None
 
     def verify(self, response: str, meta: dict[str, Any]) -> VerificationResult:
@@ -144,11 +142,11 @@ class ExactMathVerifier:
         # Optional anti-hacking partial credit for valid non-trivial intermediate steps tied to problem operands
         if self.partial_step_reward > 0.0:
             expr_raw = str(meta.get("expression") or "")
-            problem_nums = {round(float(x), 6) for x in _NUM_PATTERN.findall(expr_raw)} if expr_raw else set()
+            problem_nums = {round(float(x), 6) for x in numbers(expr_raw)} if expr_raw else set()
             valid_eqs = 0
-            for lhs, rhs in _EQ_PATTERN.findall(str(response or "")):
+            for lhs, rhs in equations(str(response or "")):
                 try:
-                    lhs_nums = {round(float(x), 6) for x in _NUM_PATTERN.findall(lhs)}
+                    lhs_nums = {round(float(x), 6) for x in numbers(lhs)}
                     if problem_nums:
                         if lhs_nums.isdisjoint(problem_nums):
                             continue
@@ -177,7 +175,6 @@ class SymbolicRuleVerifier:
         return self.oracle(response, meta)
 
 
-_CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _SENSITIVE_ENV_FRAGMENTS = ("TOKEN", "KEY", "SECRET", "PASS", "AUTH", "CREDENTIAL", "HF_", "OPENAI", "ANTHROPIC")
 
 
@@ -220,7 +217,7 @@ def _run_sandboxed_python(
 
 
 class ExactStringVerifier:
-    """Objective verifier for exact, normalized, multi-answer, or regex-matched reasoning tasks."""
+    """Objective verifier for exact, normalized or multi-answer reasoning tasks."""
 
     def __init__(self, *, case_sensitive: bool = False) -> None:
         self.case_sensitive = bool(case_sensitive)
@@ -234,29 +231,19 @@ class ExactStringVerifier:
         return raw
 
     def _norm(self, text: str) -> str:
-        s = re.sub(r"\s+", " ", str(text or "").strip())
+        s = " ".join(str(text or "").split())
         return s if self.case_sensitive else s.lower()
 
     def verify(self, response: str, meta: dict[str, Any]) -> VerificationResult:
         tail = self._extract_answer_tail(response)
-        pattern = meta.get("pattern")
-        if pattern:
-            flags = 0 if self.case_sensitive else re.IGNORECASE
-            matched = (
-                re.search(str(pattern), tail, flags=flags) is not None
-                or re.search(str(pattern), str(response or ""), flags=flags) is not None
-            )
-            return VerificationResult(
-                passed=matched,
-                reward=1.0 if matched else 0.0,
-                detail="regex_match" if matched else "regex_mismatch",
-            )
+        if "pattern" in meta:
+            raise ValueError("pattern-based grading is unsupported, supply exact answers")
 
         expected = meta.get("expected")
         if expected is None:
             expected = meta.get("answers")
         if expected is None:
-            raise ValueError("ExactStringVerifier requires 'expected', 'answers', or 'pattern' in task meta")
+            raise ValueError("ExactStringVerifier requires 'expected' or 'answers' in task meta")
         targets = [expected] if isinstance(expected, str) else [str(x) for x in expected]
         norm_tail = self._norm(tail)
         norm_full = self._norm(response)
@@ -364,8 +351,13 @@ class PythonUnitTestVerifier:
     @staticmethod
     def extract_code(response: str) -> str:
         raw = str(response or "")
-        m = _CODE_BLOCK_RE.search(raw)
-        return m.group(1).strip() if m else raw.strip()
+        _, opening, tail = raw.partition("```")
+        code, closing, _ = tail.partition("```")
+        if not opening or not closing:
+            return raw.strip()
+        if code[:6].lower() == "python":
+            code = code[6:]
+        return code.strip()
 
     def verify(self, response: str, meta: dict[str, Any]) -> VerificationResult:
         tests: Sequence[str] = meta.get("tests") or ()
@@ -1684,7 +1676,6 @@ class InteractiveToolEnv(Protocol):
         ...
 
 
-_CALC_CMD_RE = re.compile(r"CALC:\s*([^\n;]+)", re.IGNORECASE)
 
 
 class MathScratchpadToolEnv:
@@ -1696,9 +1687,9 @@ class MathScratchpadToolEnv:
     def step(self, action_text: str, meta: dict[str, Any], turn: int) -> ToolStepObservation:
         _ = turn
         raw = str(action_text or "").strip()
-        m_calc = _CALC_CMD_RE.search(raw)
-        if m_calc and "####" not in raw:
-            expr = m_calc.group(1).strip()
+        pos = raw.upper().find("CALC:")
+        if pos >= 0 and "####" not in raw:
+            expr = raw[pos + 5:].partition("\n")[0].partition(";")[0].strip()
             try:
                 val = safe_eval_arithmetic(expr)
                 val_str = str(int(val)) if abs(val - round(val)) < 1e-9 else f"{val:.4f}"
@@ -1706,14 +1697,14 @@ class MathScratchpadToolEnv:
                     done=False,
                     passed=False,
                     reward=0.1,
-                    observation=f"\n[OBS] CALC({expr}) = {val_str}. Continue to final #### answer.\n",
+                    observation=f"\n[OBS] CALC({expr}) = {val_str}.\n",
                 )
             except Exception as exc:
                 return ToolStepObservation(
                     done=False,
                     passed=False,
                     reward=0.0,
-                    observation=f"\n[OBS] CALC error ({exc}). Fix expression and retry.\n",
+                    observation=f"\n[OBS] CALC error ({exc}).\n",
                 )
 
         res = self.verifier.verify(raw, meta)
@@ -1723,7 +1714,7 @@ class MathScratchpadToolEnv:
             done=False,
             passed=False,
             reward=float(res.reward),
-            observation=f"\n[OBS] VERIFY_FAIL ({res.detail}). Re-check arithmetic and retry.\n",
+            observation=f"\n[OBS] VERIFY_FAIL ({res.detail}).\n",
         )
 
 
@@ -1741,7 +1732,7 @@ class PythonREPLToolEnv:
         code = PythonUnitTestVerifier.extract_code(action_text)
         if not code:
             return ToolStepObservation(
-                done=False, passed=False, reward=0.0, observation="\n[OBS] Empty code. Write Python solution.\n"
+                done=False, passed=False, reward=0.0, observation="\n[OBS] EMPTY_CODE\n"
             )
 
         res = _run_python_tests_tamperproof(code, tests, timeout_s=self.timeout_s)
@@ -1750,7 +1741,7 @@ class PythonREPLToolEnv:
                 done=False,
                 passed=False,
                 reward=0.0,
-                observation="\n[OBS] TimeoutExpired: infinite loop or slow code. Optimize and retry.\n",
+                observation="\n[OBS] TimeoutExpired\n",
             )
         if res["code_err"] or not res["ok"]:
             msg = str(res["code_err"] or "syntax_or_runtime_error")[:200]
@@ -1758,7 +1749,7 @@ class PythonREPLToolEnv:
                 done=False,
                 passed=False,
                 reward=0.0,
-                observation=f"\n[OBS] RuntimeError: {msg}. Fix the code and retry.\n",
+                observation=f"\n[OBS] RuntimeError: {msg}.\n",
             )
 
         passed_n, total_n = int(res["passed"]), int(res["total"])
@@ -1775,7 +1766,7 @@ class PythonREPLToolEnv:
             done=False,
             passed=False,
             reward=rew,
-            observation=f"\n[OBS] Failed ({passed_n}/{total_n}): {err_summary}. Fix and retry.\n",
+            observation=f"\n[OBS] Failed ({passed_n}/{total_n}): {err_summary}.\n",
         )
 
 
@@ -2049,7 +2040,7 @@ class AdaptiveCurriculumProposer:
         a, b = self.rng.randint(2, 29), self.rng.randint(2, 19)
         op = operation or self.rng.choice(["+", "-", "*"])
         expr = f"{a} {op} {b}"
-        prompt = f"Solve: {expr} = #### "
+        prompt = f"{expr} = "
         return RLVRTask(
             prompt_ids=encode_fn(prompt),
             verifier=self._math_verifier,
@@ -2065,7 +2056,7 @@ class AdaptiveCurriculumProposer:
         if lvl == 2:
             a, b, c = self.rng.randint(2, 15), self.rng.randint(2, 12), self.rng.randint(1, 25)
             expr = f"({a} * {b}) + {c}" if self.rng.random() < 0.5 else f"({a} + {b}) * {c}"
-            prompt = f"Compute step by step: {expr}. Final: #### "
+            prompt = f"{expr} = "
             return RLVRTask(
                 prompt_ids=encode_fn(prompt),
                 verifier=self._math_verifier,
@@ -2076,7 +2067,7 @@ class AdaptiveCurriculumProposer:
             a, b, c = self.rng.randint(3, 18), self.rng.randint(2, 11), self.rng.randint(1, 15)
             d = self.rng.randint(3, 11)
             expr = f"(({a} * {b}) - {c}) % {d}"
-            prompt = f"Evaluate modular arithmetic: {expr}. Final: #### "
+            prompt = f"{expr} = "
             return RLVRTask(
                 prompt_ids=encode_fn(prompt),
                 verifier=self._math_verifier,
@@ -2088,7 +2079,7 @@ class AdaptiveCurriculumProposer:
             c, d = self.rng.randint(2, 7), self.rng.randint(1, 15)
             x_val = a + b
             y_val = x_val * c - d
-            prompt = f"Given x = {a} + {b}, y = x * {c} - {d}. Find y. Final: #### "
+            prompt = f"x = {a} + {b}, y = x * {c} - {d}, y = "
             return RLVRTask(
                 prompt_ids=encode_fn(prompt),
                 verifier=self._math_verifier,
@@ -2098,24 +2089,12 @@ class AdaptiveCurriculumProposer:
         # Level 5: verifiable Python function synthesis with multi-assert unit tests
         k = self.rng.randint(2, 6)
         b_off = self.rng.randint(1, 9)
-        templates = [
-            (
-                f"Write Python `def f(x):` returning {k}*x + {b_off}.\n```python\n",
-                [f"assert f(0) == {b_off}", f"assert f(3) == {k * 3 + b_off}", f"assert f(-2) == {k * (-2) + b_off}"],
-            ),
-            (
-                f"Write Python `def f(a, b):` returning a*a + {k}*b.\n```python\n",
-                [f"assert f(2, 3) == {4 + 3 * k}", f"assert f(0, 5) == {5 * k}", f"assert f(-3, 1) == {9 + k}"],
-            ),
-            (
-                f"Write Python `def f(xs):` returning sum of elements > {k}.\n```python\n",
-                [
-                    f"assert f([1, {k}, {k + 2}, {k + 5}]) == {2 * k + 7}",
-                    f"assert f([0, -1]) == 0",
-                ],
-            ),
-        ]
-        prompt, tests = self.rng.choice(templates)
+        # Generate input/output constraints, reserving other inputs for grading.
+        def y(x):
+            return k * x + b_off
+        examples = [(x, y(x)) for x in (1, 2, 4)]
+        prompt = "def f(x): " + str(examples)
+        tests = [f"assert f({x}) == {y(x)}" for x in (0, 3, -2)]
         return RLVRTask(
             prompt_ids=encode_fn(prompt),
             verifier=self._py_verifier,
@@ -2150,7 +2129,7 @@ class VerifierToolEnv:
             done=False,
             passed=False,
             reward=float(res.reward),
-            observation=f"\n[OBS] VERIFY_FAIL ({res.detail}). Re-examine reasoning and retry.\n",
+            observation=f"\n[OBS] VERIFY_FAIL ({res.detail}).\n",
         )
 
 
@@ -2175,14 +2154,13 @@ class RLVRTaskDataset:
     """Open-ended verifiable RLVR task dataset loaded from JSONL files or directories.
 
     Breaks the 5-level synthetic template ceiling by supporting arbitrary math, competition
-    algebra, unit-tested Python engineering, exact-string, and regex verifiable tasks with
+    algebra, unit-tested Python engineering, exact-string verifiable tasks with
     DDP rank sharding and optional level filtering.
 
     Supported JSONL record schema:
       - {"prompt": "...", "type": "math", "answer": 42}  (or "expression": "(7*8)-14")
       - {"prompt": "...", "type": "python_tests", "tests": ["assert f(2)==4", ...]}
       - {"prompt": "...", "type": "exact", "expected": "B"}  (or "answers": ["B", "(B)"])
-      - {"prompt": "...", "type": "regex", "pattern": "\\\\b42\\\\b"}
       Optional keys: "level" (int >= 1), "mode" ("single"|"agentic"), "id" (str)
     """
 
@@ -2227,13 +2205,13 @@ class RLVRTaskDataset:
     def _build_task(self, rec: dict[str, Any], encode_fn: Callable[[str], list[int]]) -> RLVRTask:
         prompt = str(rec["prompt"])
         raw_type = str(rec.get("type", "")).strip().lower()
+        if "pattern" in rec:
+            raise ValueError("pattern-based grading is unsupported, supply exact answers")
         if not raw_type:
             if "tests" in rec:
                 raw_type = "python_tests"
             elif "answer" in rec or "expression" in rec:
                 raw_type = "math"
-            elif "pattern" in rec:
-                raw_type = "regex"
             else:
                 raw_type = "exact"
 
@@ -2254,15 +2232,13 @@ class RLVRTaskDataset:
         elif raw_type == "python_tests":
             meta["tests"] = [str(t) for t in (rec.get("tests") or ())]
             verifier = self._py_verifier
-        elif raw_type in ("exact", "regex"):
+        elif raw_type == "exact":
             if "expected" in rec:
                 meta["expected"] = rec["expected"]
             elif "answer" in rec and rec["answer"] is not None:
                 meta["expected"] = str(rec["answer"])
             if "answers" in rec:
                 meta["answers"] = rec["answers"]
-            if "pattern" in rec:
-                meta["pattern"] = str(rec["pattern"])
             verifier = self._str_verifier
         else:
             raise ValueError(f"unsupported RLVR task type {raw_type!r}")

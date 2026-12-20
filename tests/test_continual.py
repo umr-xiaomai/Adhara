@@ -20,7 +20,7 @@ def test_owner_chat_trains_and_restores_experts_without_training_on_own_reply(tm
     assert len(session.replay_buffer) == 0
     assert model.parameter_summary()["micro_experts_total"] == 0
     text = "The signal from our garden sensor is violet at noon."
-    response = session.chat(text, max_new_tokens=2, think=False, evidence_mode="off")
+    response = session.chat(text, max_new_tokens=2, think=False, use_history=False)
     report = response["auto_sleep"]
     assert report["accepted"] and report["added_params"] > 0, report
     assert report["after"]["new_loss"] < report["before"]["new_loss"]
@@ -109,7 +109,7 @@ def test_teaching_can_grow_again_across_reload_without_chat_or_guest_credit(tmp_
 def test_correct_answer_only_changes_selected_weights_and_survives_reload(tmp_path, experts_only):
     torch.manual_seed(12)
     s = _owner(tmp_path, online_experts_only=experts_only)
-    s.chat("Earlier unrelated message", max_new_tokens=1, think=False, evidence_mode="off")
+    s.chat("Earlier unrelated message", max_new_tokens=1, think=False, use_history=False)
     unrelated = s.replay_buffer.episodes[-1]
     before = {name: p.detach().clone() for name, p in s.model.named_parameters()}
     flags = {name: p.requires_grad for name, p in s.model.named_parameters()}
@@ -164,7 +164,7 @@ def test_small_step_crossing_original_baseline_rolls_back_weights_growth_and_rep
     s = _owner(tmp_path)
     baseline = dict(s.meta["probe_baselines"])
     for msg in ("Travel by rail.", "Some new notes."):
-        s.chat(msg, max_new_tokens=1, think=False, evidence_mode="off")
+        s.chat(msg, max_new_tokens=1, think=False, use_history=False)
     params = {k: p.detach().clone() for k, p in s.model.named_parameters()}
     s.model.blocks[-1].ffn.w2.weight.grad = torch.ones_like(s.model.blocks[-1].ffn.w2.weight)
     report = _teach(s, "def plus(x, y):", "return x + y")["auto_sleep"]

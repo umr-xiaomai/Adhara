@@ -177,8 +177,9 @@ def test_evaluate_preserves_caller_model(tiny_model, monkeypatch, fail):
             raise RuntimeError("injected write error")
 
         monkeypatch.setattr(AdharaNeuralBrain, "memorize_online", interrupt_write)
-        with pytest.raises(RuntimeError, match="injected write error"):
+        with pytest.raises(RuntimeError) as caught:
             evaluate_recall(tiny_model, ByteBPETokenizer(), pairs=1, generate=False)
+        assert "injected write error" in str(caught.value)
     else:
         evaluate_recall(tiny_model, ByteBPETokenizer(), pairs=1, generate=False)
 

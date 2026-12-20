@@ -29,10 +29,13 @@ jobs:
 
       - name: Verify Unix LF line endings on shell scripts
         run: |
-          if find scripts deploy -type f -name '*.sh' -exec grep -Hn $'\r' {} + | grep .; then
-            echo "ERROR: CRLF line endings detected in shell scripts!"
-            exit 1
-          fi
+          python - <<'PY'
+          from pathlib import Path
+          for folder in ("scripts", "deploy"):
+              for path in Path(folder).rglob("*.sh"):
+                  if b"\r" in path.read_bytes():
+                      raise SystemExit(f"CRLF in {path}")
+          PY
 
       - name: Install CPU PyTorch and test dependencies
         run: |

@@ -10,7 +10,6 @@ Reads standard open-source AI training datasets directly without external wrappe
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,8 +18,19 @@ from typing import Any
 from .config import BOS_ID, EOS_ID
 from .tokenizer import ByteBPETokenizer
 
-_QA_LINE_Q = re.compile(r"^\s*(?:Q|问|用户|User|Human)\s*[:：]\s*(.+)$", re.IGNORECASE)
-_QA_LINE_A = re.compile(r"^\s*(?:A|答|助手|AI|Assistant|GPT|弧矢七)\s*[:：]\s*(.+)$", re.IGNORECASE)
+def _dialogue_lines(text: str):
+    role = None
+    lines = []
+    for line in text.splitlines():
+        head, sep, body = line.partition(":")
+        if sep and head in {"Human", "Assistant"}:
+            if role:
+                yield role, "\n".join(lines).strip()
+            role, lines = head.lower(), [body]
+        else:
+            lines.append(line)
+    if role:
+        yield role, "\n".join(lines).strip()
 
 
 @dataclass(slots=True)
@@ -113,19 +123,13 @@ def normalize_record(item: Mapping[str, Any]) -> list[CorpusSample]:
         # Handle Belle-style multi-turn strings embedded in "instruction": "Human: ...\nAssistant: ...\nHuman: ..."
         if inst.startswith("Human:") and "\nAssistant:" in inst and a:
             turns = []
-            segments = re.split(r"\n?(Human|Assistant):\s*", inst)
-            # segments -> ['', 'Human', u1, 'Assistant', a1, 'Human', u2, ...]
             pending_u = None
-            idx = 1
-            while idx + 1 < len(segments):
-                role = segments[idx].strip().lower()
-                val = segments[idx + 1].strip()
+            for role, val in _dialogue_lines(inst):
                 if role == "human" and val:
                     pending_u = val
                 elif role == "assistant" and val and pending_u is not None:
                     turns.append((pending_u, val))
                     pending_u = None
-                idx += 2
             if pending_u is not None:
                 turns.append((pending_u, a))
             if turns:
@@ -205,14 +209,15 @@ def parse_raw_text(raw_text: str) -> list[CorpusSample]:
                     continue
             except ValueError:
                 pass
-        mq = _QA_LINE_Q.match(s)
-        if mq:
+        pos = next((i for i, ch in enumerate(s) if ch in ":："), len(s))
+        head, sep, body = s[:pos], s[pos:pos + 1], s[pos + 1:]
+        role = head.strip().casefold() if sep and body.strip() else ""
+        if role in {"q", "\u95ee", "\u7528\u6237", "user", "human"}:
             _flush_para()
-            pending_q = mq.group(1).strip()
+            pending_q = body.strip()
             continue
-        ma = _QA_LINE_A.match(s)
-        if ma and pending_q is not None:
-            ans = ma.group(1).strip()
+        if role in {"a", "\u7b54", "\u52a9\u624b", "ai", "assistant", "gpt"} and pending_q is not None:
+            ans = body.strip()
             if ans:
                 samples.append(CorpusSample(kind="turns", turns=[(pending_q, ans)]))
             pending_q = None

@@ -82,5 +82,6 @@ def test_resume_matches_uninterrupted_and_rejects_mixed_checkpoints(tmp_path):
     payload = torch.load(state, weights_only=True)
     payload["absolute_step"] = 2
     torch.save(payload, state)
-    with pytest.raises(ValueError, match="absolute_step"):
+    with pytest.raises(ValueError) as caught:
         train_from_scratch(soul_dir=split, steps=1, **opts)
+    assert "absolute_step" in str(caught.value)

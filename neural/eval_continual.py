@@ -93,9 +93,14 @@ def chat_trial(source: Path | None, *, seed: int, device: str = "cpu") -> dict:
 
         report = {"seed": seed, "random_init": source is None, "baseline": score()}
         # Operands outside the generator's range. No answers or explicit feedback.
+        report["chat_writes"] = []
         for op in ("+", "-", "*"):
-            session.chat(f"How much is 47 {op} 31?", max_new_tokens=8, temperature=0.0,
-                         think=False, evidence_mode="off")
+            chat = session.chat(f"47 {op} 31", max_new_tokens=8, temperature=0.0,
+                                think=False, use_history=False)
+            report["chat_writes"].append({
+                "allowed": chat["security"]["write_allowed"], "reason": chat["security"]["write_reason"],
+                "weight_delta": chat["memory"]["weight_delta"],
+            })
         report["chat_only"] = score()
         report["updates"] = []
         for _ in range(3):

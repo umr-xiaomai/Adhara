@@ -23,11 +23,11 @@ from .sleep_replay import PreferenceReplayPair, ReplayEpisode, SleepConsolidator
 
 _TRUSTED_SOURCES = frozenset({
     "verified_lab", "human_correction", "positive_feedback", "live_feed",
-    "memory_inject", "forced_memory", "human_teaching",
+    "human_teaching",
 })
 ONLINE_SOURCES = _TRUSTED_SOURCES | {"owner_input", "verified_practice"}
 _TRUSTED_PREF_SOURCES = frozenset({
-    "human_correction", "explicit_preference", "implicit_correction",
+    "human_correction", "explicit_preference",
 })
 _TRUSTED_ANCHOR_SOURCES = _TRUSTED_SOURCES | {"sleep_anchor"}
 _MIN_NEW_LOSS_DROP = 1e-6

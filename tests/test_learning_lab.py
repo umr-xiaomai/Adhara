@@ -211,8 +211,9 @@ def test_cancel_reset_isolation_and_verified_retries(tmp_path, monkeypatch, acti
     assert lab.advance() == lab.cancel() == lab.status()
     first = lab.start("switch", seed=4)
     assert lab.start("switch", seed=4) == first
-    with pytest.raises(ValueError, match="running task"):
+    with pytest.raises(ValueError) as caught:
         lab.start("pattern")
+    assert "running task" in str(caught.value)
     lab.advance()
     second = other.start("pattern", seed=4)
     assert first["task_id"] != second["task_id"]
@@ -255,13 +256,17 @@ def test_concurrent_instances_share_a_single_budget(tmp_path, actions):
 
 def test_rejects_untrusted_task_names_and_invalid_limits(tmp_path):
     lab = LearningLab(tmp_path, "safe")
-    with pytest.raises(ValueError, match="kind"):
+    with pytest.raises(ValueError) as caught:
         lab.start("switch; execute arbitrary text")
-    with pytest.raises(ValueError, match="seed"):
+    assert "kind" in str(caught.value)
+    with pytest.raises(ValueError) as caught:
         lab.start("pattern", seed="data")
-    with pytest.raises(ValueError, match="budget"):
+    assert "seed" in str(caught.value)
+    with pytest.raises(ValueError) as caught:
         lab.start("pattern", budget=0)
-    with pytest.raises(ValueError, match="steps"):
+    assert "budget" in str(caught.value)
+    with pytest.raises(ValueError) as caught:
         lab.advance(steps=True)
+    assert "steps" in str(caught.value)
     assert lab.status()["status"] == "idle"
     assert list(tmp_path.iterdir()) == []

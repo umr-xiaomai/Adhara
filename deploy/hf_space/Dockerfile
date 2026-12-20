@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r /app/requirements.txt
 
 COPY neural /app/neural
-COPY config /app/config
+COPY evaluation /app/evaluation
 COPY deploy/hf_space/entrypoint.py /app/entrypoint.py
 
 RUN useradd -m -u 1000 user && \

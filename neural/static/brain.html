@@ -937,7 +937,7 @@ function renderStaticHud() {
   const feed = document.getElementById('feed');
   const lines = (BRAIN.samples || []).slice(-6).map(s => {
     const txt = (s.thought ? `[MEM] ${s.thought} → ` : '') + (s.reply || '');
-    return `<div><span class="tag step">S${s.step}</span>${txt.replace(/</g, '&lt;')}</div>`;
+    return `<div><span class="tag step">S${s.step}</span>${txt.replaceAll('<', '&lt;')}</div>`;
   });
   if (!lines.length) {
     lines.push(`<div><span class="tag mem">LIVE</span>awaiting next sampling checkpoint…</div>`);
@@ -984,7 +984,7 @@ async function pollTelemetry() {
 
     const gpuName = gpu.name || gpu.gpu_name || 'Ascend NPU';
     const vLbl = document.getElementById('k-vram-lbl');
-    if (vLbl) vLbl.textContent = `${gpuName.replace(/^Huawei\s+/i, '')} ${gpu.backend === 'npu' ? 'HBM' : 'VRAM'}`;
+    if (vLbl) vLbl.textContent = `${(gpuName.toLowerCase().startsWith('huawei ') ? gpuName.slice(7).trimStart() : gpuName)} ${gpu.backend === 'npu' ? 'HBM' : 'VRAM'}`;
     if (d.params && d.params.slow_backbone_params) {
       const sm = (d.params.slow_backbone_params / 1e6).toFixed(1);
       const fm = ((d.params.live_fast_memory_weights || 0) / 1e6).toFixed(1);

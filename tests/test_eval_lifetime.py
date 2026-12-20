@@ -13,7 +13,7 @@ import torch
 from neural import eval_lifetime as evaluator
 from neural.config import BYTE_OFFSET, NeuralBrainConfig
 from neural.model import AdharaNeuralBrain
-from neural.recall import RecallCase, _episodes, encode_recall
+from neural.recall import RecallCase, _episodes, encode_recall, recall_pair
 from neural.tokenizer import ByteBPETokenizer
 
 
@@ -65,7 +65,7 @@ def test_probe_subjects_and_values_are_held_out_and_disjoint():
         for subject in scenario["subjects"]
         for template in scenario["eval"]["questions"]
     }
-    train_values = {value for scenario in catalog["scenarios"] for value in scenario["train"]["values"]}
+    train_values = {case.answer for i in range(128) for case in recall_pair(i, split="train")}
     for seed in (0, 42, -9):
         probes, distractors = evaluator._select_probes(6, seed)
         assert (probes, distractors) == evaluator._select_probes(6, seed)
@@ -105,8 +105,9 @@ def test_probe_subjects_and_values_are_held_out_and_disjoint():
     )
     full_probes, _ = evaluator._select_probes(max_pairs, 42)
     assert len(full_probes) == 3 * max_pairs
-    with pytest.raises(ValueError, match=f"between 1 and {max_pairs}"):
+    with pytest.raises(ValueError) as caught:
         evaluator._select_probes(max_pairs + 1, 42)
+    assert f"between 1 and {max_pairs}" in str(caught.value)
 
 
 def test_cli_lifecycle_replays_only_written_facts_and_reloads_from_disk(checkpoint, tmp_path, monkeypatch, capsys):

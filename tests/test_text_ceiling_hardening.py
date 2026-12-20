@@ -7,7 +7,7 @@ Covers:
 4. GICSB v2 portable bus fast-weight memory (bus_live_S Delta-Rule overwrite, zero-text v2 cartridge hot-plug
    across deeper/wider PCIe bus, v1 backward compatibility, strict save_soul/load_soul round-trip).
 5. Unified SemanticHead micro-expert routing (causality, KV-cache equivalence, grow_d_model migration).
-6. Open JSONL RLVR datasets (math/python_tests/exact/regex), secret-stripped Python sandbox, per-turn continuous
+6. Open JSONL RLVR datasets (math/python_tests/exact/multiple choice), secret-stripped Python sandbox, per-turn continuous
    thought agentic GRPO, streaming <MEM>-aligned Coconut stage, and mixed/agentic GRPO stage + CLI flags.
 7. Frontier cluster presets (adhara25_1b, adhara25_3b_moe, adhara25_7b_moe) config & param-scale checks.
 """
@@ -532,7 +532,7 @@ def test_open_jsonl_rlvr_sandbox_isolation_agentic_thought_and_3stage_cli(
             "tests": ["assert add1(4) == 5"],
         },
         {"id": "e1", "type": "exact", "level": 1, "prompt": "Capital of Japan?", "expected": "Tokyo"},
-        {"id": "r1", "type": "regex", "level": 3, "prompt": "Say OK-42.", "pattern": r"OK-\d+"},
+        {"id": "r1", "type": "exact", "level": 3, "prompt": "Say OK-42.", "answers": ["OK-42", "ok-42"]},
     ]
     tasks_path.write_text("\n".join(json.dumps(r) for r in task_records), encoding="utf-8")
     ds = load_rlvr_tasks_from_jsonl([tasks_path])

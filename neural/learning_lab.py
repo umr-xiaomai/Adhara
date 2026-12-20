@@ -26,10 +26,6 @@ from .tenant_memory import user_storage_key
 
 
 _KINDS = ("switch", "pattern")
-_QUESTIONS = {
-    "switch": "Which switches must be on to light the lamp?",
-    "pattern": "How does the pattern box map (x, y) to its output?",
-}
 
 
 def _idle() -> dict:
@@ -112,16 +108,16 @@ def _pattern_checks(discovery: dict, bounds: list[int], history: list[dict]) -> 
 
 def _answer(kind: str, discovery: dict) -> str:
     if kind == "switch":
-        names = " and ".join(name for name, _ in discovery["condition"])
-        return f"The lamp lights exactly when {names} are ON."
+        names = " & ".join(name for name, _ in discovery["condition"])
+        return names
     family, *parameters = discovery["model"]
     if family == "affine":
         a, b, c = parameters
-        return f"The box returns {a}*x {b:+}*y {c:+}."
+        return f"{a}*x {b:+}*y {c:+}"
     if family == "parity":
         even, odd = parameters
-        return f"The box returns {even} when x + y is even and {odd} when x + y is odd."
-    return "The box returns (y, x)."
+        return json.dumps({"even": even, "odd": odd})
+    return "(y, x)"
 
 
 class LearningLab:
@@ -306,4 +302,4 @@ class LearningLab:
             report.update(status="failed", reason="verification_mismatch")
         elif len(history) + 1 == len(plan):
             kind = report["kind"]
-            report.update(status="verified", question=_QUESTIONS[kind], answer=_answer(kind, task["inquiry"]["discovery"]))
+            report.update(status="verified", question=kind, answer=_answer(kind, task["inquiry"]["discovery"]))

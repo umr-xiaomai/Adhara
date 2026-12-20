@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 
 REQUIRED_FILES = ("soul.pt", "config.json", "tokenizer.json")
-OPTIONAL_FILES = ("meta.json", "sleep_anchors.jsonl")
+OPTIONAL_FILES = ("meta.json",)
 
 
 def _download(url: str, dst: Path, *, required: bool) -> bool:
@@ -97,6 +97,7 @@ def main() -> None:
         dtype,
         "--online-memory-steps",
         online_steps,
+        "--read-only",
         "--auto-sleep-every",
         "0",
         "--auto-save-every",

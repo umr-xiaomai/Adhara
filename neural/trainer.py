@@ -468,15 +468,23 @@ def _backward_recall_pair(
     weight: float,
     transfer: bool = False,
 ) -> torch.Tensor:
-    from .recall import encode_recall, recall_loss, recall_pair, transfer_pair
+    from .recall import answer_scores, encode_recall, recall_loss, recall_pair, transfer_pair
 
     pair_loss = torch.zeros((), dtype=torch.float32, device=device)
     generator = transfer_pair if transfer else recall_pair
+    prior = None
     for case in generator(pair_index, seed=seed):
         writes, x, y = encode_recall(case, tokenizer, device)
         with autocast_context(device, amp_dtype):
+            # The other half reverses the same two candidate rows. One
+            # read-only control forward suffices for the entire pair.
+            if prior is None:
+                with torch.no_grad():
+                    a, b = answer_scores(model(x, recall_writes=())["logits"], y)
+                    prior = a - b
             out = model(x, recall_writes=writes)
-            loss = recall_loss(out["logits"], y)
+            loss = recall_loss(out["logits"], y, prior_margin=prior)
+            prior = -prior
         scaler.scale(loss * (0.5 * weight)).backward()
         pair_loss.add_(loss.detach().float())
         del out, loss, writes, x, y
@@ -2002,7 +2010,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log-every", type=int, default=50, help="Logging interval in steps.")
     p.add_argument("--max-samples", type=int, default=None, help="Optional cap on loaded corpus samples.")
     p.add_argument("--tokenizer-max-chars", type=int, default=25_000_000, help="Character budget for scratch BPE training.")
-    p.add_argument("--tokenizer-regex", default="v2", choices=["v1", "v2"], help="Pre-tokenization regex version for new scratch tokenizers.")
+    p.add_argument("--tokenizer-version", "--tokenizer-regex", dest="tokenizer_regex", default="v2",
+                   choices=["v1", "v2"], help="Unicode scanner version for new tokenizers.")
     p.add_argument("--num-workers", type=int, default=0, help="Parallel tokenization worker processes (0=auto).")
     p.add_argument("--val-split", type=float, default=0.02, help="Hold-out fraction for validation loss.")
     p.add_argument("--rebuild-cache", action="store_true", help="Force re-tokenizing corpus cache.")

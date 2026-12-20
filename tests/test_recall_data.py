@@ -21,7 +21,7 @@ def test_recall_splits_are_disjoint_and_balanced():
             values[split].update(value for case, _ in pairs for value in (case.answer, case.foil))
     assert questions["train"].isdisjoint(questions["eval"])
     assert values["train"].isdisjoint(values["eval"])
-    # Bilingual coverage: both Chinese and English questions must appear in train and eval.
+    # Both scanners must cover ASCII and non-ASCII punctuation.
     for split in ("train", "eval"):
         assert any(q.isascii() for q in questions[split])
         assert any(not q.isascii() for q in questions[split])
@@ -33,8 +33,9 @@ def test_recall_pairs_are_deterministic_and_frozen():
     assert expected == [recall_pair(i, split="train", seed=42) for i in range(12)]
     with pytest.raises(FrozenInstanceError):
         expected[0][0].answer = "新答案"
-    with pytest.raises(ValueError, match="split"):
+    with pytest.raises(ValueError) as caught:
         recall_pair(0, split="other")
+    assert "split" in str(caught.value)
 
 
 @pytest.mark.parametrize("split", ["train", "eval"])

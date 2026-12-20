@@ -1307,8 +1307,8 @@ async function refresh() {
     document.getElementById('run-sub').textContent = `${totalM}M · ${nLayers}L · ${affDim}D latent · zero pretrained base`;
     document.getElementById('kv-params').textContent = `${totalM}M`;
     document.getElementById('kv-fast').textContent = `${fastM}M fast`;
-    document.getElementById('hdr-gpu-name').textContent = gpuName.replace(/^Huawei\s+/i, '');
-    document.getElementById('kv-gpu-label').textContent = `${isNpu ? 'npu' : 'gpu'} · ${gpuName.replace(/^Huawei\s+/i, '').toLowerCase()}`;
+    document.getElementById('hdr-gpu-name').textContent = (gpuName.toLowerCase().startsWith('huawei ') ? gpuName.slice(7).trimStart() : gpuName);
+    document.getElementById('kv-gpu-label').textContent = `${isNpu ? 'npu' : 'gpu'} · ${(gpuName.toLowerCase().startsWith('huawei ') ? gpuName.slice(7).trimStart() : gpuName).toLowerCase()}`;
     document.getElementById('foot-params').textContent = `${totalM}M params (${nLayers}L) · 32,768 scratch ByteBPE · live ${isNpu ? 'HBM' : 'VRAM'} Titans LMM`;
     document.getElementById('brain-bar-meta').textContent = `ADHARA2 · ${nLayers}-Layer Live Synaptic Core, Rotating Data Ring & Titans Memory Beams`;
 
@@ -1412,7 +1412,7 @@ async function refresh() {
 }
 
 function escapeHtml(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 }
 
 window.addEventListener('resize', () => { if (activeView === 'overview') renderCharts(); });

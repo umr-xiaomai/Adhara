@@ -11,8 +11,7 @@ Combines three complementary data streams into clean JSONL outputs (e.g.
    subsequent overwrites, and final recall queries) — directly teaching both
    Block-Sparse Retrieval Attention and Context-Dropout Gated DeltaNet fast weights.
 
-Strictly separates train vs eval entity namespaces by seed/split so evaluation tests
-true generalization rather than memorization.
+Training bindings use fresh symbolic identifiers, independent of the evaluation file.
 """
 
 from __future__ import annotations
@@ -26,24 +25,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 _CODE_EXTS = {".py", ".md", ".sh", ".json", ".yaml", ".yml", ".toml"}
-_SKIP_DIRS = {".git", ".venv", ".venv310", "__pycache__", "node_modules", "souls", "corpora_v43", ".pytest_cache"}
-
-_TRAIN_SUBJECTS = [
-    "Project Borealis", "Project Solstice", "Project Meridian", "Project Kestrel",
-    "Project Horizon", "Project Vanguard", "Project Cobalt", "Project Lantern",
-    "Project Compass", "Project Sequoia", "Project Zephyr", "Project Albatross",
-    "北辰计划", "青鸾项目", "沧溟工程", "天枢任务", "玄武模块", "白泽系统",
-    "星河实验室", "云起研究所", "澄海工作站", "长风节点", "明光引擎", "赤霄管线",
-]
-_TRAIN_FIELDS = [
-    ("passcode", "通行密钥"),
-    ("port", "服务端口"),
-    ("owner", "负责人代号"),
-    ("vault", "存储舱编号"),
-    ("checkpoint", "核心校验码"),
-    ("frequency", "通信频段"),
-]
-
+_SKIP_DIRS = {".git", ".venv", ".venv310", "__pycache__", "node_modules", "souls", "corpora_v43", ".pytest_cache", "evaluation", "work", "runs", "tests"}
 
 def _open_text(path: Path):
     if path.suffix.lower() == ".gz":
@@ -87,8 +69,8 @@ def _extract_text_from_obj(obj: Any) -> str:
                 if a:
                     parts.append(f"Assistant: {a}")
         return "\n".join(parts).strip()
-    u = str(obj.get("user", obj.get("prompt", obj.get("instruction", "")))).strip()
-    a = str(obj.get("ai", obj.get("assistant", obj.get("response", obj.get("output", ""))))).strip()
+    u = str(obj.get("user", obj.get("prompt", obj.get("instruction", obj.get("q", ""))))).strip()
+    a = str(obj.get("ai", obj.get("assistant", obj.get("response", obj.get("output", obj.get("a", "")))))).strip()
     if u and a:
         return f"User: {u}\nAssistant: {a}"
     return (u or a).strip()
@@ -173,17 +155,6 @@ def _collect_repo_code_docs(repo_dirs: list[Path], *, target_chars: int = 18000)
     return docs
 
 
-def _random_code(rng: random.Random, kind: str) -> str:
-    if kind == "port":
-        return str(rng.randint(10000, 64999))
-    if kind == "frequency":
-        return f"{rng.randint(100, 999)}.{rng.randint(1, 9)}MHz"
-    letters = "ABCDEFGHJKLMNPQRSTUVWXYZ"
-    prefix = "".join(rng.choices(letters, k=3))
-    num = rng.randint(1000, 9999)
-    return f"{prefix}-{num}"
-
-
 def _build_haystack_slice(pool: list[str], rng: random.Random, target_chars: int) -> str:
     chunks: list[str] = []
     cur = 0
@@ -203,20 +174,13 @@ def _make_memory_episode(
     n_facts: int,
     with_overwrite: bool,
 ) -> dict[str, Any]:
-    """Generate a bilingual long-range needle + optional overwrite memory episode."""
-    bilingual_zh = rng.random() < 0.5
-    subjects = rng.sample(_TRAIN_SUBJECTS, k=min(n_facts, len(_TRAIN_SUBJECTS)))
-    facts: list[tuple[str, str, str, str]] = []  # (subject, field_en, field_zh, val)
-
-    intro_lines: list[str] = []
-    for subj in subjects:
-        f_en, f_zh = rng.choice(_TRAIN_FIELDS)
-        val = _random_code(rng, f_en)
-        facts.append((subj, f_en, f_zh, val))
-        if bilingual_zh:
-            intro_lines.append(f"[记忆记录] {subj} 的 {f_zh}（{f_en}）是 {val}。")
-        else:
-            intro_lines.append(f"[MEMORY RECORD] The {f_en} for {subj} is {val}.")
+    """Mix random key/value assignments with externally supplied paragraphs."""
+    if not haystack_pool or n_facts < 1:
+        raise ValueError("a nonempty document pool and positive fact count are required")
+    keys = rng.sample(range(100000, 1000000), n_facts)
+    values = rng.sample(range(1000000, 10000000), n_facts + min(2, n_facts))
+    facts = {str(k): str(v) for k, v in zip(keys, values)}
+    intro_lines = [f"{k}={v}" for k, v in facts.items()]
 
     # Spread intro, distractor haystack, optional overwrites, and final recall query across the full document
     segments: list[str] = []
@@ -227,49 +191,24 @@ def _make_memory_episode(
     segments.append("\n".join(intro_lines))
 
     rem_chars = max(400, haystack_chars - pre_chars)
-    final_facts = list(facts)
-    if with_overwrite and final_facts:
-        mid_chars = rem_chars // 2
-        segments.append(_build_haystack_slice(haystack_pool, rng, mid_chars))
-        n_upd = rng.randint(1, min(2, len(final_facts)))
-        upd_indices = rng.sample(range(len(final_facts)), k=n_upd)
-        upd_lines: list[str] = []
-        for idx in upd_indices:
-            subj, f_en, f_zh, old_val = final_facts[idx]
-            new_val = _random_code(rng, f_en)
-            while new_val == old_val:
-                new_val = _random_code(rng, f_en)
-            final_facts[idx] = (subj, f_en, f_zh, new_val)
-            if bilingual_zh:
-                upd_lines.append(f"[记忆更新] 注意：{subj} 的 {f_zh}（{f_en}）已从 {old_val} 更正为 {new_val}。")
-            else:
-                upd_lines.append(f"[MEMORY UPDATE] Correction: the {f_en} for {subj} changed from {old_val} to {new_val}.")
-        segments.append("\n".join(upd_lines))
-        segments.append(_build_haystack_slice(haystack_pool, rng, rem_chars - mid_chars))
-    else:
-        segments.append(_build_haystack_slice(haystack_pool, rng, rem_chars))
+    changed = []
+    if with_overwrite:
+        mid = rem_chars // 2
+        segments.append(_build_haystack_slice(haystack_pool, rng, mid))
+        changed = rng.sample(list(facts), rng.randint(1, min(2, len(facts))))
+        for key in changed:
+            facts[key] = str(values.pop())
+            segments.append(f"{key}={facts[key]}")
+        rem_chars -= mid
+    segments.append(_build_haystack_slice(haystack_pool, rng, rem_chars))
 
-    # Query 1..2 facts at the very end of the long document (OpenAI messages schema for neural/corpus.py)
-    q_facts = rng.sample(final_facts, k=min(2, len(final_facts)))
+    # Include at least one overwritten key whenever an update was requested.
+    questions = changed + rng.sample([k for k in facts if k not in changed], len(facts) - len(changed))
     messages: list[dict[str, str]] = []
-    doc_body = "\n\n".join(segments)
-    first_subj, first_en, first_zh, first_val = q_facts[0]
-    if bilingual_zh:
-        q0 = f"{doc_body}\n\n请问根据前面的记录，{first_subj} 最新的 {first_zh}（{first_en}）是什么？"
-        a0 = f"{first_subj} 最新的 {first_zh} 是 {first_val}。"
-    else:
-        q0 = f"{doc_body}\n\nBased on the records above, what is the latest {first_en} for {first_subj}?"
-        a0 = f"The latest {first_en} for {first_subj} is {first_val}."
-    messages.append({"role": "user", "content": q0})
-    messages.append({"role": "assistant", "content": a0})
-
-    for subj, f_en, f_zh, val in q_facts[1:]:
-        if bilingual_zh:
-            messages.append({"role": "user", "content": f"那 {subj} 最新的 {f_zh}（{f_en}）呢？"})
-            messages.append({"role": "assistant", "content": f"{subj} 最新的 {f_zh} 是 {val}。"})
-        else:
-            messages.append({"role": "user", "content": f"And what is the latest {f_en} for {subj}?"})
-            messages.append({"role": "assistant", "content": f"The latest {f_en} for {subj} is {val}."})
+    for key in questions[:2]:
+        prefix = "\n\n".join(segments) + "\n\n" if not messages else ""
+        messages.append({"role": "user", "content": prefix + key + "?"})
+        messages.append({"role": "assistant", "content": facts[key]})
 
     return {"messages": messages, "source": "longctx_needle_overwrite" if with_overwrite else "longctx_needle"}
 

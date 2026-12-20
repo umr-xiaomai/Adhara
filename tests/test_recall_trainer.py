@@ -14,7 +14,7 @@ from torch.nn.parallel import DistributedDataParallel
 from neural.config import BASE_VOCAB_SIZE, NeuralBrainConfig
 from neural.device_utils import make_grad_scaler
 from neural.model import AdharaNeuralBrain
-from neural.recall import encode_recall, recall_loss, recall_pair
+from neural.recall import answer_scores, encode_recall, recall_loss, recall_pair
 from neural.tokenizer import ByteBPETokenizer
 from neural.trainer import _backward_recall_pair, _recall_pair_index, main, train_from_scratch
 
@@ -69,7 +69,8 @@ def _expected_pair_loss(path: Path, index: int) -> float:
         losses = []
         for case in recall_pair(index, split="train", seed=42):
             writes, x, y = encode_recall(case, tokenizer, "cpu")
-            losses.append(recall_loss(model(x, recall_writes=writes)["logits"], y).item())
+            a, b = answer_scores(model(x, recall_writes=())["logits"], y)
+            losses.append(recall_loss(model(x, recall_writes=writes)["logits"], y, prior_margin=a-b).item())
     return sum(losses) / 2
 
 
@@ -167,8 +168,9 @@ def test_ddp_recall_gradients_join_final_lm_reduction(tmp_path):
 @pytest.mark.parametrize("flag, value", [("every", "-1"), ("weight", "-0.1"), ("weight", "nan"), ("weight", "inf")])
 def test_invalid_recall_options(flag, value, tmp_path, capsys):
     destination = tmp_path / "unused"
-    with pytest.raises(ValueError, match=f"recall_{flag}"):
+    with pytest.raises(ValueError) as caught:
         train_from_scratch(corpus_paths=[], soul_dir=destination, **{f"recall_{flag}": float(value)})
+    assert f"recall_{flag}" in str(caught.value)
     with pytest.raises(SystemExit) as exc:
         main(["--corpus", "unused", "--soul-dir", str(destination), f"--recall-{flag}", value])
     assert exc.value.code == 2

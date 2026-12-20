@@ -97,7 +97,7 @@ $PY -m neural.trainer \
     --num-workers "$WORKERS" \
     --device npu \
     --dtype bf16 \
-    --eval-prompt "我加班到很晚，今天不想听建议，陪我说两句就好。"
+    --eval-prompt "${ADHARA_EVAL_PROMPT:-}"
 
 echo ""
 echo "[$(date -Is)] === PREP & SMOKE TEST PASSED! ==="
