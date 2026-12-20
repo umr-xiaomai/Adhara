@@ -1,4 +1,4 @@
-"""Bounded, non-executing arithmetic lexing for verification and sleep."""
+"""Bounded, non-executing arithmetic lexing for verification and offline updates."""
 
 
 def _tokens(text: str):

@@ -147,7 +147,7 @@ def cold_subprocess_eval(
     code = "\n".join(
         [
             "import json, sys",
-            "from neural.model import AdharaSRG",
+            "from adhara_core.model import AdharaSRG",
             "model_dir = sys.argv[1]",
             "prompts = json.loads(sys.argv[2])",
             "max_tok = int(sys.argv[3])",

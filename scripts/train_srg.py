@@ -1,8 +1,8 @@
 """Progressive expansion training entrypoint for Adhara-SRG (Self-Routing Graph).
 
 Trains ByteBPETokenizer from scratch, runs pretraining with scheduled non-zero
-Subspace Split Expansion (SSE) page growth (e.g., 0.104B-A0.052B -> 0.314B-A0.052B
-at constant active compute), and exports a portable pure-weight checkpoint.
+Subspace Split Expansion (SSE) page growth (e.g., 102.58M -> 312.56M max,
+50.09M active unique at constant active compute), and exports a portable pure-weight checkpoint.
 """
 
 from __future__ import annotations
@@ -16,12 +16,12 @@ _ROOT = str(Path(__file__).resolve().parents[1])
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from neural.audit import anatomy_report
-from neural.config import SRGConfig
-from neural.corpus import iter_corpus_samples
-from neural.model import AdharaSRG
-from neural.tokenizer import ByteBPETokenizer
-from neural.trainer import (
+from adhara_core.audit import anatomy_report
+from adhara_core.config import SRGConfig
+from adhara_core.corpus import iter_corpus_samples
+from adhara_core.model import AdharaSRG
+from adhara_core.tokenizer import ByteBPETokenizer
+from adhara_core.trainer import (
     ExpansionTrainConfig,
     pack_token_stream,
     train_with_expansion,

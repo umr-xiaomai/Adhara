@@ -173,11 +173,19 @@ def sync_optimizer_after_expansion(
         device=device,
         lr=lr,
     )
+    use_fused = bool(new_opt.defaults.get("fused", False))
     for group in new_opt.param_groups:
         for p in group["params"]:
             st = saved_state.get(id(p))
             if st is not None:
-                new_opt.state[p] = st
+                restored: dict[str, Any] = {}
+                for k, v in st.items():
+                    if isinstance(v, torch.Tensor):
+                        target_dev = (p.device if use_fused else torch.device("cpu")) if k == "step" else p.device
+                        restored[k] = v.to(device=target_dev)
+                    else:
+                        restored[k] = v
+                new_opt.state[p] = restored
     return new_opt
 
 

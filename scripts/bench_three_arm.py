@@ -15,12 +15,12 @@ if _ROOT not in sys.path:
 
 import torch
 
-from neural.baselines import BaselineDenseTransformer, BaselineLayeredMoE
-from neural.config import SRGConfig
-from neural.device_utils import resolve_device
-from neural.model import AdharaSRG
-from neural.tokenizer import ByteBPETokenizer
-from neural.trainer import pack_token_stream, sample_packed_batch
+from adhara_core.baselines import BaselineDenseTransformer, BaselineLayeredMoE
+from adhara_core.config import SRGConfig
+from adhara_core.device_utils import resolve_device
+from adhara_core.model import AdharaSRG
+from adhara_core.tokenizer import ByteBPETokenizer
+from adhara_core.trainer import pack_token_stream, sample_packed_batch
 
 
 def _run_arm(

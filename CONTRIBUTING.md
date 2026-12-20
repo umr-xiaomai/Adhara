@@ -1,23 +1,24 @@
-# Contributing to Adhara2 / 参与贡献指南
+# Contributing to Adhara-SRG / 参与贡献指南
 
-Thank you for helping bring **Adhara2（弧矢七）** to life! Both code and official weights are licensed under **Apache-2.0**.
+Thank you for contributing to **Adhara-SRG (Self-Routing Graph)**! Both code and released weights are licensed under **Apache-2.0**.
 
-感谢你关注并参与 **Adhara2（弧矢七）** 开源共创！本项目代码与官方权重均基于 **Apache-2.0** 协议发布。
+感谢你关注并参与 **Adhara-SRG（弧矢七自路由图架构）** 开源共创！本项目代码与发布权重均基于 **Apache-2.0** 协议开源。
 
 ---
 
 ## 1. Non-Negotiable Architecture Guardrails / 不可妥协的架构红线
 
-Before opening a PR, please keep these invariants in mind (enforced automatically in CI):
+Before opening a PR, please ensure every change preserves these invariants (automatically verified in CI):
 
-1. **Zero Pretrained LLM Backbones & Zero Third-Party LLM Frameworks**:
-   - `neural/` must remain pure PyTorch (`torch` + standard library + `numpy`/`fastapi`). Do **not** import `transformers`, `huggingface_hub`, `peft`, `trl`, `vllm`, `tiktoken`, `sentencepiece`, `tokenizers`, `jieba`, `openai`, `anthropic`, `ollama`, or `sqlite3` inside `neural/`.
-2. **Keep replies model-generated and first-party code free of regular expressions**:
-   - Never serve a scripted answer, insert an inferred fact, reconstruct instructions from a template or query training records during generation. Moving these rules to JSON does not make them acceptable. The default request supplies only the current user input. Keep explicit history opt-in.
-   - Provide training examples, prompt curricula and optional literal write exclusions externally. Keep test fixtures and held-out probes separate from training. UI text, protocol identifiers, numerical operations and formatting for machine-readable tasks are allowed.
-   - Use deterministic scanners in Python, web clients, training tools, monitoring, tests and CI. Keep older tokenizer files readable. Test compatibility with the original tokenizer and checkpoint.
-3. **Strict Backward Compatibility for `.pt` Souls**:
-   - Any newly added model submodule or checkpoint metadata (such as `micro_experts_spec`) must default cleanly so existing `soul.pt` checkpoints still load with `strict=True`.
+1. **Pure PyTorch & Zero External LLM Dependencies**:
+   - `adhara_core/` must remain pure PyTorch (`torch` + Python standard library + `numpy`/`fastapi`/`pydantic`).
+   - Do **not** import `transformers`, `huggingface_hub`, `openai`, `anthropic`, `ollama`, `langchain`, `tiktoken`, `sentencepiece`, `tokenizers`, `jieba`, or `sqlite3` inside `adhara_core/` (enforced by AST audit in `tests/test_srg_core.py`).
+2. **Zero-Cheating Policy (No Regex, No Lookup Tables, History-Free Inference)**:
+   - First-party code across `adhara_core/`, `scripts/`, `tests/`, and `.github/` must contain **zero regular expressions** and zero shell regex utilities (`grep`, `rg`, `awk`, `sed`, `=~`, etc.), enforced by `tests/test_source_policy.py`.
+   - Replies must be generated strictly by model weights (`adhara_core/model.py`), never from scripted templates, hardcoded strings, or hidden transcript replay. Default inference (`AdharaSRG.reply` and `adhara_core/serve.py`) is history-free.
+3. **Layerless Architecture & Portable Checkpoints**:
+   - Do not reintroduce rigid Transformer layer stacks (`layers.*`, `blocks.*`, `.mlp.`, `.moe.gate`); `anatomy_report()` in `adhara_core/audit.py` enforces this invariant.
+   - Portable checkpoints contain only `model.pt`, `config.json`, and `tokenizer.json`, and must cold-load with `strict=True` in an isolated fresh process (`cold_subprocess_eval`).
 
 ---
 
@@ -26,40 +27,55 @@ Before opening a PR, please keep these invariants in mind (enforced automaticall
 ```bash
 # 1. Create a virtual environment (Python 3.11+ recommended)
 python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
+source .venv/bin/activate   # Windows PowerShell: .venv\Scripts\Activate.ps1
 
-# 2. Install CPU PyTorch + dev/test dependencies
+# 2. Install CPU PyTorch + test dependencies (or use requirements-gpu.txt for CUDA)
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements-dev.txt
 
-# 3. Run the entire test suite (must pass 100%)
+# 3. Run the full test suite and AST firewalls (must pass 100%)
 python -B -m pytest -q -p no:cacheprovider tests
 ```
 
-Run the fast AST firewall and self-growth verification subset during iteration:
+Run targeted suites during fast iteration:
 
 ```bash
-python -B -m pytest -q -p no:cacheprovider tests/test_source_policy.py tests/test_learning_service.py
-python -B -m pytest -q -p no:cacheprovider tests/test_self_growth.py
+# Regex & source policy firewall
+python -B -m pytest -q -p no:cacheprovider tests/test_source_policy.py
+
+# Core layerless anatomy, cache equivalence, document isolation, and causal transition audits
+python -B -m pytest -q -p no:cacheprovider tests/test_srg_core.py
+
+# Subspace Split Expansion (SSE), per-page INT8 freeze, and progressive scaling
+python -B -m pytest -q -p no:cacheprovider tests/test_sse_and_freeze.py
+
+# Dual-state online slot writes, OfflineUpdater, RetentionGuard, and cold-subprocess verification
+python -B -m pytest -q -p no:cacheprovider tests/test_dual_state_continual.py
+```
+
+Verify Unix LF (`\n`) line endings on shell scripts (matching `.github/workflows/test.yml`):
+
+```bash
+python -c 'from pathlib import Path; bad = [str(p) for p in Path("scripts").rglob("*.sh") if b"\r" in p.read_bytes()]; assert not bad, f"CRLF found in: {bad}"; print("LF check OK")'
 ```
 
 ---
 
 ## 3. High-Impact Areas Welcoming Contributions / 重点欢迎贡献的方向
 
-- **Scaling `Adhara2-1B → 4B → 8B` Training Infrastructure**: FSDP2 / ZeRO-3 integration, 128K Context / Ring Parallelism, and FlashAttention / Triton kernels compatible with Titans chunked fast-weight updates.
-- **Consumer-GPU Quantized Live Inference**: Keeping slow weights in INT4/FP8 while keeping Titans fast weights and momentum in FP32 and active `SwiGLUMicroExpert` adapters in FP16/BF16 so an 8B brain runs & grows on a single 12–24 GB GPU.
-- **Hardware Backends**: AMD ROCm, Apple Silicon MPS, and Ascend NPU kernel optimizations inside `neural/device_utils.py`.
-- **Autonomous Document Self-Learning**: Extending `neural/learning_lab.py` and `neural/sleep_replay.py` to read local Markdown/PDF docs, test comprehension, and consolidate verified knowledge into routed micro-experts.
-- **Pure-Neural Benchmarks & Bilingual Probes**: Expanding held-out scenarios in `evaluation/recall_episodes.json` and regression probes in `evaluation/sleep_probes.jsonl`.
-- **Web UI & Client Integrations**: Improvements to `neural/static/` (`chat.html`, `brain.html`, `monitor.html`) and OpenAI `/v1` client tooling.
+- **Scaling & Distributed Training**: FSDP2 / ZeRO-3 integration and multi-node scaling for `scripts/train_srg.py` across `verify_0.1b` and `scale_10b` presets while keeping SSE page growth and AdamW moment transfer (`sync_optimizer_after_expansion`) seamless.
+- **Kernel & Hardware Backends**: Triton / FlashAttention / grouped-BMM kernel acceleration for `adhara_core/unit_pool.py` and `adhara_core/sequence_ops.py`, plus CUDA / ROCm / MPS / Ascend NPU optimizations in `adhara_core/device_utils.py`.
+- **Quantization & Page Freezing**: INT4/INT8/FP8 page compression and on-demand dequantization improvements for `UnitPage.freeze_page_int8()` so large page pools run on single-GPU setups.
+- **Guarded Offline Updates & Benchmarks**: Expanding stress tests for `OfflineUpdater` (`adhara_core/updater.py`) and matched-compute 3-arm comparisons in `scripts/bench_three_arm.py`.
+- **Native 3D M-RoPE Multimodal Extensions**: Extending the built-in 3D `(t, y, x)` coordinate path in `adhara_core/sequence_ops.py` for vision/audio token streams.
 
 ---
 
 ## 4. Pull Request Checklist / 提交 PR 前检查
 
 - [ ] `python -B -m pytest -q -p no:cacheprovider tests` passes with 0 failures.
+- [ ] `tests/test_source_policy.py` and `tests/test_srg_core.py` AST firewalls pass cleanly.
 - [ ] New functionality includes targeted unit tests under `tests/`.
-- [ ] Shell scripts (`.sh`) use **LF** line endings (see `.gitattributes`).
+- [ ] All shell scripts under `scripts/` (`*.sh`) use Unix **LF** line endings (see `.gitattributes`).
 - [ ] No large binary blobs, corpora, `.pt` checkpoints, API keys, or local machine paths are staged.
 - [ ] Changes are submitted under the [Apache License 2.0](LICENSE).

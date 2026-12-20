@@ -7,13 +7,13 @@ from pathlib import Path
 
 import torch
 
-from neural.audit import anatomy_report, topology_report, transition_ablation_report
-from neural.config import BOS_ID, SRGConfig
-from neural.model import AdharaSRG
-from neural.tokenizer import ByteBPETokenizer
+from adhara_core.audit import anatomy_report, topology_report, transition_ablation_report
+from adhara_core.config import BOS_ID, SRGConfig
+from adhara_core.model import AdharaSRG
+from adhara_core.tokenizer import ByteBPETokenizer
 
 ROOT = Path(__file__).resolve().parents[1]
-NEURAL_DIR = ROOT / "neural"
+CORE_DIR = ROOT / "adhara_core"
 
 FORBIDDEN_PRETRAINED_LIBS = {
     "transformers",
@@ -31,8 +31,8 @@ FORBIDDEN_PRETRAINED_LIBS = {
 
 
 def test_ast_zero_external_llm_and_zero_hardcoded_cjk():
-    """Verify neural/ uses zero external LLM libraries and zero hardcoded Chinese strings."""
-    py_files = sorted(NEURAL_DIR.rglob("*.py"))
+    """Verify adhara_core/ uses zero external LLM libraries and zero hardcoded Chinese strings."""
+    py_files = sorted(CORE_DIR.rglob("*.py"))
     assert py_files
 
     import_violations: list[str] = []
@@ -71,7 +71,7 @@ def test_ast_zero_external_llm_and_zero_hardcoded_cjk():
 
 
 def test_anatomy_and_exact_0_1b_to_0_3b_budget():
-    """Verify zero Transformer layer keys and exact 0.104B-A0.052B -> 0.314B-A0.052B scaling."""
+    """Verify zero Transformer layer keys and exact 102.58M -> 312.56M (50.09M active unique) scaling."""
     cfg = SRGConfig.from_preset("verify_0.1b")
     model = AdharaSRG(cfg)
 

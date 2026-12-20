@@ -31,7 +31,7 @@ jobs:
         run: |
           python - <<'PY'
           from pathlib import Path
-          for folder in ("scripts", "deploy"):
+          for folder in ("scripts",):
               for path in Path(folder).rglob("*.sh"):
                   if b"\r" in path.read_bytes():
                       raise SystemExit(f"CRLF in {path}")

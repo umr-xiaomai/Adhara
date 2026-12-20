@@ -17,7 +17,7 @@ from .config import (
     USER_ID,
     SRGConfig,
 )
-from .consolidator import ConsolidationReport, OfflineConsolidator
+from .updater import OfflineUpdater, UpdateReport
 from .model import AdharaSRG, OnlineSlotWriteHead
 from .sequence_ops import DeltaRecurrentOp, LatentAttnOp, SequenceOpPool
 from .tokenizer import ByteBPETokenizer
@@ -48,18 +48,18 @@ __all__ = [
     "BaselineDenseTransformer",
     "BaselineLayeredMoE",
     "ByteBPETokenizer",
-    "ConsolidationReport",
     "DeltaRecurrentOp",
     "EpisodicMetaSample",
     "ExpansionTrainConfig",
     "ExpansionTrainReport",
     "LatentAttnOp",
-    "OfflineConsolidator",
+    "OfflineUpdater",
     "OnlineSlotWriteHead",
     "PagedUnitPool",
     "SRGConfig",
     "SequenceOpPool",
     "UnitPage",
+    "UpdateReport",
     "anatomy_report",
     "cold_subprocess_eval",
     "topology_report",

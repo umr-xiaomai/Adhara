@@ -22,8 +22,8 @@ corpora_v43/
 *.tgz
 *.zip
 
-# Trained neural weights, soul snapshots & runtime state
-souls/
+# Trained checkpoints & runtime state
+checkpoints/
 runs/
 *.pt
 *.pth

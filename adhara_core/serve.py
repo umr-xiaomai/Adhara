@@ -25,7 +25,7 @@ class ChatRequest(BaseModel):
 
 
 class SRGRuntime:
-    """History-free neural runtime backed strictly by portable Adhara-SRG weights."""
+    """History-free runtime backed strictly by portable Adhara-SRG weights."""
 
     def __init__(self, model: AdharaSRG, tokenizer: ByteBPETokenizer) -> None:
         self.model = model

@@ -1,10 +1,10 @@
-"""Pure post-natal Byte-Level BPE tokenizer trained strictly from scratch.
+"""Byte-Level BPE tokenizer trained strictly from scratch.
 
 Zero pretrained vocabulary, zero external tokenizer dependencies, zero <UNK> tokens:
 - IDs 0..7: special structural tokens (<PAD>, <BOS>, <EOS>, <USER>, <AI>, <SYS>, <MEM>, <SEP>)
 - IDs 8..263: raw UTF-8 bytes 0..255 (guarantees lossless encoding for Chinese, English,
   code, math, emojis, typos, or unpunctuated text from Day 0)
-- IDs 264..vocab_size-1: learned BPE merges acquired purely from post-natal experience
+- IDs 264..vocab_size-1: learned BPE merges trained strictly from scratch
 """
 
 from __future__ import annotations
@@ -134,7 +134,7 @@ class ByteBPETokenizer:
         max_chunks: int = 250_000,
         regex_version: str = "v2",
     ) -> ByteBPETokenizer:
-        """Train BPE merge table strictly from scratch on post-natal text corpus."""
+        """Train BPE merge table strictly from scratch on a text corpus."""
         if vocab_size < BASE_VOCAB_SIZE:
             raise ValueError(f"vocab_size must be >= {BASE_VOCAB_SIZE}")
         target_merges = vocab_size - BASE_VOCAB_SIZE
@@ -486,7 +486,7 @@ class ByteBPETokenizer:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ByteBPETokenizer:
         merges = [(int(a), int(b)) for a, b in data.get("merges", ())]
-        # Missing regex_version defaults to legacy "v1" for 100% Adhara2 checkpoint compatibility
+        # Missing regex_version defaults to legacy "v1" for backward checkpoint compatibility
         rv = str(data.get("regex_version") or "v1")
         return cls(merges=merges, regex_version=rv)
 

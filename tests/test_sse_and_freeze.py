@@ -7,11 +7,11 @@ from pathlib import Path
 
 import torch
 
-from neural.baselines import BaselineDenseTransformer, BaselineLayeredMoE
-from neural.config import SRGConfig
-from neural.model import AdharaSRG
-from neural.tokenizer import ByteBPETokenizer
-from neural.trainer import (
+from adhara_core.baselines import BaselineDenseTransformer, BaselineLayeredMoE
+from adhara_core.config import SRGConfig
+from adhara_core.model import AdharaSRG
+from adhara_core.tokenizer import ByteBPETokenizer
+from adhara_core.trainer import (
     ExpansionTrainConfig,
     pack_token_stream,
     sample_packed_batch,

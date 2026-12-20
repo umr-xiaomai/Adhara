@@ -155,7 +155,7 @@ class SRGConfig:
     def from_preset(cls, name: str, **overrides: Any) -> SRGConfig:
         key = str(name).strip().lower()
         presets: dict[str, dict[str, Any]] = {
-            # Fast CPU unit-test & micro end-to-end verification (~0.83M init)
+            # Fast CPU unit-test & micro end-to-end verification (0.83M init -> 1.68M max, 0.72M active unique)
             "tiny": dict(
                 vocab_size=512,
                 d_model=128,
@@ -185,7 +185,7 @@ class SRGConfig:
                 write_top_k=3,
                 preset_name="tiny",
             ),
-            # Small GPU sandbox (~28M init -> ~80M grown)
+            # Small GPU sandbox (18.91M init (3p) -> 49.06M max (9p), 6.97M active unique)
             "small": dict(
                 vocab_size=8192,
                 d_model=256,
@@ -216,7 +216,7 @@ class SRGConfig:
                 preset_name="small",
             ),
             # Primary public verification scale:
-            # 3 pages = 0.102B-A0.050B -> expands via SSE to 11 pages = 0.312B-A0.050B
+            # 3 pages = 102.58M init -> expands via SSE to 11 pages = 312.56M max, 50.09M active unique
             "verify_0.1b": dict(
                 vocab_size=32768,
                 d_model=512,
@@ -247,7 +247,7 @@ class SRGConfig:
                 write_top_k=4,
                 preset_name="verify_0.1b",
             ),
-            # Cluster / 48GB INT8-frozen progressive scaling (~10.5B-A2.8B -> ~12.5B-A2.8B+)
+            # Cluster / 48GB INT8-frozen progressive scaling (11.01B init (10p) -> 17.15B max (16p), 2.31B active unique)
             "scale_10b": dict(
                 vocab_size=65536,
                 d_model=2560,

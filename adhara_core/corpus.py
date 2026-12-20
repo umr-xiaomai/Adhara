@@ -1,4 +1,4 @@
-"""Multi-format post-natal corpus loader for Project Adhara v4.0.
+"""Multi-format corpus loader for Adhara-SRG.
 
 Reads standard open-source AI training datasets directly without external wrappers:
 - JSONL / JSON arrays: q/a, question/answer, Alpaca/Belle (instruction/input/output),
@@ -35,7 +35,7 @@ def _dialogue_lines(text: str):
 
 @dataclass(slots=True)
 class CorpusSample:
-    """Normalized training sample ready for scratch BPE training or neural LM packing."""
+    """Normalized training sample ready for scratch BPE training or LM sequence packing."""
 
     kind: str  # "turns" | "text"
     turns: list[tuple[str, str] | tuple[str, str | None, str]]

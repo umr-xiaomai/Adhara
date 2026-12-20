@@ -13,10 +13,10 @@ if _ROOT not in sys.path:
 
 import torch
 
-from neural.audit import anatomy_report, topology_report, transition_ablation_report
-from neural.config import SRGConfig
-from neural.model import AdharaSRG
-from neural.tokenizer import ByteBPETokenizer
+from adhara_core.audit import anatomy_report, topology_report, transition_ablation_report
+from adhara_core.config import SRGConfig
+from adhara_core.model import AdharaSRG
+from adhara_core.tokenizer import ByteBPETokenizer
 
 
 def main(argv: list[str] | None = None) -> int:

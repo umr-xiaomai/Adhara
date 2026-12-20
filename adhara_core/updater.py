@@ -1,13 +1,13 @@
-"""Offline consolidation, targeted Subspace Split Expansion override, and atomic RetentionGuard.
+"""Offline parameter updater, targeted Subspace Split Expansion override, and atomic RetentionGuard.
 
 Operates strictly inside Adhara-SRG's single unified PagedUnitPool:
 1. Locates divergent locked units and touched writable slots from dialogue updates.
 2. Applies targeted Subspace Split Expansion (SSE) on conflicting locked units so
    newly split children capture corrected subspaces while parents remain frozen to
    protect untouched neighboring facts.
-3. Runs sparse per-unit masked consolidation (exact 0.0 gradient mask on all non-target
-   units), promotes validated writable slots in place (lock_factor -> 1.0), and
-   replenishes fresh writable slots.
+3. Runs sparse per-unit masked offline updates (exact 0.0 gradient mask on all
+   non-target units), promotes validated writable slots in place (lock_factor -> 1.0),
+   and replenishes fresh writable slots.
 4. Enforces an atomic RetentionGuard: rolls back all parameters and pages bit-for-bit
    if holdout retention loss regresses beyond threshold.
 """
@@ -26,7 +26,7 @@ from .unit_pool import UnitPage
 
 
 @dataclass
-class ConsolidationReport:
+class UpdateReport:
     accepted: bool
     reason: str
     pre_correction_loss: float
@@ -90,8 +90,8 @@ def _eval_sequence_loss(
     return val
 
 
-class OfflineConsolidator:
-    """Atomic guarded offline consolidation inside Adhara-SRG's unified PagedUnitPool."""
+class OfflineUpdater:
+    """Atomic guarded offline parameter updater inside Adhara-SRG's unified PagedUnitPool."""
 
     def __init__(
         self,
@@ -227,7 +227,7 @@ class OfflineConsolidator:
             model.train()
         return [g for _, g in writable_hits], [g for _, g in locked_hits], divergence_kl, per_unit_steer
 
-    def consolidate(
+    def update(
         self,
         model: AdharaSRG,
         correction_pairs: list[tuple[list[int], list[int]]],
@@ -237,8 +237,8 @@ class OfflineConsolidator:
         touched_slot_ids: list[int] | None = None,
         promote_slots: bool = True,
         replenish_slots: bool = True,
-    ) -> ConsolidationReport:
-        """Run guarded offline consolidation with targeted SSE override and in-place slot promotion."""
+    ) -> UpdateReport:
+        """Run guarded offline parameter update with targeted SSE override and in-place slot promotion."""
         device = model.tok_emb.weight.device
         retention = list(retention_pairs or [])
 
@@ -246,7 +246,7 @@ class OfflineConsolidator:
         pre_ret = _eval_sequence_loss(model, retention, device) if retention else 0.0
 
         if not correction_pairs:
-            return ConsolidationReport(
+            return UpdateReport(
                 accepted=True,
                 reason="no_correction_samples",
                 pre_correction_loss=pre_corr,
@@ -276,12 +276,12 @@ class OfflineConsolidator:
             target_writable = all_w[: min(4, len(all_w))]
 
         # Promote target writable slots INTO the locked pool BEFORE sparse optimization so they
-        # compete directly against locked units during consolidation (eliminates post-promotion shift).
+        # compete directly against locked units during the update (eliminates post-promotion shift).
         promo_info: dict[str, Any] = {"promoted": [], "replenished": []}
         if promote_slots and target_writable:
             promo_info = model.unit_pool.promote_slots(target_writable, replenish=replenish_slots)
 
-        # Temporarily mute remaining writable slots during offline consolidation so promoted & SSE
+        # Temporarily mute remaining writable slots during the offline update so promoted & SSE
         # locked units MUST solve the corrected tasks independently (zero resurfacing when cleared).
         remaining_writable_snap = model.unit_pool.snapshot_writable_slots()
         with torch.no_grad():
@@ -387,7 +387,7 @@ class OfflineConsolidator:
 
         if not (torch.isfinite(torch.tensor(post_corr)) and torch.isfinite(torch.tensor(post_ret))):
             self._restore_full_snapshot(model, full_snap)
-            return ConsolidationReport(
+            return UpdateReport(
                 accepted=False,
                 reason="non_finite_loss_rollback",
                 pre_correction_loss=pre_corr,
@@ -405,7 +405,7 @@ class OfflineConsolidator:
 
         if retention and ret_delta > self.max_retention_degradation:
             self._restore_full_snapshot(model, full_snap)
-            return ConsolidationReport(
+            return UpdateReport(
                 accepted=False,
                 reason=f"retention_guard_rollback(delta={ret_delta:.4f})",
                 pre_correction_loss=pre_corr,
@@ -422,9 +422,9 @@ class OfflineConsolidator:
             )
 
         recycled = model.unit_pool.recycle_unused_units() if self.enable_recycling else 0
-        return ConsolidationReport(
+        return UpdateReport(
             accepted=True,
-            reason="consolidated_and_promoted",
+            reason="updated_and_promoted",
             pre_correction_loss=pre_corr,
             post_correction_loss=post_corr,
             pre_retention_loss=pre_ret,

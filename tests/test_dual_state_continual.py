@@ -1,4 +1,4 @@
-"""End-to-end Dual-State writable-slot updates, OfflineConsolidator anti-resurfacing, and cold-process tests."""
+"""End-to-end Dual-State writable-slot updates, OfflineUpdater anti-resurfacing, and cold-process tests."""
 
 from __future__ import annotations
 
@@ -8,13 +8,13 @@ import torch
 import torch.nn.functional as F
 from fastapi.testclient import TestClient
 
-from neural.audit import cold_subprocess_eval
-from neural.config import BOS_ID, EOS_ID, SRGConfig
-from neural.consolidator import OfflineConsolidator
-from neural.model import AdharaSRG
-from neural.serve import SRGRuntime, create_app
-from neural.tokenizer import ByteBPETokenizer
-from neural.trainer import (
+from adhara_core.audit import cold_subprocess_eval
+from adhara_core.config import BOS_ID, EOS_ID, SRGConfig
+from adhara_core.updater import OfflineUpdater
+from adhara_core.model import AdharaSRG
+from adhara_core.serve import SRGRuntime, create_app
+from adhara_core.tokenizer import ByteBPETokenizer
+from adhara_core.trainer import (
     EpisodicMetaSample,
     ExpansionTrainConfig,
     train_episodic_correction_meta,
@@ -117,8 +117,8 @@ def test_dual_state_differentiable_counterfactual_meta_learning():
     assert beta_hyp < beta_fact
 
 
-def test_offline_consolidation_anti_resurfacing_and_cold_subprocess(tmp_path: Path):
-    """Full continual-correction proof: chat correction -> OfflineConsolidator -> isolated cold subprocess."""
+def test_offline_update_anti_resurfacing_and_cold_subprocess(tmp_path: Path):
+    """Full continual-correction proof: chat correction -> OfflineUpdater -> isolated cold subprocess."""
     torch.manual_seed(223)
     tok = ByteBPETokenizer(regex_version="v2")
     cfg = SRGConfig.from_preset("tiny", vocab_size=tok.vocab_size, n_steps=4, page_size=32, init_pages=2, max_pages=5, writable_slots=8)
@@ -165,7 +165,7 @@ def test_offline_consolidation_anti_resurfacing_and_cold_subprocess(tmp_path: Pa
     retention_pairs = [
         (tok.encode_chat_turn("yellow gate", ai_text=None, add_bos=True, add_eos=False), tok.encode("south", allow_special=False) + [EOS_ID]),
     ]
-    consolidator = OfflineConsolidator(
+    updater = OfflineUpdater(
         lr=1e-2,
         steps=80,
         target_correction_loss=0.05,
@@ -173,7 +173,7 @@ def test_offline_consolidation_anti_resurfacing_and_cold_subprocess(tmp_path: Pa
         max_retention_degradation=0.15,
         split_top_locked=None,
     )
-    crep = consolidator.consolidate(
+    urep = updater.update(
         model,
         correction_pairs,
         retention_pairs=retention_pairs,
@@ -182,11 +182,11 @@ def test_offline_consolidation_anti_resurfacing_and_cold_subprocess(tmp_path: Pa
         promote_slots=True,
         replenish_slots=True,
     )
-    assert crep.accepted, crep
-    assert crep.post_correction_loss < crep.pre_correction_loss
-    assert len(crep.promoted_slots) >= 1
-    assert len(crep.replenished_slots) == len(crep.promoted_slots)
-    assert len(crep.split_children) >= 1
+    assert urep.accepted, urep
+    assert urep.post_correction_loss < urep.pre_correction_loss
+    assert len(urep.promoted_slots) >= 1
+    assert len(urep.replenished_slots) == len(urep.promoted_slots)
+    assert len(urep.split_children) >= 1
 
     p0_v_after = model.unit_pool.pages[0].V.detach()
     unchanged = int(((p0_v_before - p0_v_after).abs().amax(dim=(1, 2)) == 0.0).sum().item())
@@ -212,7 +212,7 @@ def test_offline_consolidation_anti_resurfacing_and_cold_subprocess(tmp_path: Pa
 
 
 def test_retention_guard_atomic_rollback():
-    """Verify OfflineConsolidator atomically rolls back all weights and page count if RetentionGuard triggers."""
+    """Verify OfflineUpdater atomically rolls back all weights and page count if RetentionGuard triggers."""
     torch.manual_seed(229)
     tok = ByteBPETokenizer(regex_version="v2")
     cfg = SRGConfig.from_preset("tiny", vocab_size=tok.vocab_size, n_steps=4, page_size=32, init_pages=2, writable_slots=8)
@@ -227,16 +227,16 @@ def test_retention_guard_atomic_rollback():
     corr = [(tok.encode_chat_turn("a", ai_text=None), tok.encode("x") + [EOS_ID])]
     ret = [(tok.encode_chat_turn("b", ai_text=None), tok.encode("y") + [EOS_ID])]
 
-    consolidator = OfflineConsolidator(
+    updater = OfflineUpdater(
         lr=5e-3,
         steps=5,
         retention_weight=0.0,
         max_retention_degradation=-1e6,
         split_top_locked=4,
     )
-    crep = consolidator.consolidate(model, corr, retention_pairs=ret)
-    assert not crep.accepted
-    assert "rollback" in crep.reason
+    urep = updater.update(model, corr, retention_pairs=ret)
+    assert not urep.accepted
+    assert "rollback" in urep.reason
     assert model.unit_pool.num_pages == pre_pages
     with torch.no_grad():
         post_logits = model(x_probe, update_stats=False)["logits"]

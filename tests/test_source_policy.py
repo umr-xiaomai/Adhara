@@ -10,7 +10,7 @@ import tree_sitter_javascript
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ("neural", "scripts", "deploy", "tests", ".github")
+SOURCES = ("adhara_core", "scripts", "tests", ".github")
 FORBIDDEN = {"re", "regex", "re2", "sre_compile", "sre_parse", "pcre", "pcre2"}
 COMMANDS = {"grep", "egrep", "pgrep", "pkill", "rg", "awk", "sed", "expr"}
 

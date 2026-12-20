@@ -4,7 +4,7 @@ set -euo pipefail
 CORPUS_DIR="${1:?Usage: bash scripts/run_0.1b_to_0.3b.sh <corpus_dir> <out_dir>}"
 OUT_DIR="${2:?Usage: bash scripts/run_0.1b_to_0.3b.sh <corpus_dir> <out_dir>}"
 
-# Progressive SSE schedule: expand from 3 pages (0.104B-A0.052B) to 11 pages (0.314B-A0.052B)
+# Progressive SSE schedule: expand from 3 pages (102.58M init) to 11 pages (312.56M max, 50.09M active unique)
 # at constant active compute per token.
 python scripts/train_srg.py \
   --preset verify_0.1b \

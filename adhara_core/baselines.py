@@ -1,4 +1,4 @@
-"""Matched-compute baseline architectures for fair 3-arm benchmarking against Adhara 3.0.
+"""Matched-compute baseline architectures for fair 3-arm benchmarking against Adhara-SRG.
 
 Provides:
 1. BaselineDenseTransformer: Standard layered causal Transformer matching active compute.
