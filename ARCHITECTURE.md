@@ -58,7 +58,7 @@ Each non-reentrant checkpoint segment binds its own first-entry flag. Only the o
 
 ### 3.2 Supervised writer training
 
-`scripts/train_srg.py --stage all` runs language pretraining and `train_episodic_correction_meta`. `--stage pretrain` skips the latter. `--stage meta --model-dir PATH` loads an existing portable checkpoint. Explicit `--meta-file` rows contain `teach`, `query`, `answer` and optional `distractor` and `should_write`. A teaching turn produces a differentiable slot overlay. The answer loss is computed on a separate prompt without history. A negative episode penalizes the write gates. Training updates all trainable parameters and sets `online_write_trained` only after supervised writer gradients. `model.pt` carries this flag. The in-memory update path and the writer training path are tested separately.
+`scripts/train_srg.py --stage all` runs language pretraining and `train_episodic_correction_meta`. `--stage pretrain` skips the latter. `--stage meta --model-dir PATH` loads an existing portable checkpoint. Explicit `--meta-file` rows contain `teach`, `query`, `answer` and optional `distractor`, `category` and `should_write`. A teaching turn produces a differentiable slot overlay. The answer loss is computed on a separate prompt without history. A negative episode penalizes the write gates. Categories balance the batch sampler. `--gate-weight` adds BCE on the peak slot gate. `--writer-only` selects the writer parameters. By default training updates all trainable parameters. It sets `online_write_trained` only after supervised writer gradients. `model.pt` carries this flag. The in-memory update path and the writer training path are tested separately.
 
 ### 3.3 Bounded growth and activation accounting
 
@@ -83,6 +83,8 @@ result = OfflineUpdater(min_correction_improvement=0.0, max_retention_degradatio
     retention_val_pairs=holdout,
 )
 ```
+
+The following sequence describes the SSE path. Section 8 covers the contextual update, which replaces localized SSE training with a matrix correction and keeps the acceptance checks.
 
 1. Capture the full snapshot before any evaluation. Measure live baseline losses. Identify candidate units from actual answer-span routing steps.
 2. Promote writable rows, reserve replacements and mute remaining writable outputs. Split eligible parents. Restrict AdamW gradients to editable rows. Only the correction set and optional protection set enter the optimization loss.
@@ -278,3 +280,409 @@ The worker snapshots the live revision under a lock and trains a private model o
 Publication under the lock stages files next to the destination. The first publication renames the new directory. For subsequent publications the configuration and tokenizer must match and only `model.pt` is atomically replaced. The in-memory reference changes after successful publication. Restart with the published directory. A single worker owns the directory. Queues are volatile, and the service supplies neither authentication nor per-user weight isolation.
 
 The service regression covers a byte-level multi-token edit, a held-out prompt and an independent CPU reload. Three additional runs started from the aligned pre-edit checkpoints for seeds 42–44, explicitly enabled the experimental writer, supplied one confirmed premise, used idle publication and reloaded all three checkpoints in fresh CPU processes. Each produced 8/8 correct answers across the edited and control families. The supplied label drives durable learning. These runs check orchestration with a forced writer and do not measure unassisted truth selection.
+
+## 8. Multi-relation transfer
+
+### Continuous transitions
+
+```mermaid
+flowchart LR
+    Q[Current tokens] --> S[SequenceOpPool]
+    S --> U[PagedUnitPool]
+    S --> X[Residual stream]
+    U --> X
+    X --> F[Contextual content and role]
+    Q --> F
+    F --> W[Shared span transition]
+    W --> L[Continuous prediction]
+    L -->|Next read| F
+    L -->|Next routing state| S
+    L --> M[Learned read and offset weights]
+    X --> LM[Language logits]
+    M --> LM
+    C[Confirmed premise and answer] --> O[Offline low-rank update]
+    P[Optional training second moment] --> O
+    O -->|Guarded publication| W
+```
+
+`contextual_routing=True` selects [SpanTransition](adhara_core/contextual.py) alongside the standard sequence, paged unit and residual computation. The separate aligned path is retained for reproducing section 6. The two configurations are mutually exclusive. The new path uses tied embeddings.
+
+At each step the input to the unit pool includes the sequence residual. The unit dispatch state combines the incoming state, projected contextual input and the sequence transition. Trace and deferred routing statistics record the actual state passed to the pool. The span encoder then combines token features with updated residual and route features. Learned causal attention pools content and a step-specific cue. A shared projection forms the role vector. The first read pools the current document. Later reads pool the preceding continuous prediction, including its uncertain offsets. The projected mean prediction also feeds the next routing step.
+
+For width $d$, role rank $r$ and forecast width $L$, a normalized content vector and a normalized role vector produce a length $rd$ address. Optional pairwise interactions multiply each coordinate of the outer product by a shifted content component scaled by `span_interaction` and $\sqrt{d}$, plus one, then normalize the result. This lets two phrases with overlapping constituents produce distinct addresses without increasing the input size. A single shared matrix $W$ of size $Ld \times rd$ predicts a continuous span. Vocabulary projections occur at readout and in losses. The diagnostic decoder also projects individual spans to text, but those tokens never feed another step.
+
+Learned energies give a soft distribution over the available reads. The model still executes its configured step budget. A separate causal mixture combines overlapping forecasts for the current position. It can reuse at most $L-1$ preceding forecasts and cannot cross a document boundary. Attention keys and values for the current document still grow with its length. The span prediction adds to ordinary residual logits. `--gated-context` optionally learns three signed residual scales for dispatch, feedback and readout from a zero start. Section 8 transfer runs use full coupling. Section 9 measures both settings in language training.
+
+### Training and held-out entities
+
+`multi_rel_v3` is the default in [bench_transfer.py](scripts/bench_transfer.py). Each seed resamples phrase assignments as well as model initialization. The first 48 people supply 144 training chains. Another 24 people supply 72 held-out chains for the 50-edit runs. Each person has three distinct relations. Full phrases are unique within each domain, while individual words deliberately recur. The v2 byte BPE learns only from training examples and atomic premises. People, attributes and targets each encoded to two or three tokens. The model has approximately 2.0M parameters, two reads, width 128, route width 64, two sequence selections, six unit selections and four forecast offsets including the end marker for the longest answer.
+
+The [training curriculum](scripts/multi_rel.py) uses 360 steps. The first seventh trains on atomic prompts. Subsequent batches resample both links on training people and supply only their composition prompts. During the final fifth the support set also includes the held-out atomic premises. The fraction of pairwise content interactions rises from zero to full strength between 32% and 62% of training. A common trainable bias initially favors earlier reads. No per-example depth targets, frozen embeddings or answer-equivalence groups enter this run.
+
+Each temporary training transition uses three differentiable gradient steps on multi-token CE at the first response position, followed by a damped linear solve on the support addresses. Query training differentiates through this solve with autoregressive CE and auxiliary future-token CE. The final fit of $W$ uses all 432 canonical atomic pairs. Consequently this measures a synthetic episodic curriculum with known support and query partitions. It does not show that ordinary text pretraining learns this operator. Changing the world in each batch prevents a fixed person-to-result mapping from predicting the training target. The person prompts still name the intermediate relation, and the alternative wording recombines familiar expressions. Test people never receive a composition target during training or editing.
+
+### Edits and controls
+
+For each teacher-forced target chunk the updater takes the learned depth-weighted address and forecast. It optimizes normalized latent predictions against token CE for up to 24 steps, preserves masked offsets, restores the original vector norms and lifts the change into $W$. For row addresses $K$, desired changes $D$ and a positive definite metric inverse $P$, the update is
+
+$$
+\Delta W = D^\top (K P K^\top + \Lambda)^{-1} K P .
+$$
+
+The solve uses a diagonal ridge. Its rank is bounded by the number of chunks. For the reported edits, a target plus its end marker fits in one chunk. Address and depth dependence on the updated matrix makes this a local approximation. The updater re-evaluates the complete model under both muted and live slots and rolls back on rejection. No rows split, promote or grow on this path. Explicit slot promotion inputs, protection training pairs or disabling the local rule still request the legacy path.
+
+- The ordinary rule uses the identity metric. The optional `--precondition` comparison uses the same fitted checkpoint and estimates $P=0.03(0.03 I + \sum_i k_i k_i^\top)^{-1}$ once from the 432 canonical training prompts, including the held-out atomic prompts. This second moment has 4,194,304 FP32 elements, or 16 MiB. It stays in the offline optimizer, outside the inference checkpoint. It stores no per-example rows or answers. It costs quadratic space in address width and should be recomputed after changing the encoder. Report this prior separately from the unconditioned rule.
+- In both comparisons A receives no validation or replay examples during edits. B receives 143 other atomic premises for loss validation only, replacing prior accepted versions in its bank. The default maximum mean CE increase is 0.08. All requested edits count even when the guard declines one. The service uses its own stricter decoded checks.
+- Each track starts two independent streams from identical weights. One revises the first rule three times. The other changes 50 distinct rules, cycling through relations and people. The new values are a within-relation permutation. All answer versions are multi-token phrases. Each update receives just one attribute question and a new value. The same 50-round stream supplies prefixes at 1, 5 and 25. Larger runs expand the entity set for up to 100 edits.
+- The parent zeros all writable keys and U/G/V/E rows and saves a portable checkpoint after every request. A fresh isolated CPU interpreter takes the checkpoint and the 288 prompts and performs greedy decoding with a ten-token cap. It never receives gold answers, the optimizer or the training bank. Exact string comparisons happen in the parent. Failed baselines are marked and still evaluated as diagnostics. No seed is discarded.
+
+### Before editing and causal tests
+
+Each count below is out of 72. B/D/I/P denote binding, direct, inference and paraphrase. The intermediate column decodes the first latent span of the inference prompt. Nearest counts how often the second address matches the right direct address by cosine among all 72 candidates. The mismatch rolls by one person within the same relation. The depth column gives mean probability on the final read for direct and inference prompts. `ablate_feedback` cuts the span feedback while preserving the first read. `ablate_transitions` also removes the shared span output and unit and sequence transition outputs. Only the former isolates dependence on intermediate feedback.
+
+| Seed | B / D / I / P | Intermediate | Nearest | Matched cosine | Mismatch | Final read D / I | Cut feedback B / D / I / P | Cut transitions B / D / I / P | Parameters |
+|---|---|---:|---:|---:|---:|---|---|---|---:|
+| 42 | 72 / 72 / 72 / 72 | 72 | 72 | 0.9745 | 0.1284 | 0.0633 / 0.9867 | 72 / 72 / 0 / 0 | 0 / 0 / 0 / 0 | 1,995,790 |
+| 43 | 72 / 72 / 72 / 72 | 72 | 72 | 0.9855 | 0.1237 | 0.0647 / 0.9901 | 72 / 72 / 0 / 0 | 0 / 0 / 0 / 0 | 1,995,406 |
+| 44 | 72 / 72 / 72 / 72 | 72 | 72 | 0.9819 | 0.1400 | 0.0645 / 0.9877 | 72 / 72 / 0 / 0 | 0 / 0 / 0 / 0 | 1,996,046 |
+| 45 | 72 / 72 / 72 / 72 | 72 | 72 | 0.9849 | 0.1222 | 0.0403 / 0.9889 | 72 / 72 / 0 / 0 | 0 / 0 / 0 / 0 | 1,996,174 |
+| 46 | 72 / 72 / 72 / 72 | 72 | 72 | 0.9801 | 0.1611 | 0.0492 / 0.9865 | 72 / 72 / 0 / 0 | 0 / 0 / 0 / 0 | 1,996,430 |
+
+The initial static seed-42 development run learned all 72 bindings and direct premises but scored 0/72 on both inference phrasings. Alternating atomic training and local updates raised both to 1/72 with mean matched cosine 0.403. A larger support curriculum without the final content interaction read 69/72 intermediate attributes but scored 5/72 on inference. Its matched cosine was 0.760. These development runs changed multiple settings. They motivate the continuous-address diagnosis. The feedback ablations above use identical checkpoints and isolate the effect of removing the intermediate signal. Seeds 45 and 46 were reserved until the main training and editing settings were fixed. Additional optimizer and writer comparisons are exploratory.
+
+### Distinct edits with the ordinary minimum-norm rule
+
+D / I / P give correct counts out of the number of requested edits. Old counts any prior value across those three questions. Retained includes all initially correct untouched probes, including every binding. Crosstalk counts previously correct inference and paraphrase answers lost on other untouched relations of a person whose rule changed. The population shrinks when more relations of the same person are edited. First gives three exact correctness bits in D/I/P order for the first edit at the current round. Conditional I counts correct inference among edits with a correct new direct answer and a correct pre-edit inference. These are snapshots, so a previous miss can recover later.
+
+| Seed | Track | Edits | Accepted | D / I / P | Old | Retained | Crosstalk | First | Conditional I | Cut feedback D / I / P | Cut transitions D / I / P |
+|---|---|---:|---:|---|---:|---:|---:|---|---:|---|---|
+| 42 | A | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 42 | A | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 42 | A | 25 | 25 | 24 / 25 / 25 | 0/75 | 207/213 | 4/94 | `111` | 24/24 | 24 / 0 / 0 | 0 / 0 / 0 |
+| 42 | A | 50 | 50 | 43 / 42 / 42 | 3/150 | 135/138 | 2/44 | `111` | 42/43 | 43 / 0 / 0 | 0 / 0 / 0 |
+| 42 | B | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 42 | B | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 42 | B | 25 | 25 | 24 / 25 / 25 | 0/75 | 207/213 | 4/94 | `111` | 24/24 | 24 / 0 / 0 | 0 / 0 / 0 |
+| 42 | B | 50 | 50 | 43 / 42 / 42 | 3/150 | 135/138 | 2/44 | `111` | 42/43 | 43 / 0 / 0 | 0 / 0 / 0 |
+| 43 | A | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 43 | A | 5 | 5 | 5 / 5 / 5 | 0/15 | 270/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 43 | A | 25 | 25 | 24 / 24 / 24 | 0/75 | 204/213 | 6/94 | `111` | 24/24 | 23 / 0 / 0 | 0 / 0 / 0 |
+| 43 | A | 50 | 50 | 40 / 41 / 41 | 0/150 | 135/138 | 2/44 | `011` | 39/40 | 39 / 0 / 0 | 0 / 0 / 0 |
+| 43 | B | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 43 | B | 5 | 5 | 5 / 5 / 5 | 0/15 | 270/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 43 | B | 25 | 25 | 24 / 24 / 24 | 0/75 | 204/213 | 6/94 | `111` | 24/24 | 23 / 0 / 0 | 0 / 0 / 0 |
+| 43 | B | 50 | 50 | 40 / 41 / 41 | 0/150 | 135/138 | 2/44 | `011` | 39/40 | 39 / 0 / 0 | 0 / 0 / 0 |
+| 44 | A | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 44 | A | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 44 | A | 25 | 25 | 23 / 24 / 24 | 0/75 | 210/213 | 2/94 | `011` | 23/23 | 23 / 0 / 0 | 0 / 0 / 0 |
+| 44 | A | 50 | 50 | 40 / 39 / 39 | 3/150 | 134/138 | 4/44 | `111` | 39/40 | 40 / 0 / 0 | 0 / 0 / 0 |
+| 44 | B | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 44 | B | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 44 | B | 25 | 25 | 23 / 24 / 24 | 0/75 | 210/213 | 2/94 | `011` | 23/23 | 23 / 0 / 0 | 0 / 0 / 0 |
+| 44 | B | 50 | 50 | 40 / 39 / 39 | 3/150 | 134/138 | 4/44 | `111` | 39/40 | 40 / 0 / 0 | 0 / 0 / 0 |
+| 45 | A | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 45 | A | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 45 | A | 25 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 | 25 / 0 / 0 | 0 / 0 / 0 |
+| 45 | A | 50 | 50 | 43 / 42 / 41 | 0/150 | 132/138 | 4/44 | `000` | 41/43 | 44 / 0 / 0 | 0 / 0 / 0 |
+| 45 | B | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 45 | B | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 45 | B | 25 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 | 25 / 0 / 0 | 0 / 0 / 0 |
+| 45 | B | 50 | 50 | 43 / 42 / 41 | 0/150 | 132/138 | 4/44 | `000` | 41/43 | 44 / 0 / 0 | 0 / 0 / 0 |
+| 46 | A | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 46 | A | 5 | 5 | 5 / 5 / 5 | 0/15 | 271/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 46 | A | 25 | 25 | 21 / 22 / 22 | 0/75 | 210/213 | 2/94 | `111` | 21/21 | 21 / 0 / 0 | 0 / 0 / 0 |
+| 46 | A | 50 | 50 | 43 / 43 / 43 | 3/150 | 135/138 | 2/44 | `111` | 43/43 | 43 / 0 / 0 | 0 / 0 / 0 |
+| 46 | B | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 46 | B | 5 | 5 | 5 / 5 / 5 | 0/15 | 271/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 46 | B | 25 | 25 | 21 / 22 / 22 | 0/75 | 210/213 | 2/94 | `111` | 21/21 | 21 / 0 / 0 | 0 / 0 / 0 |
+| 46 | B | 50 | 50 | 43 / 43 / 43 | 3/150 | 135/138 | 2/44 | `111` | 43/43 | 43 / 0 / 0 | 0 / 0 / 0 |
+
+The two tracks produced identical answers throughout the 50 rounds for each seed. B accepted every update. The mean loss threshold missed individual failures. At 25 edits each track scored 120/125 on both inference phrasings and lost 14/470 same-person controls. At 50, 207/250 inference answers survived. Among the 209 correct direct answers, 204 also had correct inference. Three additional correct inferences came from cases with a wrong direct answer. The first direct and inference answers both survived on three of five seeds. The main 50-edit failure was preserving edited facts under later updates. Nine of 750 answers reverted to old values. Most errors were other strings.
+
+In the separate repeated revision stream, each seed and track scored 1/1 on each of the three question types after each of the three revisions. Historical hits at the three rounds were 0/3, 0/3 and 0/3 per seed and track. At the final revision none of the three earlier values appeared. The two other relations of the same person retained 4/4 inference and paraphrase answers at each round.
+
+The first misses in the full 50-round logs occurred at the following rounds. Both tracks produced the same outputs. A dash means the failure never occurred.
+
+| Seed | Lost any control | Missed any edited direct | Missed any edited inference | Same-person crosstalk | First edit lost direct or inference | Old value resurfaced |
+|---|---:|---:|---:|---:|---:|---:|
+| 42 | 6 | 24 | 32 | 16 | — | 33 |
+| 43 | 4 | 20 | 20 | 6 | 45 | — |
+| 44 | 16 | 16 | 13 | 18 | 13 | 38 |
+| 45 | 27 | 26 | 26 | 27 | 50 | — |
+| 46 | 3 | 9 | 9 | 13 | — | 28 |
+
+The first edit stayed correct without interruption on two of five seeds. On seed 44 it failed at round 13, yet was correct at round 50. Rechecking the first edit at a single milestone can overstate continuous retention.
+
+### Distinct edits with an offline inverse second moment
+
+| Seed | Track | Edits | Accepted | D / I / P | Old | Retained | Crosstalk | First | Conditional I | Cut feedback D / I / P | Cut transitions D / I / P |
+|---|---|---:|---:|---|---:|---:|---:|---|---:|---|---|
+| 42 | A | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 42 | A | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 42 | A | 25 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 | 25 / 0 / 0 | 0 / 0 / 0 |
+| 42 | A | 50 | 50 | 50 / 50 / 50 | 0/150 | 138/138 | 0/44 | `111` | 50/50 | 50 / 0 / 0 | 0 / 0 / 0 |
+| 42 | B | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 42 | B | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 42 | B | 25 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 | 25 / 0 / 0 | 0 / 0 / 0 |
+| 42 | B | 50 | 50 | 50 / 50 / 50 | 0/150 | 138/138 | 0/44 | `111` | 50/50 | 50 / 0 / 0 | 0 / 0 / 0 |
+| 43 | A | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 43 | A | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 43 | A | 25 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 | 25 / 0 / 0 | 0 / 0 / 0 |
+| 43 | A | 50 | 50 | 50 / 50 / 50 | 0/150 | 138/138 | 0/44 | `111` | 50/50 | 50 / 0 / 0 | 0 / 0 / 0 |
+| 43 | B | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 43 | B | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 43 | B | 25 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 | 25 / 0 / 0 | 0 / 0 / 0 |
+| 43 | B | 50 | 50 | 50 / 50 / 50 | 0/150 | 138/138 | 0/44 | `111` | 50/50 | 50 / 0 / 0 | 0 / 0 / 0 |
+| 44 | A | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 44 | A | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 44 | A | 25 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 | 25 / 0 / 0 | 0 / 0 / 0 |
+| 44 | A | 50 | 50 | 50 / 50 / 50 | 0/150 | 138/138 | 0/44 | `111` | 50/50 | 50 / 0 / 0 | 0 / 0 / 0 |
+| 44 | B | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 44 | B | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 44 | B | 25 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 | 25 / 0 / 0 | 0 / 0 / 0 |
+| 44 | B | 50 | 50 | 50 / 50 / 50 | 0/150 | 138/138 | 0/44 | `111` | 50/50 | 50 / 0 / 0 | 0 / 0 / 0 |
+| 45 | A | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 45 | A | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 45 | A | 25 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 | 25 / 0 / 0 | 0 / 0 / 0 |
+| 45 | A | 50 | 50 | 50 / 50 / 50 | 0/150 | 138/138 | 0/44 | `111` | 50/50 | 50 / 0 / 0 | 0 / 0 / 0 |
+| 45 | B | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 45 | B | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 45 | B | 25 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 | 25 / 0 / 0 | 0 / 0 / 0 |
+| 45 | B | 50 | 50 | 50 / 50 / 50 | 0/150 | 138/138 | 0/44 | `111` | 50/50 | 50 / 0 / 0 | 0 / 0 / 0 |
+| 46 | A | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 46 | A | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 46 | A | 25 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 | 25 / 0 / 0 | 0 / 0 / 0 |
+| 46 | A | 50 | 50 | 50 / 50 / 50 | 0/150 | 138/138 | 0/44 | `111` | 50/50 | 50 / 0 / 0 | 0 / 0 / 0 |
+| 46 | B | 1 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 | 1 / 0 / 0 | 0 / 0 / 0 |
+| 46 | B | 5 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 | 5 / 0 / 0 | 0 / 0 / 0 |
+| 46 | B | 25 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 | 25 / 0 / 0 | 0 / 0 / 0 |
+| 46 | B | 50 | 50 | 50 / 50 / 50 | 0/150 | 138/138 | 0/44 | `111` | 50/50 | 50 / 0 / 0 | 0 / 0 / 0 |
+
+Using the 432-prompt statistic, both tracks accepted every request and produced identical answers. All 50 rounds retained every edited answer and control on all five seeds, including rounds between the milestones. The three successive revisions also yielded the latest value for all three questions after each change, with no old answers. The first and second tracks each have 45 correct answers out of 45 revision probes. No edit added a page, and every edit used one address. Removing feedback at the 50-edit milestone preserved 250/250 direct answers but eliminated all 250 inference and 250 paraphrase hits per track.
+
+The plain update changes a second forecast in proportion to the dot product of its address with the edited address. Overlapping phrases can therefore disturb old forecasts even when the update has the smallest Euclidean norm. The inverse second moment replaces this dot product with a scaled inner product that discounts directions widely used by the calibration prompts. The comparison holds initial weights and edit order fixed. This measures an offline optimizer with access to the atomic training distribution. It does not establish immunity to interference on unseen domains.
+
+### Calibration restricted to the training families
+
+A further Track A run used only the 288 canonical prompts of the 48 training people to estimate the inverse second moment. It excluded the held-out atomic prompts from calibration. All variants start from bitwise identical pre-edit state dictionaries for each seed. The underlying model still learned the held-out atomic premises. This isolates the effect of calibration coverage. At 50 edits the restricted statistic gave 245/250 direct, 244/250 inference and 245/250 paraphrase hits, 0/750 old values, 682/690 retained controls, 6/220 crosstalk and 5/5 first edits retained. It improved on the identity metric but did not reproduce the perfect score from full calibration. The separate repeated revisions again produced 45/45 latest values.
+
+| Seed | A edits | D / I / P | Old | Retained | Crosstalk | First | Conditional I |
+|---|---:|---|---:|---:|---:|---|---:|
+| 42 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 |
+| 42 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 |
+| 42 | 25 | 25 / 25 / 25 | 0/75 | 210/213 | 2/94 | `111` | 25/25 |
+| 42 | 50 | 50 / 50 / 50 | 0/150 | 138/138 | 0/44 | `111` | 50/50 |
+| 43 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 |
+| 43 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 |
+| 43 | 25 | 24 / 24 / 24 | 0/75 | 201/213 | 8/94 | `111` | 24/24 |
+| 43 | 50 | 48 / 48 / 48 | 0/150 | 135/138 | 2/44 | `111` | 48/48 |
+| 44 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 |
+| 44 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 |
+| 44 | 25 | 25 / 25 / 25 | 0/75 | 210/213 | 2/94 | `111` | 25/25 |
+| 44 | 50 | 48 / 47 / 48 | 0/150 | 135/138 | 2/44 | `111` | 46/48 |
+| 45 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 |
+| 45 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 |
+| 45 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 |
+| 45 | 50 | 50 / 50 / 50 | 0/150 | 138/138 | 0/44 | `111` | 50/50 |
+| 46 | 1 | 1 / 1 / 1 | 0/3 | 285/285 | 0/4 | `111` | 1/1 |
+| 46 | 5 | 5 / 5 / 5 | 0/15 | 273/273 | 0/20 | `111` | 5/5 |
+| 46 | 25 | 25 / 25 / 25 | 0/75 | 213/213 | 0/94 | `111` | 25/25 |
+| 46 | 50 | 49 / 49 / 49 | 0/150 | 136/138 | 2/44 | `111` | 48/49 |
+
+### How much did unrelated forecasts move?
+
+Comparing initial and final Track A state dictionaries after 50 edits shows that only `contextual.transition.weight` changed in all 15 runs. For each seed, take the 72 untouched bindings and 22 unedited direct questions. Stack their original depth-weighted addresses into $K_0$. The following drift is the Frobenius norm of $K_0 (W_{50}-W_0)^\top$ divided by the norm of $K_0 W_0^\top$. These fixed-address measurements isolate changes to the transition. Actual decoding can also change the addresses.
+
+| Seed | Plain drift | Training families only | All atomic prompts |
+|---|---:|---:|---:|
+| 42 | 0.2897 | 0.2242 | 0.0237 |
+| 43 | 0.2983 | 0.2099 | 0.0220 |
+| 44 | 0.3497 | 0.2290 | 0.0246 |
+| 45 | 0.2918 | 0.2122 | 0.0206 |
+| 46 | 0.3173 | 0.2407 | 0.0251 |
+| Mean | 0.30935 | 0.22321 | 0.02321 |
+
+Mean per-edit Frobenius norms were 1.94107, 2.95489 and 3.17097 in the same order. The smallest unweighted change to the parameters produced the largest change to unrelated predictions. Address overlap and calibration coverage better explain these retention results.
+
+### Intervening on the intermediate representation
+
+[probe_transition.py](scripts/probe_transition.py) reopens the pre-edit and 50-edit checkpoints from Track A with full calibration. It first verifies that normal generation reproduces the saved answers. Then, on the last prompt position only, it substitutes the first latent span of the previous person in the same relation for the content input of the second read. The original question, residual and routing stream stay in place. The donor order is fixed before scoring. The child receives only prompt pairs. The scorer excludes pairs whose expected output strings are identical. In a separate intervention both sequence outputs are zeroed at every step without changing the model parameters.
+
+| Seed | Edits | No sequence B / D / I / P out of 72 | Swapped I matches donor | Swapped P matches donor | Swapped D matches original |
+|---|---:|---|---:|---:|---:|
+| 42 | 0 | 71 / 69 / 29 / 24 | 72/72 | 72/72 | 72/72 |
+| 42 | 50 | 72 / 69 / 27 / 24 | 70/70 | 70/70 | 70/70 |
+| 43 | 0 | 71 / 59 / 71 / 71 | 72/72 | 72/72 | 72/72 |
+| 43 | 50 | 72 / 49 / 71 / 71 | 71/71 | 71/71 | 71/71 |
+| 44 | 0 | 72 / 69 / 13 / 16 | 72/72 | 72/72 | 72/72 |
+| 44 | 50 | 72 / 69 / 11 / 13 | 71/71 | 71/71 | 71/71 |
+| 45 | 0 | 72 / 71 / 66 / 62 | 72/72 | 72/72 | 72/72 |
+| 45 | 50 | 72 / 71 / 65 / 64 | 70/70 | 70/70 | 70/70 |
+| 46 | 0 | 0 / 17 / 66 / 65 | 72/72 | 72/72 | 72/72 |
+| 46 | 50 | 0 / 23 / 66 / 66 | 70/70 | 70/70 | 70/70 |
+
+Both inference phrasings followed the donor in 360/360 distinguishable pairs before editing and 352/352 after 50 changes. Direct answers kept the recipient value in all distinguishable pairs. Eight post-edit pairs shared a target and were excluded from the swap scores. Suppressing sequence outputs reduced inference to 245/360 before editing and 240/360 afterward. Individual seeds vary sharply in how much they rely on the sequence operators.
+
+### Additional diagnostic on seed 47
+
+Seed 47 had produced an intermediate answer in v2. A separate v3 retraining run tested the first five changes. The following rows break down all 72 pre-edit chains. The final read column gives its mean weight on inference prompts. The cosine compares the first address of the direct question to the second address of the corresponding inference.
+
+| Relation | Intermediate /24 | Inference /24 | Nearest /24 | Final read | Cosine |
+|---|---:|---:|---:|---:|---:|
+| Badge | 0 | 20 | 21 | 0.9829 | 0.1722 |
+| Team | 24 | 24 | 24 | 0.9827 | 0.9583 |
+| Shift | 24 | 24 | 24 | 0.9809 | 0.9624 |
+
+Both atomic tasks were 72/72. Inference and paraphrase were each 68/72. For the first changed rule, the direct-to-inference address cosine was 0.0554 despite a 0.9836 final read weight and a correct original inference. The poor address overlap helps explain why a local change failed to propagate. Intermediate decoding is a diagnostic, and an opaque continuous vector can still produce a correct final answer. A high initial composition score alone can miss this failure.
+
+| Rule | Track | Stream | D / I / P | Old | Retained | Crosstalk | First |
+|---|---|---|---|---:|---:|---:|---|
+| Plain | A | 5 distinct | 5 / 3 / 3 | 1/15 | 265/265 | 0/18 | `100` |
+| Plain | B | 5 distinct | 5 / 3 / 3 | 1/15 | 265/265 | 0/18 | `100` |
+| Preconditioned | A | 5 distinct | 5 / 4 / 4 | 0/15 | 265/265 | 0/18 | `100` |
+| Preconditioned | B | 5 distinct | 5 / 4 / 4 | 0/15 | 265/265 | 0/18 | `100` |
+
+For both rules and both tracks the first change and all three isolated revisions scored 1 / 0 / 0. Per track the plain revisions hit old values 3/9 times. The preconditioned revisions had 0/9 historical hits but missed all six indirect answers and lost one of 277 controls at the second revision. Zero old answers alone cannot establish successful revision. With the slot writer, seed 47 triggered on 7/12 statements, 9/12 corrections, 0/12 hypotheticals and 0/12 chat turns. Immediate recall was 0/12. Confirmed publication scored 1 / 0 / 0 and retained 277/277 controls. This diagnostic is separate from the five-seed results.
+
+### Questions without the intermediate relation
+
+The main inference template names the intermediate relation in the question. [bench_implicit.py](scripts/bench_implicit.py) removes this phrase, leaving only the person and the requested result. It asks both `{person} has which {result}?` and `{person} is assigned what {result}?` without changing the underlying facts or the atomic question. These extra runs use Track A and the 432-prompt preconditioner. The original checkpoint answers all prompted questions again in the same cold process to check that the outputs match the original report. Each run scores 72 chains at baseline and 50 edited chains at the last round.
+
+For a separate intervention, the language model receives 96 further AdamW steps with learning rate 0.0005. Each batch contains 24 implicit questions in the first wording, 12 questions with the intermediate relation and 12 atomic questions. All examples come from the 48 training people. Only answer cross-entropy is used. All language parameters can change. The writer remains disabled and writable parameters are zeroed before evaluation. A new metric is estimated from the canonical atomic prompts after training. Each edit receives the same single premise as the main test. A new process decodes 432 prompts per round, covering both implicit and explicit questions. No held-out composition target enters the training or update losses.
+
+In both tables, zero edits means 72 initial chains. Later D / I / P counts use the number of requested edits as the denominator. The explicit column evaluates the original prompts on the same weights. The last read value is averaged over all 72 implicit inference prompts. A 0/0 ratio means no eligible probes. Retention and crosstalk are conditional on success at baseline.
+
+**Original weights**
+
+| Seed | Edits | Initial bindings | D / I / P | Explicit I / P | Retained | Crosstalk | Old | Conditional I | Cut feedback I / P | Last read I | First |
+|---|---:|---:|---|---|---:|---:|---:|---:|---|---:|---|
+| 42 | 0 | 72 | 72 / 4 / 35 | 72 / 72 | — | — | — | — | 0 / 0 | 0.4607 | — |
+| 42 | 50 | — | 50 / 0 / 21 | 50 / 50 | 104/106 | 2/12 | 0/150 | 0/2 | 0 / 0 | 0.4605 | `101` |
+| 43 | 0 | 72 | 72 / 0 / 0 | 72 / 72 | — | — | — | — | 0 / 0 | 0.2088 | — |
+| 43 | 50 | — | 50 / 0 / 0 | 50 / 50 | 94/94 | 0/0 | 0/150 | 0/0 | 0 / 0 | 0.2099 | `100` |
+| 44 | 0 | 72 | 72 / 0 / 0 | 72 / 72 | — | — | — | — | 0 / 0 | 0.2069 | — |
+| 44 | 50 | — | 50 / 0 / 0 | 50 / 50 | 94/94 | 0/0 | 0/150 | 0/0 | 0 / 0 | 0.2071 | `100` |
+| 45 | 0 | 72 | 72 / 0 / 2 | 72 / 72 | — | — | — | — | 0 / 0 | 0.2216 | — |
+| 45 | 50 | — | 50 / 0 / 5 | 50 / 50 | 94/95 | 1/1 | 0/150 | 0/0 | 0 / 0 | 0.221 | `100` |
+| 46 | 0 | 72 | 72 / 0 / 0 | 72 / 72 | — | — | — | — | 0 / 0 | 0.0877 | — |
+| 46 | 50 | — | 50 / 0 / 0 | 50 / 50 | 94/94 | 0/0 | 0/150 | 0/0 | 0 / 0 | 0.0858 | `100` |
+
+Removing the relation cue reduced inference to 4/360 and paraphrase to 37/360 before editing. The same models scored 0/250 and 26/250 on edited facts after 50 changes. Even with identical correct direct answers, the final read often received very little weight. The perfect result in the main test depends on how the question is phrased.
+
+**After the additional training**
+
+| Seed | Edits | Initial bindings | D / I / P | Explicit I / P | Retained | Crosstalk | Old | Conditional I | Cut feedback I / P | Last read I | First |
+|---|---:|---:|---|---|---:|---:|---:|---:|---|---:|---|
+| 42 | 0 | 72 | 72 / 72 / 72 | 72 / 72 | — | — | — | — | 0 / 0 | 0.9134 | — |
+| 42 | 1 | — | 1 / 1 / 1 | 1 / 1 | 285/285 | 0/4 | 0/3 | 1/1 | 0 / 0 | 0.9134 | `111` |
+| 42 | 5 | — | 5 / 5 / 5 | 5 / 5 | 273/273 | 0/20 | 0/15 | 5/5 | 0 / 0 | 0.9134 | `111` |
+| 42 | 25 | — | 25 / 23 / 23 | 25 / 25 | 213/213 | 0/94 | 0/75 | 23/25 | 0 / 0 | 0.9133 | `111` |
+| 42 | 50 | — | 50 / 49 / 48 | 49 / 49 | 138/138 | 0/44 | 0/150 | 49/50 | 0 / 0 | 0.9133 | `111` |
+| 43 | 0 | 72 | 72 / 71 / 71 | 70 / 70 | — | — | — | — | 0 / 0 | 0.9106 | — |
+| 43 | 1 | — | 1 / 1 / 1 | 1 / 1 | 283/283 | 0/4 | 0/3 | 1/1 | 0 / 0 | 0.9106 | `111` |
+| 43 | 5 | — | 5 / 5 / 5 | 5 / 5 | 271/271 | 0/20 | 0/15 | 5/5 | 0 / 0 | 0.9106 | `111` |
+| 43 | 25 | — | 25 / 25 / 25 | 25 / 25 | 211/211 | 0/92 | 0/75 | 25/25 | 0 / 0 | 0.9106 | `111` |
+| 43 | 50 | — | 50 / 50 / 50 | 50 / 50 | 136/136 | 0/42 | 0/150 | 50/50 | 0 / 0 | 0.9106 | `111` |
+| 44 | 0 | 72 | 72 / 71 / 70 | 72 / 72 | — | — | — | — | 0 / 0 | 0.9135 | — |
+| 44 | 1 | — | 1 / 1 / 1 | 1 / 1 | 282/282 | 0/4 | 0/3 | 1/1 | 0 / 0 | 0.9134 | `111` |
+| 44 | 5 | — | 5 / 4 / 4 | 5 / 5 | 269/270 | 0/20 | 0/15 | 4/5 | 0 / 0 | 0.9142 | `111` |
+| 44 | 25 | — | 25 / 24 / 23 | 25 / 25 | 209/212 | 3/93 | 0/75 | 23/24 | 0 / 0 | 0.912 | `111` |
+| 44 | 50 | — | 50 / 46 / 46 | 48 / 47 | 138/138 | 0/44 | 0/150 | 45/49 | 0 / 0 | 0.9118 | `111` |
+| 45 | 0 | 72 | 72 / 72 / 72 | 72 / 72 | — | — | — | — | 0 / 0 | 0.9018 | — |
+| 45 | 1 | — | 1 / 1 / 1 | 1 / 1 | 285/285 | 0/4 | 0/3 | 1/1 | 0 / 0 | 0.9017 | `111` |
+| 45 | 5 | — | 5 / 5 / 5 | 5 / 5 | 273/273 | 0/20 | 0/15 | 5/5 | 0 / 0 | 0.9018 | `111` |
+| 45 | 25 | — | 25 / 25 / 25 | 25 / 25 | 213/213 | 0/94 | 0/75 | 25/25 | 0 / 0 | 0.9018 | `111` |
+| 45 | 50 | — | 50 / 50 / 50 | 50 / 50 | 138/138 | 0/44 | 0/150 | 50/50 | 0 / 0 | 0.9017 | `111` |
+| 46 | 0 | 72 | 72 / 72 / 24 | 72 / 71 | — | — | — | — | 0 / 0 | 0.9157 | — |
+| 46 | 1 | — | 1 / 1 / 0 | 1 / 1 | 238/238 | 0/3 | 0/3 | 1/1 | 0 / 0 | 0.9155 | `110` |
+| 46 | 5 | — | 5 / 5 / 2 | 5 / 5 | 228/228 | 0/14 | 0/15 | 5/5 | 0 / 0 | 0.9155 | `110` |
+| 46 | 25 | — | 25 / 24 / 8 | 24 / 24 | 181/181 | 0/62 | 0/75 | 24/25 | 0 / 0 | 0.9172 | `110` |
+| 46 | 50 | — | 50 / 49 / 15 | 49 / 49 | 123/123 | 0/29 | 0/150 | 49/50 | 0 / 0 | 0.9169 | `110` |
+
+Implicit inference and paraphrase reached 358/360 and 309/360 before editing. At 50 edits the scores were 244/250 and 209/250. On 249 edited chains with correct initial inference and correct new direct answers, 243 had correct new inferences. Cutting intermediate feedback removed every indirect hit. The final control count of 673/673 excludes 17 initial misses. At 25 edits, crosstalk was 3/435. The explicit questions lost accuracy too, scoring 246/250 and 245/250 at 50 edits. Seed 46 scored just 15/50 on the implicit paraphrase, compared with 49/50 on implicit inference. These results show sensitivity to wording even on this small grammar. The extra steps used training-entity compositions in the first implicit wording and do not test unsupervised discovery from raw prose.
+
+### Online writing and confirmed publication
+
+The four categories in [writer_eval.py](scripts/writer_eval.py) each supply 144 examples from training people and 12 tests from held-out people. Training uses five template variants and testing uses two unused variants. Hypotheticals contain plausible replacements. The writer receives a single utterance and differentiable slot updates are evaluated on a separate query. The balanced 100-step course updates only the writer, with a positive answer CE and margin, suppression on negatives, and BCE on the peak gate weighted by four. Supervision includes explicit write/no-write targets. The slot threshold is 0.5 here. A model needs a supervised gradient on the content or transition projection before the runtime enables writes.
+
+The comparison initializes a new writer from the same seed on the same language parameters, adding a learned, masked, five-token convolution over token and hidden features. Max pooling produces a turn-level contribution to the slot logits. The extra gate starts at zero contribution. No text rules or category IDs enter inference. The two writers receive equal training budgets. In a fresh service process the test restores committed slots before each probe, calls `chat`, then asks a separate read-only question. Every actual slot commit counts as a trigger. An immediate hit requires the full new answer. The last two columns use a separate service run with one confirmed atomic correction, six atomic validation probes and an independent CPU reload.
+
+| Seed | Writer | Statements /12 | Corrections /12 | Hypothetical writes /12 | Chat writes /12 | Immediate exact /12 | Confirmed D / I / P | Retained |
+|---|---|---:|---:|---:|---:|---:|---|---:|
+| 42 | Slot | 6 | 9 | 4 | 0 | 0 | 1 / 1 / 1 | 285/285 |
+| 42 | Context | 12 | 12 | 1 | 0 | 0 | 1 / 1 / 1 | 285/285 |
+| 43 | Slot | 12 | 12 | 5 | 0 | 0 | 1 / 1 / 1 | 285/285 |
+| 43 | Context | 6 | 9 | 2 | 0 | 0 | 1 / 1 / 1 | 285/285 |
+| 44 | Slot | 12 | 12 | 4 | 0 | 0 | 1 / 1 / 1 | 285/285 |
+| 44 | Context | 12 | 12 | 0 | 0 | 0 | 1 / 1 / 1 | 285/285 |
+| 45 | Slot | 9 | 10 | 4 | 0 | 0 | 1 / 1 / 1 | 285/285 |
+| 45 | Context | 0 | 6 | 0 | 0 | 0 | 1 / 1 / 1 | 285/285 |
+| 46 | Slot | 6 | 5 | 3 | 0 | 0 | 1 / 1 / 1 | 285/285 |
+| 46 | Context | 12 | 12 | 6 | 0 | 0 | 1 / 1 / 1 | 285/285 |
+
+The context gate reduced hypothetical writes from 20/60 to 9/60 and raised correction triggers from 48/60 to 51/60. Statement triggers fell from 45/60 to 42/60. Seed 45 missed every statement and seed 46 wrote half of the hypotheticals. Both variants scored 0/60 immediately after correction. The transient slot updates alter the unit pool, while the durable rule is dominated by the shared transition. The current writer has no direct update of that matrix. A confirmed label still drives publication.
+
+### Reproduction
+
+~~~bash
+for seed in 42 43 44 45 46; do
+  python -B scripts/bench_transfer.py --protocol multi_rel_v3 --device cuda --seed "$seed" --edits 50 --track both --out-dir "work/final/$seed"
+  python -B scripts/bench_transfer.py --protocol multi_rel_v3 --device cuda --seed "$seed" --edits 50 --track both --precondition --reuse-fit "work/final/$seed" --skip-service --out-dir "work/metric/$seed"
+  python -B -m scripts.writer_eval --device cuda --source "work/final/$seed" --out-dir "work/gates/$seed"
+done
+~~~
+
+The first command saves `writer/` with usable writable features and `before/` with every writable row zeroed. Always serve the writer checkpoint or its published successor. The second command reuses the trained weights and skips duplicate service evaluation. The third holds the backbone fixed while testing the optional context gate. Full reports keep every prediction and all attempted updates. GPU training can vary across runs with the same seed.
+
+The following commands reproduce the restricted calibration and causal checks on the same weights.
+
+~~~bash
+for seed in 42 43 44 45 46; do
+  python -B scripts/bench_transfer.py --device cuda --seed "$seed" --edits 50 --track A --precondition disjoint --reuse-fit "work/final/$seed" --skip-service --out-dir "work/disjoint/$seed"
+  python -B -m scripts.probe_transition --source "work/metric/$seed" --round 0
+  python -B -m scripts.probe_transition --source "work/metric/$seed" --round 50
+done
+~~~
+
+To test questions without the intermediate relation, omit `--adapt-steps` for the original weights alone or include it for both evaluations.
+
+~~~bash
+for seed in 42 43 44 45 46; do
+  python -B -m scripts.bench_implicit --source "work/metric/$seed" --out-dir "work/implicit/$seed" --device cuda --adapt-steps 96
+done
+~~~
+
+For the additional seed, use the same training settings with a five-edit stream.
+
+~~~bash
+python -B scripts/bench_transfer.py --device cuda --seed 47 --edits 5 --track both --out-dir work/check47
+python -B scripts/bench_transfer.py --device cuda --seed 47 --edits 5 --track both --precondition --reuse-fit work/check47 --skip-service --out-dir work/metric47
+~~~
+
+## 9. WikiText-103 paired language modeling
+
+The static SRG and three variants start with the same shared backbone tensors for each seed. Each uses the same 350 batches of 8 sequences of length 128, or 358,400 training tokens per arm. The tokenizer learns a 384-token vocabulary from the first 5,000 nonempty rows. The stream contains 5,400,885 tokens from 20,000 nonempty rows of the first training shard of Salesforce WikiText-103 raw v1, revision `b08601e04326c79dfdd32d625aee71d232d685c3`. A separate process reloads each model and scores the full validation split, 673,414 prediction targets after masking document starts. Values are subword perplexities. Language models were trained separately from the transfer models, using four routing steps and five forecast offsets. All results use PyTorch 2.13.0+cu132 on an RTX 3080 Ti.
+
+| Seed | Static | Context | Context with interactions | Interactions and learned scales | Last variant without feedback | Last variant without transitions |
+|---|---:|---:|---:|---:|---:|---:|
+| 42 | 21.97020 | 21.66150 | 22.66242 | 21.60004 | 27.22689 | 24.09146 |
+| 43 | 21.20900 | 22.49171 | 22.32773 | 20.80397 | 24.05585 | 25.76665 |
+| 44 | 21.36364 | 23.20134 | 22.43875 | 21.38222 | 21.41279 | 24.17140 |
+| Mean | 21.51428 | 22.45152 | 22.47630 | 21.26208 | | |
+
+Full coupling regressed on average, including all three interaction runs. The learned scales improved mean PPL by 0.25220. Seed 44 still regressed by 0.01858. Its feedback scale was −0.0061, compared with −0.3752 and −0.4154 for seeds 42 and 43. Disabling feedback had little effect on that seed. A strict per-seed non-regression criterion failed. The gated model has 2,350,193 parameters versus 1,026,274 for static SRG. The comparison holds token budget fixed and allows different capacity and compute. These are exploratory short-window runs. Longer context, full-corpus training and a single checkpoint jointly demonstrating both capabilities remain untested.
+
+~~~bash
+for seed in 42 43 44; do
+  python -B scripts/bench_three_arm.py --contextual-pair --preset tiny --device cuda --seed "$seed" \
+    --train-parquet work/wiki/train-00000-of-00002.parquet --val-parquet work/wiki/validation-00000-of-00001.parquet \
+    --train-rows 20000 --tokenizer-rows 5000 --steps 350 --batch-size 8 --seq-len 128 --lr 0.002 \
+    --span-interaction 1.5 --gated-context --eval-batch-size 24 --output "work/wiki/pair-$seed.json"
+done
+~~~
+
+Omit `--gated-context` to test full coupling. For plain context, also omit `--span-interaction 1.5` and `--eval-batch-size 24`. The original pair used validation batches of eight. The added arms reused the original static measurement and scored the same ordered windows in batches of 24. No validation data entered the training loss. Timing comparisons are confounded by concurrent jobs on the shared GPU.
+
+### Scaling constraints
+
+The training entry point still uses one device. The dense transition costs $L r d^2$ parameters. The optional offline inverse second moment costs $(rd)^2$ elements. With $d=2560$, $L=5$ and $r=16$ these add 524,288,000 parameters and 6.25 GiB of FP32 optimizer-side metric storage before factorization workspace. Full update snapshots, causal pooling, per-position forecasts and inter-rank synchronization of selected rows and growth decisions need independent memory and throughput tests. No distributed throughput or multi-GPU correctness claim follows from these runs.

@@ -59,6 +59,8 @@ def _episodes(args: argparse.Namespace, tok: ByteBPETokenizer, length: int) -> l
     for row in islice(records(), args.meta_steps * args.batch_size):
         if not all(isinstance(row.get(k), str) and row[k].strip() for k in ("teach", "query", "answer")):
             raise ValueError("meta episodes require nonempty teach, query and answer strings")
+        if not isinstance(row.get("category", ""), str):
+            raise ValueError("category must be a string")
         if not isinstance(row.get("should_write", True), bool):
             raise ValueError("should_write must be boolean")
         teach = [BOS_ID, *encode(row["teach"])[-(length - 1):]]
@@ -67,7 +69,8 @@ def _episodes(args: argparse.Namespace, tok: ByteBPETokenizer, length: int) -> l
             query = query[:2] + query[-(length // 2 - 2):]
         answer = encode(row["answer"])[:length - len(query)] + [EOS_ID]
         distractor = encode(row["distractor"]) if row.get("distractor") else None
-        episodes.append(EpisodicMetaSample(teach, query, answer, distractor, row.get("should_write", True)))
+        episodes.append(EpisodicMetaSample(teach, query, answer, distractor, row.get("should_write", True),
+                                           row.get("category", "")))
     return episodes
 
 
@@ -80,6 +83,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--meta-file", type=Path, help="JSONL training episodes with teach/query/answer")
     parser.add_argument("--meta-steps", type=int, default=8)
     parser.add_argument("--meta-lr", type=float, default=1e-4)
+    parser.add_argument("--contextual-routing", action="store_true")
+    parser.add_argument("--span-interaction", type=float, default=0.0)
+    parser.add_argument("--gated-context", action="store_true")
+    parser.add_argument("--gate-weight", type=float, default=0.0)
+    parser.add_argument("--writer-only", action="store_true")
+    parser.add_argument("--write-context-gate", action="store_true")
     parser.add_argument("--out-dir", type=str, required=True, help="Output directory for portable checkpoint")
     parser.add_argument("--meta-seq-len", type=int, default=128, help="Maximum episode sequence length")
     parser.add_argument("--steps", type=int, default=1000)
@@ -98,6 +107,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.stage == "meta":
+        if args.contextual_routing or args.span_interaction or args.gated_context or args.write_context_gate:
+            parser.error("meta training inherits routing and writer architecture from --model-dir")
         if not args.model_dir or not (args.corpus or args.meta_file):
             parser.error("--stage meta requires --model-dir and either --meta-file or --corpus")
     elif not args.corpus or args.model_dir:
@@ -112,7 +123,11 @@ def main(argv: list[str] | None = None) -> int:
         model, tokenizer = AdharaSRG.load_checkpoint(args.model_dir)
         cfg = model.config
     else:
-        cfg = SRGConfig.from_preset(args.preset)
+        if args.span_interaction and not args.contextual_routing:
+            parser.error("--span-interaction requires --contextual-routing")
+        cfg = SRGConfig.from_preset(args.preset, contextual_routing=args.contextual_routing,
+                                    span_interaction=args.span_interaction, write_context_gate=args.write_context_gate,
+                                    gated_context=args.gated_context)
         max_s = args.max_samples or None
         raw_texts = (
             text for sample in iter_corpus_samples(args.corpus, max_samples=max_s)
@@ -138,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
         samples = _episodes(args, tokenizer, min(args.meta_seq_len, cfg.max_seq_len))
         summary["meta"] = train_episodic_correction_meta(
             model, samples, steps=args.meta_steps, batch_size=args.batch_size, lr=args.meta_lr,
+            gate_weight=args.gate_weight, writer_only=args.writer_only,
             seed=args.seed, device_arg=args.device,
         )
         summary["meta_source"] = "explicit_episodes" if args.meta_file else "corpus_reconstruction"

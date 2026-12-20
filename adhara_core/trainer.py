@@ -59,6 +59,7 @@ class EpisodicMetaSample:
     answer_ids: list[int]
     distractor_answer_ids: list[int] | None = None
     should_write: bool = True
+    category: str = ""
 
 
 @dataclass
@@ -326,6 +327,8 @@ def train_episodic_correction_meta(
     lr: float = 2e-3,
     margin_weight: float = 0.5,
     no_write_penalty: float = 1.0,
+    gate_weight: float = 0.0,
+    writer_only: bool = False,
     seed: int = 42,
     device_arg: str = "auto",
 ) -> dict[str, Any]:
@@ -336,28 +339,34 @@ def train_episodic_correction_meta(
         raise ValueError("meta steps, batch size and learning rate must be positive")
     if not any(s.should_write and s.teach_ids and s.query_prompt_ids and s.answer_ids for s in samples):
         raise ValueError("meta-training requires at least one supervised write")
+    if not math.isfinite(gate_weight) or gate_weight < 0:
+        raise ValueError("gate_weight must be finite and nonnegative")
     device = resolve_device(device_arg)
     rng = random.Random(seed)
     torch.manual_seed(seed)
     model.to(device)
     model.train()
 
-    optimizer = torch.optim.AdamW(
-        [p for p in model.parameters() if p.requires_grad],
-        lr=lr,
-        weight_decay=0.01,
-    )
+    trainable = [p for p in (model.write_head if writer_only else model).parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
 
     losses: list[float] = []
     sample_pool = list(samples)
+    buckets: dict[str, list[EpisodicMetaSample]] = {}
+    for sample in samples:
+        buckets.setdefault(sample.category, []).append(sample)
     trained_steps = 0
     order: list[EpisodicMetaSample] = []
     for _ in range(steps):
         batch: list[EpisodicMetaSample] = []
         while len(batch) < batch_size:
             if not order:
-                order = list(sample_pool)
-                rng.shuffle(order)
+                if len(buckets) == 1:
+                    order = list(sample_pool)
+                    rng.shuffle(order)
+                else:
+                    order = [rng.choice(items) for items in buckets.values()]
+                    rng.shuffle(order)
             batch.append(order.pop())
         teach_ids, teach_mask = _pad_1d_batch([s.teach_ids for s in batch], PAD_ID, device)
 
@@ -413,11 +422,15 @@ def train_episodic_correction_meta(
             no_write_mask = torch.tensor([not s.should_write for s in batch], device=device, dtype=torch.bool)
             suppress_loss = obs["slot_betas"][no_write_mask].pow(2).mean()
             loss = loss + no_write_penalty * suppress_loss
+        if gate_weight:
+            target = torch.tensor([s.should_write for s in batch], device=device, dtype=torch.float32)
+            peak = obs["slot_betas"].float().amax(-1).clamp(1e-7, 1 - 1e-7)
+            loss = loss + gate_weight * F.binary_cross_entropy(peak, target)
 
         if not loss.requires_grad:
             continue
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        loss.backward(inputs=trainable)
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True)
         # A mixed batch can train beta suppression alone. Require a gradient
         # through a write target, which only answer supervision can produce.
         head_gradient = has_targets and any(
@@ -434,6 +447,8 @@ def train_episodic_correction_meta(
     model.online_write_trained = True
     return {
         "write_head_steps": trained_steps,
+        "categories": {k: len(v) for k, v in buckets.items()},
+        "writer_only": writer_only, "gate_weight": gate_weight,
         "steps": steps,
         "initial_loss": losses[0] if losses else 0.0,
         "final_loss": losses[-1] if losses else 0.0,

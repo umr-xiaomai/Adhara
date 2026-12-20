@@ -28,7 +28,7 @@ python scripts/train_srg.py --stage meta --model-dir work/base --meta-file episo
 
 - `--stage all` defaults to pretraining followed by eight meta steps. `--stage pretrain` learns next-token prediction and leaves the online writer disabled. `--stage meta` reuses a saved model and tokenizer.
 - For explicit supervision, supply `--meta-file` with one JSON object per line. Without it, the script builds reconstruction episodes from training turns or text prefixes and continuations. This fallback exercises the write path. Robust fact selection and rejection of hypothetical statements require separate evaluation.
-- `--meta-lr` defaults to `0.0001` and `--meta-seq-len` to 128. Both stages use the same batch size. Meta-training updates trainable model parameters as well as the writer. Keep validation examples out of both stages.
+- `--meta-lr` defaults to `0.0001` and `--meta-seq-len` to 128. Both stages use the same batch size. By default, meta-training updates trainable model parameters as well as the writer. Keep validation examples out of both stages.
 
 ```jsonl
 {"teach":"The west route is open.","query":"Which route is open?","answer":"west","distractor":"east","should_write":true}
@@ -61,6 +61,53 @@ python -m adhara_core.serve --model-dir work/model --checkpoint-dir work/offline
 - `/v1/feedback` supplies an operator-confirmed answer. Each manual run consumes one correction. The optional scheduler checks for idle time at the configured interval in seconds. It defaults to off. `GET /api/status` exposes queue counts, revision and last result. Pending items are volatile.
 - A private copy restores the last committed slots before training. Publication requires lower correction loss, validation within tolerance, exact correction decoding and preservation of previously correct holdout responses. Publication resets transient slots. A rejected correction leaves the live instance unchanged. Exceptions and conflicting online writes leave the item pending. To resume, set `--model-dir` to the published directory.
 
+## Multi-relation transfer with multi_rel_v3
+
+This is the default transfer benchmark. The v2 byte BPE encodes the synthetic people, attributes and answers as two or three tokens. Each person has three independent relations. Only the 48 training people have composition targets. The 24 held-out people receive atomic supervision. Training resamples both links on training people and differentiates through a temporary transition fit using token cross-entropy. There are no depth labels or fixed token embeddings.
+
+~~~bash
+python -B scripts/bench_transfer.py --protocol multi_rel_v3 --device cuda --seed 42 --edits 50 --track both --out-dir work/final/42
+python -B scripts/bench_transfer.py --device cuda --seed 42 --edits 50 --track both --precondition --reuse-fit work/final/42 --skip-service --out-dir work/metric/42
+python -B -m scripts.writer_eval --device cuda --source work/final/42 --out-dir work/gates/42
+~~~
+
+The contextual model retains the sequence operators and residual stream. Learned content and role features address a shared matrix that predicts several continuous vectors. Later reads consume these vectors without looking up token IDs. Learned weights mix reads within a fixed step budget. Offline edits change only the shared matrix on the local path. For each requested change the parent mutes all writable rows and launches a fresh CPU interpreter. In the 50-edit runs, A has no retention samples. B validates on 143 other atomic facts. The two tracks run independently from the same weights.
+
+Seeds 42–46 scored 360/360 on both held-out inference and rephrasing before any edits. Cutting intermediate feedback preserved 360/360 direct answers but reduced inference to 0/360. Three revisions of a single rule gave the latest answer in all 45 direct and indirect probes per track with zero earlier values. The table pools five seeds per track for the separate distinct-edit stream. Crosstalk counts lost inference and paraphrase answers on untouched relations of the edited people.
+
+| Rule | Track | Edits | Direct | Inference | Paraphrase | Old values | Controls retained | Crosstalk | First direct and inference |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Plain | A | 1 | 5/5 | 5/5 | 5/5 | 0/15 | 1425/1425 | 0/20 | 5/5 |
+| Plain | A | 5 | 25/25 | 25/25 | 25/25 | 0/75 | 1360/1365 | 0/100 | 5/5 |
+| Plain | A | 25 | 117/125 | 120/125 | 120/125 | 0/375 | 1044/1065 | 14/470 | 4/5 |
+| Plain | A | 50 | 209/250 | 207/250 | 206/250 | 9/750 | 671/690 | 14/220 | 3/5 |
+| Plain | B | 1 | 5/5 | 5/5 | 5/5 | 0/15 | 1425/1425 | 0/20 | 5/5 |
+| Plain | B | 5 | 25/25 | 25/25 | 25/25 | 0/75 | 1360/1365 | 0/100 | 5/5 |
+| Plain | B | 25 | 117/125 | 120/125 | 120/125 | 0/375 | 1044/1065 | 14/470 | 4/5 |
+| Plain | B | 50 | 209/250 | 207/250 | 206/250 | 9/750 | 671/690 | 14/220 | 3/5 |
+| Preconditioned | A | 1 | 5/5 | 5/5 | 5/5 | 0/15 | 1425/1425 | 0/20 | 5/5 |
+| Preconditioned | A | 5 | 25/25 | 25/25 | 25/25 | 0/75 | 1365/1365 | 0/100 | 5/5 |
+| Preconditioned | A | 25 | 125/125 | 125/125 | 125/125 | 0/375 | 1065/1065 | 0/470 | 5/5 |
+| Preconditioned | A | 50 | 250/250 | 250/250 | 250/250 | 0/750 | 690/690 | 0/220 | 5/5 |
+| Preconditioned | B | 1 | 5/5 | 5/5 | 5/5 | 0/15 | 1425/1425 | 0/20 | 5/5 |
+| Preconditioned | B | 5 | 25/25 | 25/25 | 25/25 | 0/75 | 1365/1365 | 0/100 | 5/5 |
+| Preconditioned | B | 25 | 125/125 | 125/125 | 125/125 | 0/375 | 1065/1065 | 0/470 | 5/5 |
+| Preconditioned | B | 50 | 250/250 | 250/250 | 250/250 | 0/750 | 690/690 | 0/220 | 5/5 |
+
+The optional preconditioner uses one fixed inverse second moment estimated from 432 training prompts, including held-out atomic prompts. It adds 16 MiB of offline state and never enters generation. The plain rule needs no such statistic. The validation guard alone did not catch the accumulated errors. [Per-seed results, setup and ablations](ARCHITECTURE.md#8-multi-relation-transfer) cover both rules.
+
+With `--precondition disjoint`, only 288 prompts from the training families contribute to calibration. At 50 edits Track A retained 244/250 inference answers, 682/690 controls and all five first edits. Crosstalk was 6/220. Reducing calibration coverage weakens protection.
+
+**The main questions name the intermediate relation.** Removing that cue reduced pre-edit inference to 4/360. After 50 Track A edits with full calibration the models scored 0/250 on implicit inference and 26/250 on the alternate phrasing. Training for 96 extra steps on the 48 training people raised these two scores to 244/250 and 209/250. On the original questions the adapted models dropped to 246/250 and 245/250. [The additional benchmark](ARCHITECTURE.md#questions-without-the-intermediate-relation) separates these runs from the primary protocol.
+
+A separate diagnostic with seed 47 scored 68/72 on pre-edit inference and 3/5 after five edits with the plain rule or 4/5 with full preconditioning. The inferred second address for the first edited rule had cosine 0.0554 with the direct address. The second read received high probability but failed to follow revisions. The main table covers the five requested seeds. Only the main configuration kept 45 and 46 blind during development.
+
+For new models, `scripts/train_srg.py --contextual-routing --span-interaction 1.5` enables the continuous pathway. Add `--gated-context` for learned residual scales. Use `--write-context-gate` to add a learned turn-level gate. Meta-training accepts `category` for balanced sampling, `should_write` for the label, `--gate-weight` for the gate loss and `--writer-only` for updating only the writer. Meta-only runs inherit the architecture of the source checkpoint.
+
+With 100 writer training steps and no force flag, the slot and context gates triggered on 48/60 and 51/60 corrections, 45/60 and 42/60 statements, 20/60 and 9/60 hypotheticals, and 0/60 casual turns each. Neither got an immediate correction right in 60 probes. One confirmed label per seed produced 15/15 exact cold answers with 1,425/1,425 controls preserved for each writer. Durable learning still requires a supplied correction.
+
+On [WikiText-103 validation](ARCHITECTURE.md#9-wikitext-103-paired-language-modeling), mean subword PPL was 21.51428 for static SRG, 22.45152 for context, 22.47630 with pairwise interactions and 21.26208 with interactions plus learned residual scales. Seed 44 still regressed by 0.01858 in the last comparison. The separately trained models used 358,400 training tokens each and 128-token windows. The contextual models have more parameters. Multi-GPU training and joint transfer and language performance on one checkpoint remain unverified.
+
 ## Blind composition with compositional_v2
 
 ~~~bash
@@ -70,7 +117,7 @@ for seed in 42 43 44; do
 done
 ~~~
 
-The default protocol trains on 48 independent families with premise and composition examples. Another 35 families have premise supervision only. The full paraphrase template is held out globally. Training includes depth labels. Only one pass-to-gate premise reaches each correction. Before editing, each held-out composition phrasing must independently score at least 80%.
+The v2 protocol trains on 48 independent families with premise and composition examples. Another 35 families have premise supervision only. The full paraphrase template is held out globally. Training includes depth labels. Only one pass-to-gate premise reaches each correction. Before editing, each held-out composition phrasing must independently score at least 80%.
 
 - Use `--edits 1`, `5` or `25` for prefixes of the same stream. The limit is 100 with at least ten unedited controls. Every round clears writable rows. A new CPU process receives a portable checkpoint and questions, then generates up to ten tokens greedily. Scoring uses exact decoded strings.
 - Track A has no retention samples. B validates against the remaining atomic premises and previously accepted revisions without training on them. Both start from identical weights. The default `--update-rule local` makes minimum-norm rank-one changes to selected locked transitions. The `both` option adds a CPU SSE reference using the same initial checkpoint.
@@ -91,7 +138,7 @@ At 25 edits, the SSE reference scored 1/75 and 27/75 on inference for A and B, r
 
 Both rules also ran on CPU from the same pre-edit checkpoints. Local updates reproduced all 150 GPU rounds on CPU. Independent one- and five-edit retraining runs reproduced every answer in the corresponding prefixes of the 25-edit runs. In the five-edit rerun for seed 42, the selected unit sets differed in three rounds per track.
 
-This synthetic experiment uses single-token names, two hops and one successor per source. Only disjoint training families receive composition labels. Additional seeds 45, 46 and 47 scored 5/5, 5/5 and 4/5 on inference after five edits in each track. Seed 47 sometimes emitted the intermediate attribute. Multi-token names, competing relations and sustained natural dialogue remain open. See [per-seed results and ablations](ARCHITECTURE.md#6-compositional_v2).
+This synthetic experiment uses single-token names, two hops and one successor per source. Only disjoint training families receive composition labels. Additional seeds 45, 46 and 47 scored 5/5, 5/5 and 4/5 on inference after five edits in each track. Seed 47 sometimes emitted the intermediate attribute. Section 8 of the architecture document extends this to synthetic multi-token phrases and competing relations. See [per-seed results and ablations](ARCHITECTURE.md#6-compositional_v2).
 
 ## Historical control with premises_only_v1
 
@@ -186,7 +233,7 @@ flowchart TD
 
 The large preset is a projection. The CLI uses the actual learned vocabulary. The current trainer is single-device and materializes its training stream in memory.
 
-Earlier RTX 3080 Ti measurements are preserved in [ARCHITECTURE.md](ARCHITECTURE.md). The historical WikiText-103 PPLs were 130.12 (dense), 133.64 (MoE), 86.18 (static SRG) and 90.44 (growth). The earlier growth run predates optimizer-state preservation. The new command reconstructs the comparison with explicit splits and settings. Verification so far covers three steps on 100 rows per split. The 600-step numbers await a fresh run. Earlier supervised correction results use a different protocol from the blind test above.
+Earlier RTX 3080 Ti measurements are preserved in [ARCHITECTURE.md](ARCHITECTURE.md). The historical WikiText-103 PPLs were 130.12 (dense), 133.64 (MoE), 86.18 (static SRG) and 90.44 (growth). The earlier growth run predates optimizer-state preservation. The new command reconstructs the comparison with explicit splits and settings. Verification of this historical four-arm configuration covers three steps on 100 rows per split. The 600-step numbers await a fresh run. Earlier supervised correction results use a different protocol from the blind test above.
 
 ### Repository Map
 
@@ -199,7 +246,8 @@ Earlier RTX 3080 Ti measurements are preserved in [ARCHITECTURE.md](ARCHITECTURE
 | [adhara_core/sequence_ops.py](adhara_core/sequence_ops.py) | `RMSNorm`, 3D `M-RoPE`, `LatentAttnOp`, `DeltaRecurrentOp`, `SequenceOpPool`, `SharedLatentKV` |
 | [adhara_core/unit_pool.py](adhara_core/unit_pool.py) | `UnitPage`, `PagedUnitPool`, Bucketed Grouped-BMM, Vectorized `Paired Exclusion`, Dual-State quota, SSE & INT8 freeze |
 | [adhara_core/model.py](adhara_core/model.py) | `AdharaSRG`, `ResidualCore`, `OnlineSlotWriteHead`, deferred checkpoint stats, history-free decode & portable checkpoint I/O |
-| [adhara_core/updater.py](adhara_core/updater.py) | `OfflineUpdater`, `UpdateReport`, batched `_sequence_loss`, targeted SSE & atomic `RetentionGuard` |
+| [adhara_core/contextual.py](adhara_core/contextual.py) | Continuous span prediction, role-conditioned addresses and causal readout |
+| [adhara_core/updater.py](adhara_core/updater.py) | `OfflineUpdater`, `UpdateReport`, batched `_sequence_loss`, low-rank span updates, targeted SSE & atomic `RetentionGuard` |
 | [adhara_core/trainer.py](adhara_core/trainer.py) | `train_with_expansion`, `sync_optimizer_after_expansion`, `train_episodic_correction_meta`, checkpoint export |
 | [adhara_core/audit.py](adhara_core/audit.py) | `anatomy_report`, `transition_ablation_report`, `topology_report`, `cold_subprocess_eval` |
 | [adhara_core/baselines.py](adhara_core/baselines.py) | `BaselineDenseTransformer` and `BaselineLayeredMoE` for held-out comparisons |
@@ -208,7 +256,10 @@ Earlier RTX 3080 Ti measurements are preserved in [ARCHITECTURE.md](ARCHITECTURE
 | [adhara_core/device_utils.py](adhara_core/device_utils.py) & [adhara_core/numerics.py](adhara_core/numerics.py) | Accelerator abstraction (CUDA/CPU/NPU), autocast, AdamW helpers, and numerical utilities |
 | [scripts/train_srg.py](scripts/train_srg.py) & [scripts/run_0.1b_to_0.3b.sh](scripts/run_0.1b_to_0.3b.sh) | Pretraining and meta-training entrypoints |
 | [scripts/verify_audit.py](scripts/verify_audit.py) | Inspect route traces and activation counts |
-| [scripts/bench_transfer.py](scripts/bench_transfer.py) | Cold composition and premise-only benchmarks |
+| [scripts/bench_transfer.py](scripts/bench_transfer.py) | Protocol selection and cold premise-edit benchmarks |
 | [scripts/bench_three_arm.py](scripts/bench_three_arm.py) | Held-out comparison with optional live expansion |
+| [scripts/multi_rel.py](scripts/multi_rel.py) · [scripts/writer_eval.py](scripts/writer_eval.py) | Multi-relation training, repeated revisions and service evaluation |
+| [scripts/probe_transition.py](scripts/probe_transition.py) | Cold intermediate-span substitution and sequence-output ablation |
+| [scripts/bench_implicit.py](scripts/bench_implicit.py) | Implicit relation questions and a training-family adaptation control |
 | [tests/](tests/) | Regression tests for routing, updates, training, benchmarks and source policy |
 | [LICENSE](LICENSE) | Project license |

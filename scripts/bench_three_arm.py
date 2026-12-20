@@ -6,6 +6,8 @@ import argparse
 import json
 import math
 import random
+import subprocess
+import tempfile
 import sys
 import time
 from array import array
@@ -75,7 +77,7 @@ def _stream(rows, tok, limit):
     return torch.frombuffer(tokens, dtype=torch.int32)
 
 
-def _make_model(name, preset, vocab):
+def _make_model(name, preset, vocab, span_interaction=0.0, gated_context=False):
     tiny = preset == "tiny"
     shared = dict(vocab_size=vocab, d_model=128 if tiny else 256, n_layers=4 if tiny else 8, n_heads=4)
     if name == "dense_transformer":
@@ -88,7 +90,10 @@ def _make_model(name, preset, vocab):
     budget = {} if tiny else dict(n_attn_ops=4, n_delta_ops=2, residual_ff_dim=96, writable_slots=32)
     cfg = SRGConfig.from_preset(
         preset, vocab_size=vocab, n_steps=shared["n_layers"],
-        init_pages=2 if name == "srg_growth" else 3, max_pages=4, **budget,
+        init_pages=2 if name == "srg_growth" else 3, max_pages=4,
+        contextual_routing=name == "srg_contextual",
+        span_interaction=span_interaction if name == "srg_contextual" else 0.0,
+        gated_context=gated_context and name == "srg_contextual", **budget,
     )
     return AdharaSRG(cfg)
 
@@ -171,10 +176,39 @@ def _sync(device):
         getattr(torch, device.type).synchronize()
 
 
-def _run_arm(name, train, val, vocab, args, device):
+def _cold_eval(model, val, device, args, tok):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        model.save_checkpoint(path, tok)
+        torch.save(val, path / "val.pt")
+        code = (
+            "import sys; sys.path.insert(0,sys.argv[1]); "
+            "from scripts.bench_three_arm import _cold_worker; _cold_worker()"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", code, _ROOT, str(device), str(args.eval_batch_size or args.batch_size),
+             str(args.seq_len), str(args.val_batches)], cwd=path, capture_output=True, text=True, check=True,
+        )
+        return json.loads(result.stdout)
+
+
+def _cold_worker():
+    torch.set_num_threads(1)
+    device = resolve_device(sys.argv[2])
+    args = argparse.Namespace(batch_size=int(sys.argv[3]), seq_len=int(sys.argv[4]), val_batches=int(sys.argv[5]))
+    model, _ = AdharaSRG.load_checkpoint(".", device=device)
+    val = torch.load("val.pt", weights_only=True)
+    row = _evaluate(model, val, device, args)
+    row["all_transitions_disabled_val_ppl"] = _evaluate(model, val, device, args, ablate_transitions=True)["val_ppl"]
+    if model.contextual is not None:
+        row["feedback_disabled_val_ppl"] = _evaluate(model, val, device, args, ablate_feedback=True)["val_ppl"]
+    print(json.dumps(row, allow_nan=False))
+
+
+def _run_arm(name, train, val, vocab, args, device, tok=None):
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
-    model = _make_model(name, args.preset, vocab).to(device)
+    model = _make_model(name, args.preset, vocab, args.span_interaction, getattr(args, "gated_context", False)).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)
     initial = sum(p.numel() for p in model.parameters())
     events = []
@@ -197,6 +231,8 @@ def _run_arm(name, train, val, vocab, args, device):
         result["loss"].backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         opt.step()
+        if args.contextual_pair and step % 50 == 0:
+            print(name, step, float(result["ce_loss"].detach()), file=sys.stderr, flush=True)
         last_ce = result["ce_loss"].item()
         if first_ce is None:
             first_ce = last_ce
@@ -223,14 +259,22 @@ def _run_arm(name, train, val, vocab, args, device):
         "flops_per_step": flops, "ms_per_step": 1000 * training_sec / args.steps,
         "tokens_per_second": args.steps * args.batch_size * args.seq_len / training_sec,
         "training_sec": training_sec, "growth_sec": growth_sec, "growth": events,
-        **_evaluate(model, val, device, args),
     }
     if isinstance(model, AdharaSRG):
         row["config"] = model.config.to_dict()
+        if model.config.gated_context:
+            row["residual_scales"] = model.contextual.mix.detach().tanh().tolist()
         row["active_unique_params_upper_bound"] = model.parameter_report()["active_unique_params"]
-        row["all_transitions_disabled_val_ppl"] = _evaluate(
-            model, val, device, args, ablate_transitions=True,
-        )["val_ppl"]
+    if args.contextual_pair:
+        row.update(_cold_eval(model, val, device, args, tok))
+        row["cold_reload"] = True
+        print(name, row["val_ppl"], file=sys.stderr, flush=True)
+    else:
+        row.update(_evaluate(model, val, device, args))
+        if isinstance(model, AdharaSRG):
+            row["all_transitions_disabled_val_ppl"] = _evaluate(
+                model, val, device, args, ablate_transitions=True,
+            )["val_ppl"]
     return row
 
 
@@ -240,18 +284,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--val-parquet", type=Path, nargs="+")
     parser.add_argument("--text-file", type=Path)
     parser.add_argument("--include-sse-growth", action="store_true")
+    parser.add_argument("--contextual-pair", action="store_true", help="Compare static SRG and contextual SRG with cold validation")
+    parser.add_argument("--span-interaction", type=float, default=0.0, help="Pairwise content feature scale")
+    parser.add_argument("--gated-context", action="store_true")
     parser.add_argument("--preset", choices=("tiny", "small"))
     parser.add_argument("--train-rows", type=int, default=0, help="Nonempty rows, 0 uses all")
     parser.add_argument("--tokenizer-rows", type=int, default=100000)
     parser.add_argument("--val-batches", type=int, default=0, help="0 evaluates the entire held-out split")
     parser.add_argument("--steps", type=int)
     parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--eval-batch-size", type=int, default=0, help="Cold evaluation batch size (0 uses training batch size)")
     parser.add_argument("--seq-len", type=int)
     parser.add_argument("--lr", type=float)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
+    if (args.span_interaction or args.gated_context) and not args.contextual_pair:
+        parser.error("context options require --contextual-pair")
     if not args.preset:
         args.preset = "small" if args.train_parquet else "tiny"
     tiny = args.preset == "tiny"
@@ -261,7 +311,9 @@ def main(argv: list[str] | None = None) -> int:
             setattr(args, key, default)
     if args.steps < (3 if args.include_sse_growth else 1) or min(args.batch_size, args.seq_len, args.lr) <= 0:
         parser.error("positive settings required, live SSE requires at least 3 steps")
-    if min(args.train_rows, args.tokenizer_rows, args.val_batches) < 0:
+    if args.eval_batch_size and not args.contextual_pair:
+        parser.error("--eval-batch-size requires --contextual-pair")
+    if min(args.train_rows, args.tokenizer_rows, args.val_batches, args.eval_batch_size) < 0:
         parser.error("row and batch limits must be nonnegative")
     source, train_rows, val_rows = _sources(args)
     tok = ByteBPETokenizer.train_from_texts(
@@ -274,6 +326,10 @@ def main(argv: list[str] | None = None) -> int:
     arms = ["dense_transformer", "layered_moe", "srg_static"]
     if args.include_sse_growth:
         arms.append("srg_growth")
+    if args.contextual_pair:
+        if args.include_sse_growth:
+            parser.error("choose either the contextual pair or growth comparison")
+        arms = ["srg_static", "srg_contextual"]
     report = {
         "source": source, "device": str(device), "torch": torch.__version__,
         "settings": vars(args), "vocab_size": tok.vocab_size,
@@ -282,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
         "flops_scope": "FlopCounterMode supported operators, final training batch forward + backward, no optimizer",
         "timing_scope": "mean training step including optimizer, excluding growth, profiling and validation",
         "active_scope": "logical paths on first validation window, full router key scoring separate",
-        "results": [_run_arm(name, train, val, tok.vocab_size, args, device) for name in arms],
+        "results": [_run_arm(name, train, val, tok.vocab_size, args, device, tok) for name in arms],
     }
     payload = json.dumps(report, indent=2, default=str, allow_nan=False)
     if args.output:

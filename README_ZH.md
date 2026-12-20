@@ -63,6 +63,53 @@ python -m adhara_core.serve --model-dir work/model --checkpoint-dir work/offline
 - `/v1/feedback` 表示操作者明确确认答案。手动触发一次处理一条。闲置调度默认关闭，开启后每隔指定秒数检查一次。队列不会跨进程保存。用 `GET /api/status` 查看数量、版本和最近结果。
 - 后台从上次提交的可写槽状态开始，在副本上更新。验收同时检查损失、纠错的完整生成结果和原来答对的保留题。通过后原子发布并切换模型。未确认的临时槽不会随新权重落盘。拒绝时丢弃该次纠错，遇到并发写入或运行异常时保留队首待重试。重启时把 `--model-dir` 指向已发布目录。
 
+## 多关系、多 Token 与反复纠错 · multi_rel_v3
+
+这是当前默认迁移协议。v2 字节 BPE 把每个人名、属性和答案编码成 2 至 3 个 Token。每人同时绑定证件、团队、班次，分别推导入口、楼层、主管。48 名训练人物有组合题，24 名留出人物只学原子前提。训练时反复重排训练族的两段关系，以自回归和多 Token 预测交叉熵学习如何连接它们。词嵌入始终可训练，训练不使用跳数标签，也没有按答案等价分组的预训练。
+
+~~~bash
+python -B scripts/bench_transfer.py --protocol multi_rel_v3 --device cuda --seed 42 --edits 50 --track both --out-dir work/final/42
+python -B scripts/bench_transfer.py --device cuda --seed 42 --edits 50 --track both --precondition --reuse-fit work/final/42 --skip-service --out-dir work/metric/42
+python -B -m scripts.writer_eval --device cuda --source work/final/42 --out-dir work/gates/42
+~~~
+
+上下文路由保留完整序列算子和残差流。模型结合短语内容和关系构造地址，通过共享转移矩阵生成多个连续向量，供下一步直接读取。模型在固定计算预算内学习每步读出的权重，中间状态无需投影到单个词表 ID。局部修正只更新共享矩阵，整条短语连同结束符在本实验中只需一次秩一更新。每轮清空全部可写行，再由独立 CPU 子进程冷加载并贪心生成。本次 50 轮实验中，A 不使用保留样本，B 仅用另外 143 条已学原子前提验收。
+
+种子 42 至 46 在修改前的推论、改写各答对 360/360。切断中间反馈后，直接题仍为 360/360，推论降至 0/360。同一条规则连续改口三次，每条轨道的直接、推论、改写共 45/45 命中最新值，历史旧值回潮 0/45。下表是从相同初始权重另起的不同规则连续修改实验。串扰统计同一人物其他未改关系中原本答对、后来答错的推论和改写。
+
+| 更新方式 | 轨道 | 轮次 | 直接 | 推论 | 改写 | 命中旧值 | 未改题保持 | 同人串扰 | 首条直接与推论均存活 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 普通 | A | 1 | 5/5 | 5/5 | 5/5 | 0/15 | 1425/1425 | 0/20 | 5/5 |
+| 普通 | A | 5 | 25/25 | 25/25 | 25/25 | 0/75 | 1360/1365 | 0/100 | 5/5 |
+| 普通 | A | 25 | 117/125 | 120/125 | 120/125 | 0/375 | 1044/1065 | 14/470 | 4/5 |
+| 普通 | A | 50 | 209/250 | 207/250 | 206/250 | 9/750 | 671/690 | 14/220 | 3/5 |
+| 普通 | B | 1 | 5/5 | 5/5 | 5/5 | 0/15 | 1425/1425 | 0/20 | 5/5 |
+| 普通 | B | 5 | 25/25 | 25/25 | 25/25 | 0/75 | 1360/1365 | 0/100 | 5/5 |
+| 普通 | B | 25 | 117/125 | 120/125 | 120/125 | 0/375 | 1044/1065 | 14/470 | 4/5 |
+| 普通 | B | 50 | 209/250 | 207/250 | 206/250 | 9/750 | 671/690 | 14/220 | 3/5 |
+| 预条件 | A | 1 | 5/5 | 5/5 | 5/5 | 0/15 | 1425/1425 | 0/20 | 5/5 |
+| 预条件 | A | 5 | 25/25 | 25/25 | 25/25 | 0/75 | 1365/1365 | 0/100 | 5/5 |
+| 预条件 | A | 25 | 125/125 | 125/125 | 125/125 | 0/375 | 1065/1065 | 0/470 | 5/5 |
+| 预条件 | A | 50 | 250/250 | 250/250 | 250/250 | 0/750 | 690/690 | 0/220 | 5/5 |
+| 预条件 | B | 1 | 5/5 | 5/5 | 5/5 | 0/15 | 1425/1425 | 0/20 | 5/5 |
+| 预条件 | B | 5 | 25/25 | 25/25 | 25/25 | 0/75 | 1365/1365 | 0/100 | 5/5 |
+| 预条件 | B | 25 | 125/125 | 125/125 | 125/125 | 0/375 | 1065/1065 | 0/470 | 5/5 |
+| 预条件 | B | 50 | 250/250 | 250/250 | 250/250 | 0/750 | 690/690 | 0/220 | 5/5 |
+
+普通最小范数更新无需额外统计。预条件版本在修改开始前用 432 个训练问题估计一次路由地址二阶矩，包含留出人物的原子问题。离线优化器多用 16 MiB，推理权重不携带这张矩阵。只用平均损失验收未能拦住累积错误。[架构文档](ARCHITECTURE.md#8-multi-relation-transfer)列出了逐种子数据、消融及训练课程的限制。
+
+额外的 `--precondition disjoint` 对照只用训练人物的 288 个原子问题估计二阶统计。第 50 轮，A 轨推论答对 244/250，未改题保持 682/690，同人串扰 6/220，首条存活 5/5。校准问题的覆盖范围会影响保持率。
+
+**主实验的问句会点出中间关系。** 去掉“通过他的工牌”这类提示，改前推论降至 4/360。用全部原子问题校准的 A 轨在第 50 轮只答对 0/250 道省略提示的推论，改写为 26/250。只用 48 名训练人物再练 96 步后，两项分别升至 244/250 和 209/250，原问法则降至 246/250 和 245/250。[附加实验](ARCHITECTURE.md#questions-without-the-intermediate-relation)单独报告了这组结果。
+
+另测上一版出错的种子 47，改前推论为 68/72，连改五条后普通规则为 3/5，预条件版本为 4/5。首条修改的推论第二步与直接题的地址余弦只有 0.0554，第二步权重很高，答案仍未跟上修改。表中保留原定五种子。45、46 只在主实验开发时作为盲种子。
+
+新建模型时可用 `scripts/train_srg.py --contextual-routing --span-interaction 1.5` 开启短语交互，`--gated-context` 让模型学习残差混合系数。加 `--write-context-gate` 可启用整句写入门。元训练样本的 `category` 用于均衡采样，`should_write` 提供写入标签。`--gate-weight` 控制门监督强度，`--writer-only` 只训练写入头。单独元训练时沿用原 checkpoint 的架构。
+
+两种写入头各完成 100 步元训练，服务端均未强制开启。原写入头和新增上下文门分别触发纠错 48/60、51/60，陈述 45/60、42/60，假设句误写 20/60、9/60，闲聊均为 0/60。写入后马上追问，两者都是 0/60。每种子另行确认一条纠错并落盘，两个版本冷启动后均答对 15/15，未改题保持 1,425/1,425。当前持久学习仍需提供已确认的纠错答案。
+
+[WikiText-103 留出验证](ARCHITECTURE.md#9-wikitext-103-paired-language-modeling)的平均子词 PPL 依次为静态主干 21.51428、上下文路由 22.45152、加入短语交互 22.47630、再让模型学习残差混合系数 21.26208。最后一组的种子 44 仍退化 0.01858。各组独立训练 358,400 个 Token，窗口长 128，上下文版参数更多。尚未验证同一权重同时具备迁移和通用语言能力，也未做多卡训练。
+
 ## 两跳组合盲测 · compositional_v2
 
 ~~~bash
@@ -72,7 +119,7 @@ for seed in 42 43 44; do
 done
 ~~~
 
-默认协议使用 48 组独立训练实体和 35 组留出实体。训练组学习原子关系和组合题。留出组只学习原子关系。改写问法的完整句型在两组训练数据中均未出现。训练显式监督路由深度，纠错只提供一条“证 → 新门”。两种留出问法改前各达到 80% 才执行修改。
+v2 协议使用 48 组独立训练实体和 35 组留出实体。训练组学习原子关系和组合题。留出组只学习原子关系。改写问法的完整句型在两组训练数据中均未出现。训练显式监督路由深度，纠错只提供一条“证 → 新门”。两种留出问法改前各达到 80% 才执行修改。
 
 - `--edits 1|5|25` 使用相同序列的前缀。最多可设为 100，留出规模会随需要增加，始终保留至少 10 组对照。每轮清零可写行，独立 CPU 子进程只收到便携权重和问题，贪心生成最多 10 个 Token，按整串完全匹配计分。
 - A 不传保留样本。B 只在更新前后验收其余已学原子前提，包括此前已通过的修改。两条轨道共用同一初始权重。默认 `--update-rule local` 对命中的锁定单元做最小范数的秩一修正。`both` 额外从同一初始权重运行 CPU 上的旧 SSE 更新器。
@@ -198,7 +245,7 @@ $$r_t^{(s+1)} = \operatorname{Norm}\!\Big(\alpha_r r_t^{(s)} + \Delta r_{t,\text
 
 大规模预设是配置估算。训练命令采用实际学到的词表大小。当前训练入口使用单设备，训练 Token 流驻留内存。
 
-[架构文档](ARCHITECTURE.md) 保留了早期 RTX 3080 Ti 的实验记录。WikiText-103 历史 PPL 依次为 Dense 130.12、分层 MoE 133.64、静态 SRG 86.18、扩容 SRG 90.44。原扩容实验早于优化器动量保留改动。新脚本按公开条件重建对比，本次仅取训练集与验证集各前 100 行运行了 3 步，600 步结果待复测。旧版纠错实验与本页的推论盲测采用不同协议。
+[架构文档](ARCHITECTURE.md) 保留了早期 RTX 3080 Ti 的实验记录。WikiText-103 历史 PPL 依次为 Dense 130.12、分层 MoE 133.64、静态 SRG 86.18、扩容 SRG 90.44。原扩容实验早于优化器动量保留改动。历史四模型配置只复测了训练集与验证集各前 100 行的 3 步运行，600 步结果待复测。旧版纠错实验与本页的推论盲测采用不同协议。
 
 ### 核心模块与文档导航
 
@@ -211,11 +258,15 @@ $$r_t^{(s+1)} = \operatorname{Norm}\!\Big(\alpha_r r_t^{(s)} + \Delta r_{t,\text
 | [adhara_core/sequence_ops.py](adhara_core/sequence_ops.py) | `SequenceOpPool`、`LatentAttnOp`（3D M-RoPE + `SharedLatentKV`）、`DeltaRecurrentOp`（WY Gated DeltaNet） |
 | [adhara_core/unit_pool.py](adhara_core/unit_pool.py) | `PagedUnitPool`、`UnitPage`、1/2 桶分组 BMM、向量化 `Paired Exclusion`、`split_expand` / `grow_page`、`freeze_page_int8`、双态槽位操作 |
 | [adhara_core/model.py](adhara_core/model.py) | `AdharaSRG`、`ResidualCore`、`OnlineSlotWriteHead`、延迟检查点统计、零历史生成与便携权重 I/O |
-| [adhara_core/updater.py](adhara_core/updater.py) | `OfflineUpdater`、`UpdateReport`、定向 SSE、两次验收与原子回滚 |
+| [adhara_core/contextual.py](adhara_core/contextual.py) | 连续短语预测、关系条件化地址与因果读出 |
+| [adhara_core/updater.py](adhara_core/updater.py) | `OfflineUpdater`、`UpdateReport`、低秩短语更新、定向 SSE、两次验收与原子回滚 |
 | [adhara_core/trainer.py](adhara_core/trainer.py) | `train_with_expansion`、`sync_optimizer_after_expansion`、`train_episodic_correction_meta` |
 | [adhara_core/audit.py](adhara_core/audit.py) | `anatomy_report`、`transition_ablation_report`、`topology_report`、`cold_subprocess_eval` |
 | [adhara_core/baselines.py](adhara_core/baselines.py) | 同 Token 预算对照组 `BaselineDenseTransformer` 与 `BaselineLayeredMoE` |
 | [adhara_core/serve.py](adhara_core/serve.py) | 单轮推理、确认反馈、后台更新和原子发布 |
-| [scripts/bench_transfer.py](scripts/bench_transfer.py) | 两跳组合盲测和历史前提对照 |
+| [scripts/bench_transfer.py](scripts/bench_transfer.py) | 迁移协议选择与前提修改盲测 |
 | [scripts/bench_three_arm.py](scripts/bench_three_arm.py) | 留出集三模型对比与可选动态扩容组 |
+| [scripts/multi_rel.py](scripts/multi_rel.py) · [scripts/writer_eval.py](scripts/writer_eval.py) | 多关系训练、反复纠错与服务端实测 |
+| [scripts/probe_transition.py](scripts/probe_transition.py) | 冷启动中间向量替换与序列算子消融 |
+| [scripts/bench_implicit.py](scripts/bench_implicit.py) | 省略中间关系的问法与训练人物补充训练对照 |
 | [tests/](tests/) | 路由、训练、更新、基准和源码约束测试 |

@@ -440,6 +440,9 @@ def compositional_run(args):
 
 
 def run(args: argparse.Namespace) -> dict:
+    if getattr(args, "protocol", None) == "multi_rel_v3":
+        from scripts.multi_rel import run_multi
+        return run_multi(args, cold_read)
     if getattr(args, "protocol", "premises_only_v1") == "compositional_v2":
         return compositional_run(args)
     torch.manual_seed(args.seed)
@@ -484,11 +487,16 @@ def run(args: argparse.Namespace) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--protocol", choices=["premises_only_v1", "compositional_v2"],
-                        help="Defaults to compositional_v2 unless a legacy --mode is given")
+    parser.add_argument("--protocol", choices=["premises_only_v1", "compositional_v2", "multi_rel_v3"],
+                        help="Defaults to multi_rel_v3 unless a legacy --mode is given")
+    parser.add_argument("--meta-steps", type=int, default=100)
+    parser.add_argument("--precondition", nargs="?", const="all", choices=("all", "disjoint"),
+                        help="Estimate a fixed second moment on all atomic prompts or only the training families")
+    parser.add_argument("--reuse-fit", type=Path, help="Reuse a multi_rel_v3 writer checkpoint and its training manifest")
+    parser.add_argument("--skip-service", action="store_true", help="Skip duplicate writer checks when replaying a second track")
     parser.add_argument("--edits", type=int, default=25)
     parser.add_argument("--track", choices=["A", "B", "both"], default="both")
-    parser.add_argument("--variant", choices=["baseline", "aligned"], default="aligned")
+    parser.add_argument("--variant", choices=["baseline", "aligned"], help="v2 only, defaults to aligned")
     parser.add_argument("--update-rule", choices=["local", "sse", "both"], default="local",
                         help="both adds a CPU SSE reference from the exact same starting weights")
     parser.add_argument("--mode", choices=["single-edit", "multi-edit"])
@@ -499,13 +507,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--out-dir", type=Path)
     args = parser.parse_args(argv)
-    args.protocol = args.protocol or ("premises_only_v1" if args.mode else "compositional_v2")
+    args.protocol = args.protocol or ("premises_only_v1" if args.mode else "multi_rel_v3")
     v2 = args.protocol == "compositional_v2"
-    if args.mode and v2:
-        parser.error("--mode is for premises_only_v1, use --edits for compositional_v2")
+    v3 = args.protocol == "multi_rel_v3"
+    if args.precondition and not v3:
+        parser.error("--precondition is for multi_rel_v3")
+    if args.mode and (v2 or v3):
+        parser.error("--mode is for premises_only_v1, use --edits for later protocols")
+    if v3 and (args.variant is not None or args.update_rule != "local" or args.meta_steps < 1):
+        parser.error("multi_rel_v3 uses contextual routing, local updates and positive --meta-steps")
+    if v2 and args.variant is None:
+        args.variant = "aligned"
     args.mode = args.mode or "single-edit"
     if args.steps is None:
-        args.steps = 800 if v2 else 180
+        args.steps = 360 if v3 else (800 if v2 else 180)
     if not 1 <= args.edits <= 100:
         parser.error("--edits must be between 1 and 100")
     if min(args.steps, args.edit_steps, args.threads) < 1:
@@ -514,11 +529,20 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["OMP_NUM_THREADS"] = os.environ["MKL_NUM_THREADS"] = str(args.threads)
     name = (f"{args.protocol}-{args.variant}-{args.update_rule}-{args.seed}-{args.edits}-{args.track}"
             if v2 else f"{args.mode}-{args.seed}")
+    if v3:
+        name = f"{args.protocol}-{args.seed}-{args.edits}-{args.track}" + ("-metric" if args.precondition else "")
+        if args.precondition == "disjoint":
+            name += "-disjoint"
     args.out_dir = args.out_dir or Path("work/transfer") / name
+    if args.reuse_fit is not None and args.out_dir.resolve() == args.reuse_fit.resolve():
+        parser.error("--reuse-fit needs a separate output directory to preserve the original report")
     report = run(args)
     payload = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
     (args.out_dir / "report.json").write_text(payload + "\n", encoding="utf-8")
-    if v2:
+    if v3:
+        print(json.dumps({"path": str(args.out_dir / "report.json"), "before": report["metrics"],
+                          "final": {t: x["stream"][-1]["metrics"] for t, x in report["tracks"].items()}}))
+    elif v2:
         summary = {"metrics": report["metrics"], "gate": report["gate"], "path": str(args.out_dir / "report.json")}
         for group in ("tracks", "sse_cpu"):
             if group in report:

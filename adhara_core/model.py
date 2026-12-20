@@ -13,6 +13,7 @@ A layerless, self-routed, dynamically expandable post-Transformer architecture:
 from __future__ import annotations
 
 import math
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from .config import AI_ID, BOS_ID, EOS_ID, MEM_ID, PAD_ID, SRGConfig
+from .contextual import SpanTransition, unit
 from .sequence_ops import RMSNorm, SequenceOpPool, build_text_pos_coords
 from .tokenizer import ByteBPETokenizer
 from .unit_pool import PagedUnitPool, UnitPage
@@ -79,12 +81,22 @@ class OnlineSlotWriteHead(nn.Module):
         self.transition_proj = nn.Linear(bottleneck, self.d_routing, bias=False)
         self.beta_proj = nn.Linear(bottleneck, 1, bias=True)
         nn.init.constant_(self.beta_proj.bias, -0.5)
+        self.context_gate = None
+        if config.write_context_gate:
+            self.context_gate = nn.Sequential(
+                nn.Conv1d(2 * self.d_model, bottleneck, kernel_size=5, padding=2),
+                nn.SiLU(),
+            )
+            self.context_logit = nn.Linear(bottleneck, 1)
+            nn.init.zeros_(self.context_logit.weight)
+            nn.init.zeros_(self.context_logit.bias)
 
     def forward(
         self,
         h_seq: torch.Tensor,
         r_seq: torch.Tensor,
         token_mask: torch.Tensor | None = None,
+        tokens: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         bsz, seq_len, _ = h_seq.shape
         h_norm = self.in_norm(h_seq)
@@ -119,7 +131,18 @@ class OnlineSlotWriteHead(nn.Module):
         slot_routes = F.normalize(slot_r_base + self.route_proj(trunk), p=2.0, dim=-1, eps=1e-6)
         slot_v_targets = self.value_proj(trunk)
         slot_e_targets = self.transition_proj(trunk)
-        slot_betas = torch.sigmoid(self.beta_proj(trunk).squeeze(-1)) * torch.clamp(mass, max=1.0)
+        beta_logits = self.beta_proj(trunk).squeeze(-1)
+        if self.context_gate is not None:
+            if tokens is None:
+                raise ValueError("context gate requires current utterance embeddings")
+            # This classifier only observes the user turn, after it has ended.
+            inputs = torch.cat((unit(tokens) * math.sqrt(self.d_model), h_norm), dim=-1)
+            inputs = inputs.masked_fill(~valid.unsqueeze(-1), 0)
+            evidence = self.context_gate(inputs.transpose(1, 2))
+            pooled = evidence.masked_fill(~valid.unsqueeze(1), -torch.inf).amax(-1)
+            pooled = pooled.masked_fill(~valid.any(-1, keepdim=True), 0)
+            beta_logits = beta_logits + self.context_logit(pooled)
+        slot_betas = torch.sigmoid(beta_logits) * torch.clamp(mass, max=1.0)
 
         return {
             "slot_routes": slot_routes,
@@ -210,6 +233,8 @@ class AdharaSRG(nn.Module):
         else:
             self.lm_head = nn.Linear(self.d_model, self.vocab_size, bias=False)
             nn.init.normal_(self.lm_head.weight, std=0.02)
+        # Construct last so paired runs have identical initial backbone tensors.
+        self.contextual = SpanTransition(config) if config.contextual_routing else None
 
     def _compute_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         h = self.final_norm(hidden)
@@ -239,7 +264,8 @@ class AdharaSRG(nn.Module):
         ablate_transitions: bool,
         update_stats: bool,
         slot_overrides: dict[int, dict[str, torch.Tensor]] | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any], torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any],
+               torch.Tensor, torch.Tensor, torch.Tensor]:
         scale = 1.0 / math.sqrt(max(1.0, float(n_steps_active)))
 
         dx_seq, dr_seq, next_op_damp, new_step_cache, op_ids = self.sequence_ops.forward_step(
@@ -255,6 +281,8 @@ class AdharaSRG(nn.Module):
 
         # Direct and recurrent reads must use the same features and keys.
         source = routing_state if self.aligned is not None else x + dx_seq * scale
+        if self.contextual is not None:
+            routing_state = self.contextual.fuse(routing_state, source, dr_seq)
         x_for_pool = self.unit_in_norm(source)
         dx_pool, dr_pool, next_unit_damp, unit_ids, _ = self.unit_pool.forward_step(
             x_for_pool,
@@ -273,7 +301,7 @@ class AdharaSRG(nn.Module):
         alpha_r = float(self.config.routing_momentum)
         r_raw = alpha_r * routing_state.float() + dr_seq.float() + dr_pool.float()
         r_next = dr_pool if self.aligned is not None else F.normalize(r_raw, dim=-1, eps=1e-6).to(x.dtype)
-        return x_next, r_next, next_op_damp, next_unit_damp, new_step_cache, op_ids, unit_ids
+        return x_next, r_next, next_op_damp, next_unit_damp, new_step_cache, op_ids, unit_ids, routing_state
 
     @torch.no_grad()
     def _flush_pending_ckpt_stats(self) -> None:
@@ -329,6 +357,7 @@ class AdharaSRG(nn.Module):
             doc_ids = self.infer_doc_ids(input_ids, prev_last_doc=prev_last_doc)
 
         x = self.tok_emb(input_ids)
+        tokens = x
 
         op_damping = torch.zeros((bsz, seq_len, self.sequence_ops.n_total), device=device, dtype=torch.float32)
         unit_damping = torch.zeros((bsz, seq_len, self.unit_pool.total_slots), device=device, dtype=torch.float32)
@@ -384,7 +413,11 @@ class AdharaSRG(nn.Module):
             and slot_overrides is None
         )
 
-        if use_ckpt:
+        ctx = self.contextual
+        spans, energies, addresses, histories = [], [], [], []
+        prev_ctx = kv_cache.get("route") if kv_cache and ctx is not None else None
+        feedback = None
+        if use_ckpt and ctx is None:
             seg = max(1, int(self.config.checkpoint_steps_per_segment))
             for start_s in range(0, n_steps, seg):
                 end_s = min(n_steps, start_s + seg)
@@ -405,7 +438,7 @@ class AdharaSRG(nn.Module):
                     is_initial_pass = not _seen[0]
                     _seen[0] = True
                     for step in range(_start, _end):
-                        xc, rc_next, od, ud, _, op_ids, unit_ids = self._run_step(
+                        xc, rc_next, od, ud, _, op_ids, unit_ids, dispatch = self._run_step(
                             xc,
                             rc,
                             od,
@@ -419,7 +452,7 @@ class AdharaSRG(nn.Module):
                             slot_overrides=None,
                         )
                         if do_stats and is_initial_pass:
-                            self._pending_ckpt_stats.append((rc.detach(), op_ids.detach(), unit_ids.detach()))
+                            self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))
                         rc, accum = advance(rc_next, accum, step)
                     return xc, rc, od, ud, accum
 
@@ -428,11 +461,10 @@ class AdharaSRG(nn.Module):
                 )
                 steps_executed = end_s
         else:
+            run_step = partial(grad_checkpoint, self._run_step, use_reentrant=False) if use_ckpt else self._run_step
             for s in range(n_steps):
-                if record_trace and return_hidden:
-                    trace_routes.append(routing_state.detach().cpu())
                 s_cache = prev_steps_cache[s] if prev_steps_cache[s] is not None else ({} if use_cache else None)
-                x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids = self._run_step(
+                x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch = run_step(
                     x,
                     routing_state,
                     op_damping,
@@ -442,10 +474,29 @@ class AdharaSRG(nn.Module):
                     s_cache,
                     n_steps_active=n_steps,
                     ablate_transitions=ablate_transitions,
-                    update_stats=do_stats,
+                    update_stats=do_stats and not use_ckpt,
                     slot_overrides=slot_overrides,
                 )
-                routing_state, readout = advance(routing_state, readout, s)
+                if do_stats and use_ckpt:
+                    self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))
+                if record_trace and return_hidden:
+                    trace_routes.append(dispatch.detach().cpu())
+                if ctx is None:
+                    routing_state, readout = advance(routing_state, readout, s)
+                else:
+                    old = prev_ctx[0][s] if prev_ctx and s < len(prev_ctx[0]) else None
+                    span, energy, address, history = ctx.step(tokens, x, routing_state, doc_ids, s, old, feedback)
+                    if ablate_transitions:
+                        span = torch.zeros_like(span)
+                    spans.append(span)
+                    energies.append(energy)
+                    if return_hidden:
+                        addresses.append(address)
+                    if use_cache:
+                        histories.append(history)
+                    feedback = torch.zeros_like(span) if ablate_feedback else span
+                    if s + 1 < n_steps:
+                        routing_state = ctx.advance(routing_state, feedback)
                 steps_executed = s + 1
                 if use_cache:
                     next_steps_cache.append(new_sc)
@@ -459,6 +510,12 @@ class AdharaSRG(nn.Module):
                         break
 
         logits = self._compute_logits(x)
+        if ctx is not None:
+            read, weights, forecast, confidence, tail = ctx.read(
+                spans, energies, x, doc_ids, prev_ctx[1] if prev_ctx else None,
+            )
+            logits = logits + F.linear(read, unit(self.tok_emb.weight)).to(logits.dtype)
+            route_cache = (histories, tail)
         if self.aligned is not None:
             logits = weights[..., :1].to(logits.dtype) * logits + 30 * F.linear(readout, basis).to(logits.dtype)
 
@@ -494,6 +551,12 @@ class AdharaSRG(nn.Module):
         if return_hidden:
             out["hidden"] = x
             out["routing_state"] = routing_state
+            if ctx is not None:
+                out["addresses"] = torch.stack(addresses, 2)
+                out["forecast"] = forecast
+                out["depth_weights"] = weights
+                out["span_weights"] = confidence
+                out["span_steps"] = torch.stack(spans, 2)
             if emissions:
                 out["emissions"] = torch.stack(emissions, dim=2)
                 out["depth_weights"] = weights
@@ -501,7 +564,7 @@ class AdharaSRG(nn.Module):
             out["trace"] = self._summarize_trace(trace_ops, trace_units)
             if trace_routes:
                 out["trace"]["route_tensor"] = torch.stack(trace_routes)
-                if self.aligned is not None:
+                if self.aligned is not None or ctx is not None:
                     out["trace"]["depth_weights"] = weights.detach().cpu()
         return out
 
@@ -582,7 +645,8 @@ class AdharaSRG(nn.Module):
             r_seq = out["routing_state"]
             if token_mask is None:
                 token_mask = user_ids != PAD_ID
-            proposals = self.write_head(h_seq, r_seq, token_mask=token_mask)
+            tokens = self.tok_emb(user_ids) if self.config.write_context_gate else None
+            proposals = self.write_head(h_seq, r_seq, token_mask=token_mask, tokens=tokens)
             slot_betas = proposals["slot_betas"]
             if force_write_scale is not None:
                 slot_betas = (slot_betas * float(force_write_scale)).clamp(0.0, 1.0)
@@ -764,6 +828,7 @@ class AdharaSRG(nn.Module):
         aux_params = (
             sum(p.numel() for p in self.routing_init.parameters())
             + (sum(p.numel() for p in self.aligned.parameters()) if self.aligned is not None else 0)
+            + (sum(p.numel() for p in self.contextual.parameters()) if self.contextual is not None else 0)
             + sum(p.numel() for p in self.unit_in_norm.parameters())
             + sum(p.numel() for p in self.write_head.parameters())
             + sum(p.numel() for p in self.halt_head.parameters())

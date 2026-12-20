@@ -71,6 +71,8 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
               model.final_norm, seq.in_norm, seq.latent_down]
     if model.aligned is not None:
         shared.append(model.aligned)
+    if model.contextual is not None:
+        shared.append(model.contextual)
     base = sum(p.numel() for module in shared for p in module.parameters()) + seq.op_keys.numel()
     base += (model.tok_emb.weight.numel() if model.lm_head is None
              else model.d_model + model.lm_head.weight.numel())

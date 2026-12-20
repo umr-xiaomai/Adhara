@@ -1,15 +1,9 @@
-"""Offline parameter updater, targeted Subspace Split Expansion override, and atomic RetentionGuard.
+"""Guarded parameter edits with full snapshot rollback.
 
-Operates strictly inside Adhara-SRG's single unified PagedUnitPool:
-1. Locates divergent locked units and touched writable slots from dialogue updates.
-2. Applies targeted Subspace Split Expansion (SSE) on conflicting locked units so
-   newly split children capture corrected subspaces while parents remain frozen to
-   protect untouched neighboring facts.
-3. Runs sparse per-unit masked offline updates (exact 0.0 gradient mask on all
-   non-target units), promotes validated writable slots in place (lock_factor -> 1.0),
-   and replenishes fresh writable slots.
-4. Enforces an atomic RetentionGuard: rolls back all parameters and pages bit-for-bit
-   if holdout retention loss regresses beyond threshold.
+Contextual models use a low-rank correction of the shared span transition.
+Aligned models can edit a single emission. The paged path handles targeted
+splits, masked optimization, slot promotion and replenishment. All paths
+check the correction and any independent validation pairs before acceptance.
 """
 
 from __future__ import annotations
@@ -47,6 +41,8 @@ class UpdateReport:
     muted_correction_loss: float | None = None
     muted_retention_loss: float | None = None
     edited_transitions: list[int] | None = None
+    span_rank_bound: int = 0
+    span_delta_norm: float = 0.0
 
 
 def _sequence_loss(
@@ -98,7 +94,7 @@ def _eval_sequence_loss(
 
 
 class OfflineUpdater:
-    """Atomic guarded offline parameter updater inside Adhara-SRG's unified PagedUnitPool."""
+    """Apply guarded updates to the shared transition or paged compute units."""
 
     def __init__(
         self,
@@ -113,6 +109,7 @@ class OfflineUpdater:
         child_bias_boost: float = 0.25,
         enable_recycling: bool = False,
         local_transition: bool = True,
+        span_precision: torch.Tensor | None = None,
     ) -> None:
         self.lr = float(lr)
         self.steps = int(steps)
@@ -128,6 +125,55 @@ class OfflineUpdater:
         self.child_bias_boost = float(child_bias_boost)
         self.enable_recycling = bool(enable_recycling)
         self.local_transition = local_transition
+        self.span_precision = span_precision
+
+    @staticmethod
+    @torch.no_grad()
+    def estimate_span_precision(
+        model: AdharaSRG, prompts: Iterable[list[int]], *, damping: float = 0.03, batch_size: int = 32,
+    ) -> torch.Tensor:
+        """Aggregate training addresses into one offline inverse second moment.
+
+        The optimizer keeps no individual prompts, labels or address rows.
+        Memory is quadratic in address width. Refit when the encoder changes.
+        """
+        if model.contextual is None or not math.isfinite(damping) or damping <= 0 or batch_size < 1:
+            raise ValueError("contextual model, positive damping and batch size required")
+        width = model.contextual.transition.in_features
+        device = model.tok_emb.weight.device
+        moment = torch.eye(width, device=device, dtype=torch.float32) * damping
+        modes = {m: m.training for m in model.modules()}
+        model.eval()
+
+        def accumulate(batch):
+            ids = torch.full((len(batch), max(map(len, batch))), PAD_ID, device=device, dtype=torch.long)
+            for j, prompt in enumerate(batch):
+                ids[j, :len(prompt)] = torch.tensor(prompt, device=device)
+            last = torch.tensor([len(p) - 1 for p in batch], device=device)
+            rows = torch.arange(len(batch), device=device)
+            out = model(ids, return_hidden=True, update_stats=False)
+            depth = out["depth_weights"][rows, last]
+            keys = (depth.unsqueeze(-1) * out["addresses"][rows, last].float()).sum(1)
+            moment.addmm_(keys.T, keys)
+
+        try:
+            batch, count = [], 0
+            for prompt in prompts:
+                if not prompt:
+                    raise ValueError("empty calibration prompt")
+                batch.append(prompt)
+                count += 1
+                if len(batch) == batch_size:
+                    accumulate(batch)
+                    batch.clear()
+            if batch:
+                accumulate(batch)
+            if not count:
+                raise ValueError("calibration requires training prompts")
+            return torch.cholesky_inverse(torch.linalg.cholesky(moment)).mul_(damping)
+        finally:
+            for m, mode in modes.items():
+                m.training = mode
 
     @staticmethod
     def _capture_full_snapshot(model: AdharaSRG) -> dict[str, Any]:
@@ -276,6 +322,67 @@ class OfflineUpdater:
                 matrix.add_(torch.outer(target - r, h).div_(denom).to(matrix.dtype))
         return [gid for gid, _, _ in rows]
 
+    @torch.no_grad()
+    def _edit_spans(self, model: AdharaSRG, corrections: Pairs) -> tuple[int, float]:
+        """Fit latent forecasts on teacher-forced prefixes, then lift with a damped right inverse.
+
+        Each chunk contributes one address, independent of the number of
+        parameter pages. The only supervised objective is token cross entropy.
+        No old questions, inferred conclusions or relation IDs enter the solve.
+        """
+        ctx = model.contextual
+        weight = ctx.transition.weight
+        keys, forecasts, labels = [], [], []
+        width = ctx.width
+        length = max(len(q) + len(a) - 1 for q, a in corrections)
+        ids = torch.full((len(corrections), length), PAD_ID, device=weight.device, dtype=torch.long)
+        for j, (prompt, answer) in enumerate(corrections):
+            tokens = prompt + answer[:-1]
+            ids[j, :len(tokens)] = torch.tensor(tokens, device=weight.device)
+        out = model(ids, return_hidden=True, update_stats=False)
+        for j, (prompt, answer) in enumerate(corrections):
+            for start in range(0, len(answer), width):
+                index = len(prompt) - 1 + start
+                depth = out["depth_weights"][j, index]
+                keys.append(depth @ out["addresses"][j, index].float())
+                forecasts.append(out["forecast"][j, index].float())
+                chunk = answer[start:start + width]
+                labels.append(chunk + [-100] * (width - len(chunk)))
+        k = torch.stack(keys)
+        old = torch.stack(forecasts)
+        y = torch.tensor(labels, device=weight.device)
+        basis = F.normalize(model.tok_emb.weight.float(), dim=-1)
+        scale = old.norm(dim=-1, keepdim=True).clamp_min(1e-5)
+        original = old / scale
+        # A local trust region keeps correct offsets and masked padding intact.
+        with torch.enable_grad():
+            trial = original.clone().requires_grad_()
+            for _ in range(min(self.steps, 24)):
+                scores = 12 * F.linear(trial, basis)
+                ce = F.cross_entropy(scores.flatten(0, 1), y.flatten(), reduction="sum")
+                grad, = torch.autograd.grad(ce, trial)
+                with torch.no_grad():
+                    trial.sub_(0.07 * grad)
+                    trial.copy_(F.normalize(trial, dim=-1))
+        change = (trial.detach() - original) * scale
+        change.masked_fill_((y == -100).unsqueeze(-1), 0)
+        dual = k
+        if self.span_precision is not None:
+            if self.span_precision.shape != (k.size(1), k.size(1)):
+                raise ValueError("span precision does not match model address width")
+            dual = k @ self.span_precision.to(device=k.device, dtype=k.dtype)
+        gram = dual @ k.T
+        # Scale the ridge with the induced per-key norm in the chosen metric.
+        if self.span_precision is None:
+            gram.diagonal().add_(1e-3)
+        else:
+            gram.diagonal().add_(gram.diagonal().clamp_min(1e-6) * 1e-3)
+        delta = torch.linalg.solve(gram, change.flatten(1)).T @ dual
+        if not torch.isfinite(delta).all():
+            raise FloatingPointError("non-finite span correction")
+        weight.add_(delta.to(weight.dtype))
+        return len(k), float(delta.norm())
+
     def _optimize(
         self, model: AdharaSRG, editable_ids: list[int], corrections: Pairs,
         protection: Pairs, device: torch.device,
@@ -371,13 +478,19 @@ class OfflineUpdater:
                      and len(correction_pairs) == 1 and len(correction_pairs[0][1]) == 2
                      and correction_pairs[0][1][-1] == EOS_ID and self.steps > 0)
             transitions = []
-            if local:
+            span = (self.local_transition and model.contextual is not None and not protection
+                    and baseline_slot_snap is None and not touched_slot_ids and self.steps > 0)
+            rank, norm = 0, 0.0
+            if span or local:
                 div_kl = 0.0
                 promoted, replenished, children, targets = [], [], [], []
                 remaining = pool.snapshot_writable_slots()
                 self._mute(model, remaining)
-                q, a = correction_pairs[0]
-                transitions = self._edit_emission(model, q, a[0])
+                if span:
+                    rank, norm = self._edit_spans(model, correction_pairs)
+                else:
+                    q, a = correction_pairs[0]
+                    transitions = self._edit_emission(model, q, a[0])
                 editable = transitions
             else:
                 detected, locked, div_kl, direction = self._locate_active_units_and_divergence(
@@ -447,14 +560,16 @@ class OfflineUpdater:
                 self._restore_full_snapshot(model, full_snap)
                 model._pending_ckpt_stats = pending
 
+            success = "span_updated" if span else ("transition_updated" if local else "updated_and_promoted")
             return UpdateReport(
-                accepted=not reason, reason=reason or ("transition_updated" if local else "updated_and_promoted"),
+                accepted=not reason, reason=reason or success,
                 pre_correction_loss=pre_corr, post_correction_loss=live_corr,
                 pre_retention_loss=pre_ret, post_retention_loss=live_ret,
                 retention_delta=live_ret - pre_ret, split_children=[] if reason else children,
                 promoted_slots=[] if reason else promoted, replenished_slots=[] if reason else replenished,
                 recycled_units=0 if reason else recycled, num_pages_after=pool.num_pages,
                 edited_transitions=[] if reason else transitions,
+                span_rank_bound=0 if reason else rank, span_delta_norm=0.0 if reason else norm,
                 divergence_kl=div_kl, muted_correction_loss=muted_corr, muted_retention_loss=muted_ret,
             )
         except Exception:

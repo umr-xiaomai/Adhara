@@ -82,6 +82,11 @@ class SRGConfig:
 
     # Self-routing & Subspace Split Expansion (SSE) dynamics
     aligned_routing: bool = False
+    contextual_routing: bool = False
+    span_width: int = 5
+    role_rank: int = 16
+    span_interaction: float = 0.0
+    gated_context: bool = False
     routing_temp: float = 0.25
     routing_momentum: float = 0.70
     revisit_decay: float = 0.50
@@ -98,6 +103,7 @@ class SRGConfig:
     write_norm_cap: float = 4.0
     write_key_shift: float = 0.35
     write_gate_threshold: float = 0.02
+    write_context_gate: bool = False
 
     # Training stability
     z_loss_weight: float = 1e-4
@@ -105,6 +111,14 @@ class SRGConfig:
     preset_name: str = "verify_0.1b"
 
     def __post_init__(self) -> None:
+        if self.contextual_routing and (self.aligned_routing or not self.tie_embeddings):
+            raise ValueError("contextual routing needs tied embeddings and replaces aligned routing")
+        if (self.gated_context or self.span_interaction) and not self.contextual_routing:
+            raise ValueError("context options require contextual_routing")
+        if not 0 <= self.span_interaction < float("inf"):
+            raise ValueError("span_interaction must be finite and nonnegative")
+        if min(self.span_width, self.role_rank) < 1:
+            raise ValueError("span_width and role_rank must be positive")
         if self.aligned_routing and (self.d_routing != self.d_model or not self.tie_embeddings):
             raise ValueError("aligned routing requires tied embeddings and d_routing == d_model")
         if self.vocab_size < BASE_VOCAB_SIZE:

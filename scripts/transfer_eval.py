@@ -13,7 +13,8 @@ from adhara_core.model import AdharaSRG
 
 
 @torch.no_grad()
-def decode(model, tok, prompts, trace=False, max_tokens=10, *, ablate_feedback=False):
+def decode(model, tok, prompts, trace=False, max_tokens=10, *, ablate_feedback=False,
+           ablate_transitions=False, capture_depth=False):
     """Group equal-length prompts for exact greedy decoding without padding."""
     groups = {}
     if trace:
@@ -21,7 +22,7 @@ def decode(model, tok, prompts, trace=False, max_tokens=10, *, ablate_feedback=F
     for q in prompts:
         ids = tok.encode_chat_turn(q)
         groups.setdefault(len(ids), []).append((q, ids))
-    replies, routes = {}, {}
+    replies, routes, addresses = {}, {}, {}
     for group in groups.values():
         for start in range(0, len(group), 32):
             batch = group[start:start + 32]
@@ -31,9 +32,23 @@ def decode(model, tok, prompts, trace=False, max_tokens=10, *, ablate_feedback=F
             cache = None
             for t in range(max_tokens):
                 capture = trace and t == 0
+                observe = capture_depth and t == 0
                 out = model(x, update_stats=False, use_cache=True, kv_cache=cache,
-                            record_trace=capture, return_hidden=capture, ablate_feedback=ablate_feedback)
+                            record_trace=capture, return_hidden=capture or observe,
+                            ablate_feedback=ablate_feedback, ablate_transitions=ablate_transitions)
                 cache = out["kv_cache"]
+                if observe:
+                    # Diagnostic readout only. Never feed decoded tokens to a later step.
+                    representation = out["span_steps"][:, -1]
+                    basis = torch.nn.functional.normalize(model.tok_emb.weight.float(), dim=-1)
+                    ids = (torch.nn.functional.normalize(representation.float(), dim=-1) @ basis.T).argmax(-1)
+                    for i, (q, _) in enumerate(batch):
+                        addresses[q] = out["addresses"][i, -1].float().clone()
+                        routes[q] = {
+                            "depth": out["depth_weights"][i, -1].tolist(),
+                            "spans": [tok.decode(row[:row.index(EOS_ID)] if EOS_ID in row else row)
+                                      for row in ids[i].tolist()],
+                        }
                 if capture:
                     tr = out["trace"]
                     for i, (q, _) in enumerate(batch):
@@ -58,7 +73,12 @@ def decode(model, tok, prompts, trace=False, max_tokens=10, *, ablate_feedback=F
                 if len(done) == len(batch):
                     break
             replies.update({q: tok.decode(ids) for (q, _), ids in zip(batch, generated)})
-    return {"replies": replies, "routes": routes}
+    result = {"replies": replies, "routes": routes}
+    if addresses:
+        result["address_order"] = list(prompts)
+        stacked = torch.stack([addresses[q] for q in prompts])
+        result["address_similarity"] = (stacked[:, 0] @ stacked[:, -1].T).tolist()
+    return result
 
 
 @torch.no_grad()
@@ -72,6 +92,13 @@ def main():
             if weight[page.writable_mask].count_nonzero():
                 raise RuntimeError("unmuted writable row in blind evaluation")
     trace = "--trace" in sys.argv
+    if model.contextual is not None:
+        result = decode(model, tok, prompts, capture_depth=trace)
+        if trace:
+            for name in ("ablate_feedback", "ablate_transitions"):
+                result[name] = decode(model, tok, prompts, **{name: True})["replies"]
+        print(json.dumps(result, allow_nan=False))
+        return
     result = decode(model, tok, prompts, trace)
     if trace:
         if model.aligned is not None:
