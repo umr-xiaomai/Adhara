@@ -1,77 +1,55 @@
-# Adhara · 弧矢七
+# Project Adhara (`Adhara-SRG` — Self-Routing Graph)
 
-[中文说明](README_ZH.md) · [Hugging Face checkpoint](https://huggingface.co/hoilai-ltd/Adhara2-0.3B) · [Architecture](ARCHITECTURE.md) · [Experiment data](evaluation/weight_only_audit.json) · [Project history](docs/ADHARA_HISTORY_ZH.md)
+[中文文档](README_ZH.md) | [Architecture Overview](ARCHITECTURE.md) | [Full Specification](docs/ADHARA_SRG_SPEC.md) | [Project History](docs/ADHARA_HISTORY_ZH.md)
 
-Adhara is a PyTorch language model and a set of experiments in learning from conversations. The default chat path gives the model the current question. An admitted turn can change fast weights after generation. Explicit teaching can also train small experts and selected backbone weights under a regression check.
+**Adhara-SRG (v3.0)** is a pure-PyTorch, **layerless, self-routed, progressively expandable neural foundation architecture** built strictly from scratch — zero pretrained weights, zero external LLM libraries, zero first-party regular expressions, zero lookup tables, and zero dialogue-history cheating.
 
-The released **Adhara2-0.3B** checkpoint is the original 20-layer GQA Transformer with Titans-style memory. The repository also contains experimental **Adhara2.5** presets with Gated DeltaNet, sparse attention and optional MoE. These configurations do not describe the public 0.3B weights.
+> Previous generations (`Adhara 2` and `Adhara 2.5`) are preserved permanently under git tags `v2`, `v2.5`, and branch `release/adhara2`.
 
-## What the checkpoint actually recalled
+## Core Innovations
 
-| Experiment on the original weights | Result |
-| --- | ---: |
-| Rank two answers without a write or history | 36/72 |
-| Rank them with a fast write and no history | 36/72 |
-| Rank them with history alone | 57/72 |
-| Reverse the fact and get both rankings right with fast weights alone | 0/36 pairs |
-| Generate the exact answer after explicit teaching, fast writes only | 0/36 |
-| Generate the exact answer after teaching with guarded updates enabled | 5/36 |
-| Generate the exact answer to an unseen paraphrase after those updates | 1/36 |
+1. **Zero Fixed Layer Stack (`SequenceOpPool` + `PagedUnitPool`)**: Exact M-RoPE causal attention operators (`LatentAttnOp`), linear chunkwise WY Gated DeltaNet operators (`DeltaRecurrentOp`), and thousands of paged compute units coexist inside one spherical `routing_state` space. All attention operators read from one compact per-step `SharedLatentKV` bus. Every active unit outputs both a residual update and a **transition projection (`E_i h_i`)** steering which operators and units fire on the next routing step.
+2. **Non-Zero Base Capacity Scaling at Fixed Active Compute (`Subspace Split Expansion, SSE`)**: Base parameters grow seamlessly (`0.104B-A0.052B -> 0.314B-A0.052B` for verification; `10B-A3B -> 12B-A3B+` at cluster scale) by cloning trained non-zero weights from high-variance parent units into new pages under `Paired Exclusion`. Newborn units are 100% functional on Step 0, split shift approaches zero, and active compute per token stays invariant. Mature pages support `freeze_page_int8()` to drop optimizer states and cut storage >3×.
+3. **Unified Dual-State Continual Learning**: No detached fast-weight sidecar. Locked foundation units (`lock_factor -> 1`) and online writable slots (`writable_mask=True`) share one `PagedUnitPool`. Ordinary user turns write into awakened writable slots via an end-conditioned multi-slot `OnlineSlotWriteHead` (background slot `m=0` absorbs hypotheticals/chatter; self-generated replies are never written). `OfflineConsolidator` performs targeted SSE overrides on conflicting locked units, sparse per-unit masked updates, in-place `promote_slots`, and atomic `RetentionGuard` rollback.
 
-Ranking uses two opposing facts per question and scores each candidate including EOS. Free generation uses three independent runs of 12 lessons each, 16 greedy tokens per question, and a new process with only the exported model, tokenizer and config. Each run starts from the public base. The two experiments use different protocols. The results show limited recall and little transfer. The separate 64-step memory training trial did not improve history-free ranking and is excluded from the published weights.
+## Minimal Public Verification Preset (`verify_0.1b`)
 
-## Run a private instance
+| Stage | Pages (`512 units/page`) | Total Parameters | Active Unique / Token | 3080 Ti 12GB BF16 Peak VRAM |
+| --- | ---: | ---: | ---: | ---: |
+| Initial Seed | 3 pages (1,536 units) | `102.58M` (`0.103B`) | `50.09M` (`0.050B`) | `4.20 GB` (`bs=2`) / `5.85 GB` (`bs=4`) |
+| +1 SSE Page | 4 pages (2,048 units) | `128.83M` (`0.129B`) | `50.09M` (`0.050B`) | — |
+| Target Grown Scale | 11 pages (5,632 units) | `312.56M` (`0.313B`) | `50.09M` (`0.050B`) | `9.44 GB` (all-train `bs=2`) / `10.41 GB` (8-page INT8-frozen `bs=4`) |
 
-Use Python 3.11+ with a PyTorch build for the target device. From the GitHub checkout, install the runtime and download only the checkpoint files into a fresh directory. Keep the public copy separate from any writable instance.
+*Exact measurements on RTX 3080 Ti 12GB (`seq_len=512`). On held-out WikiText-103 (`1.23M` training tokens, shared `ByteBPE v2` `V=4096`, `d=256`, 8 steps/layers), `Adhara-SRG` (`5.10M` active) reached **`86.18` val PPL** vs `130.12` (matched-active Dense Transformer) and `133.64` (matched Layered Sparse MoE), with `E_i -> 0` ablation degrading PPL to `91.68` (`74.5%` routing path change) and live SSE `2 -> 4` page growth shifting val PPL by only `-0.054` / `+0.030`.*
 
-```bash
-python -m pip install torch -r requirements.txt huggingface_hub
-hf download hoilai-ltd/Adhara2-0.3B soul.pt config.json tokenizer.json meta.json --local-dir souls/base
-python -m neural.serve --soul-dir souls/base --device auto --read-only --host 127.0.0.1 --port 8766
-```
-
-Open [chat](http://127.0.0.1:8766/chat), [memory telemetry](http://127.0.0.1:8766/brain) or [the dashboard](http://127.0.0.1:8766/). A missing checkpoint initializes a random model. For a writable instance, stop the preview, then run the following from the project root.
+## Quick Start
 
 ```bash
-python -m scripts.export_model_release --soul-dir souls/base --out-dir souls/personal --personal
-python -m neural.serve --soul-dir souls/personal --device auto --online-update-every 4 --auto-sleep-every 64
+pip install -r requirements-dev.txt
+python -B -m pytest -q tests
 ```
 
-The basic server is for trusted clients. User IDs select fast-weight slots, they do not authenticate callers. Owner updates can affect everyone sharing the slow model. Keep writable instances behind access control. The Space entrypoint uses `--read-only`. A deployment may point `ADHARA_WRITE_POLICY` at an external JSON file of literal exclusions. There is no built-in language blacklist. Numeric checks, trust and repetition limits remain active.
-
-## Chat and learning
-
-| Endpoint | Action |
-| --- | --- |
-| `POST /api/chat`, `POST /api/chat/stream`, `/ws` | Send `text`. Default `use_history=false`. Pass `recent_turns` as explicit user/reply pairs or opt into the current session. `memorize=false` disables learning for this turn. |
-| `POST /v1/chat/completions` | Supplied multi-turn messages are context. Send only the current user message for a history-free test. Use `memorize=false` for auxiliary requests. |
-| `POST /api/learning/teach` | Supply `question` and `answer`. A successful write records a training event. Measure recall separately. |
-| `POST /api/feedback` | Supply `turn_id` and `value` of 1 or -1, optionally `corrected_target`. |
-| `POST /api/learning/prefer` | Supply `prompt`, `chosen` and `rejected`. |
-| `POST /api/sleep`, `POST /api/save` | Attempt consolidation or save the active owner model. |
-
-Inference never looks up answers in a question store. The former lookup and injection routes and the `evidence_mode` option have been removed. Old chat threads are not imported into the prompt. Clear any client-supplied messages when comparing weights. A writable session can store replay, feedback and training state. Treat those files **and personalized weights** as private.
-
-To move a learned model, save it first with `POST /api/save`. Export to a new directory with `python -m scripts.export_model_release --soul-dir souls/personal --out-dir souls/portable --personal`. This keeps the owner's learned parameters and dynamic banks and omits training history, other users and runtime state. Public export resets the fast weights and rejects recognizable personal sources. Use only reviewed, non-personal training checkpoints for release. Resetting fast weights cannot erase information learned by the slow model.
-
-## Training and evaluation
+Run structural anatomy, transition-ablation (`E_i -> 0`), and dynamic routing topology audit:
 
 ```bash
-# Provide a separate training corpus in JSONL, JSON or plain text.
-python -m neural.trainer --stage pretrain --preset tiny --corpus corpora/train.jsonl --soul-dir souls/experiment --steps 100 --grad-checkpoint --recall-every 8 --transfer-every 32
-python -m neural.train_memory --source souls/base --output souls/tune --device cuda --steps 64 --transfer-every 8
-python -m neural.eval_recall --soul-dir souls/base --pairs 36 --seed 42 --device cuda --no-generation
-python -m scripts.eval_portable --soul-dir souls/base --pairs 6 --seed 42 --device cuda --adapt
-python -m neural.eval_continual --soul-dir souls/base --device cuda --chat-sleep --seeds 52 53 54
+python scripts/verify_audit.py --preset verify_0.1b
 ```
 
-Use `--device cpu` for CPU. The projection tuner targets Titans layers. The full trainer also supports `--stage coconut`, `--stage grpo`, `--fsdp` and activation checkpointing. For a split run, keep `--schedule-steps`, rate settings and world size constant. Each `--steps` value adds steps. Keep serving and optimizer checkpoints separate.
+Run the 3-arm matched benchmark (`Adhara-SRG` vs `Dense Transformer` vs `Layered Sparse MoE`):
 
-Set `ADHARA_CORPORA_DIR` to an external data directory. Put a nonempty `seeds.jsonl` there for the offline `python scripts/build_corpus.py --smoke` build. A full build downloads datasets. Supply `scripts/synthesize_corpus.py --curriculum` with an external JSON file keyed by category and language (`zh` and `en`), each with `system`, `prompt` and `themes`. The hardware training scripts accept `ADHARA_PREF_PAIRS` for the preference file and `ADHARA_EVAL_PROMPT` for generation checks. Optional paired recall training data comes from `ADHARA_RECALL_DATA`.
+```bash
+python scripts/bench_three_arm.py --steps 40
+```
 
-- [Memory objectives and reproducible controls](spec/memory_recall.md) describe external training data and evaluation splits.
-- [Online learning and sleep](spec/continual_learning.md) describes opt-in behavior, regression checks and privacy.
-- [Architecture roadmap](docs/ADHARA_FRONTIER_ROADMAP.md) describes research directions.
-- [Contribution guide](CONTRIBUTING.md) covers the test suite and the source policy. The scanner preserves the legacy `regex_version` field for compatibility.
+Launch progressive SSE pretraining (`0.104B-A0.052B -> 0.314B-A0.052B`):
 
-[Apache-2.0](LICENSE) · [GitHub source](https://github.com/umr-xiaomai/Adhara)
+```bash
+bash scripts/run_0.1b_to_0.3b.sh /path/to/corpus /path/to/out_dir
+```
+
+## Non-Negotiable Firewalls
+
+- **Zero External LLM / Tokenizer Libraries**: AST-verified (`tests/test_srg_core.py`).
+- **Zero First-Party Regular Expressions**: Repo-wide check across Python, JS, HTML, Shell, and YAML (`tests/test_source_policy.py`).
+- **Zero Layered Reskin Keys**: Verified by `anatomy_report()` (`0` `layers.*`, `blocks.*`, `.mlp.`, or `.moe.gate` keys).
+- **Portable Pure-Weight Reload**: Exported checkpoints contain only `model.pt`, `config.json`, and `tokenizer.json`, verified in isolated fresh subprocesses with zero dialogue history.

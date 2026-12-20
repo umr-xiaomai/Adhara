@@ -1,40 +1,68 @@
-"""Project Adhara v4.0 — GPU-Resident Dynamic-Weight Neural Brain.
+"""Adhara-SRG (Self-Routing Graph) Foundation Model Package."""
 
-Built 100% from scratch (zero pretrained weights, zero hardcoded replies):
-- Pure post-natal ByteBPETokenizer (zero <UNK>, zero pretrained vocab)
-- Titans-style NeuralLongTermMemory living directly in GPU VRAM as live dynamic weights
-- Continuous 4D Homeostasis affect conditioning across every layer and memory gate
-- Surprise-prioritized sleep consolidation replay into slow backbone weights
-"""
-
+from .audit import anatomy_report, cold_subprocess_eval, topology_report, transition_ablation_report
+from .baselines import BaselineDenseTransformer, BaselineLayeredMoE
 from .config import (
     AI_ID,
+    BASE_VOCAB_SIZE,
     BOS_ID,
     BYTE_OFFSET,
     EOS_ID,
+    ID_TO_SPECIAL,
     MEM_ID,
     PAD_ID,
-    PRESETS,
     SEP_ID,
     SPECIAL_TOKENS,
     SYS_ID,
     USER_ID,
-    NeuralBrainConfig,
+    SRGConfig,
 )
+from .consolidator import ConsolidationReport, OfflineConsolidator
+from .model import AdharaSRG, OnlineSlotWriteHead
+from .sequence_ops import DeltaRecurrentOp, LatentAttnOp, SequenceOpPool
 from .tokenizer import ByteBPETokenizer
+from .trainer import (
+    EpisodicMetaSample,
+    ExpansionTrainConfig,
+    ExpansionTrainReport,
+    train_episodic_correction_meta,
+    train_with_expansion,
+)
+from .unit_pool import PagedUnitPool, UnitPage
 
 __all__ = [
     "AI_ID",
+    "BASE_VOCAB_SIZE",
     "BOS_ID",
     "BYTE_OFFSET",
-    "ByteBPETokenizer",
     "EOS_ID",
+    "ID_TO_SPECIAL",
     "MEM_ID",
-    "NeuralBrainConfig",
     "PAD_ID",
-    "PRESETS",
     "SEP_ID",
     "SPECIAL_TOKENS",
     "SYS_ID",
     "USER_ID",
+    "AdharaSRG",
+    "BaselineDenseTransformer",
+    "BaselineLayeredMoE",
+    "ByteBPETokenizer",
+    "ConsolidationReport",
+    "DeltaRecurrentOp",
+    "EpisodicMetaSample",
+    "ExpansionTrainConfig",
+    "ExpansionTrainReport",
+    "LatentAttnOp",
+    "OfflineConsolidator",
+    "OnlineSlotWriteHead",
+    "PagedUnitPool",
+    "SRGConfig",
+    "SequenceOpPool",
+    "UnitPage",
+    "anatomy_report",
+    "cold_subprocess_eval",
+    "topology_report",
+    "train_episodic_correction_meta",
+    "train_with_expansion",
+    "transition_ablation_report",
 ]

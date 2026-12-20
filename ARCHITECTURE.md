@@ -1,61 +1,24 @@
-# Adhara 的推理、学习和存档
+# Adhara-SRG Architecture Overview
 
-[项目说明](README_ZH.md) · [权重实验](evaluation/weight_only_audit.json) · [训练目标](spec/memory_recall.md)
+> Complete mathematical specification: [docs/ADHARA_SRG_SPEC.md](docs/ADHARA_SRG_SPEC.md)
 
-## 一次对话会改变什么
+## Replacing the Rigid Transformer Stack
 
-```text
-本轮用户输入 + 调用方主动提供的消息
-               ↓
-         字节级 BPE
-               ↓
-  主干、已训练的专家、当前用户的快权重
-               ↓
-         生成回复并返回
-               ↓
-  写入检查 → 在线快权重更新 → 训练回放
-                                ↓
-                 教学、纠错或可验证练习
-                                ↓
-                 候选参数更新和旧知识检查
-                         ↙             ↘
-                  接受并保存         拒绝并回滚
-```
+Traditional LLMs and layered MoEs lock execution into a sequential layer stack (`Layer 0 -> ... -> Layer L-1`) with static attention placement and fixed total capacity. **`Adhara-SRG` (Self-Routing Graph)** removes the layer stack altogether and replaces it with one unified self-routed compute graph:
 
-`neural/serve.py` 的直接生成、自主思考、显式思考和多候选搜索都从同一个模型取输出。候选搜索使用模型生成的候选与评分。客户端可以显式发来历史，服务也能在 `use_history=true` 时使用当前用户的内存会话。默认请求不拼接历史、语义检索结果、身份提示或教学样本。服务不会把旧存档里的会话文本重新挂回提示。
-
-## 模型和状态
-
-| 部分 | 数据与用途 | 主要实现 |
+| Component | File | Role |
 | --- | --- | --- |
-| 分词 | UTF-8 字节回退、训练得到的 BPE 合并表、8 个结构标记。v1 与 v2 都用字符扫描，沿用旧序列化字段 `regex_version` | `neural/tokenizer.py` |
-| Adhara2 | Transformer、GQA、局部和全局注意力、SwiGLU、Titans 式记忆 | `neural/model.py`、`neural/memory_layer.py` |
-| Adhara2.5 | 交替使用 Gated DeltaNet 与注意力层，可选稀疏注意力、共享和路由专家、语义投影与连续思考 | `neural/config.py`、`neural/linear_delta.py`、`neural/sparse_modules.py` |
-| 在线记忆 | 按用户挂载快权重、动量、增长的记忆库及连续状态。主干和已巩固的专家由实例共享 | `neural/tenant_memory.py` |
-| 训练监督 | 回放、偏好、修订摘要、待老师确认的问题。用于后续训练、去重与撤销过时样本 | `neural/learning.py`、`neural/supervision.py`、`neural/sleep_replay.py` |
-| 受保护更新 | 检查新目标、回归题、旧知识和必要的迁移题，失败时恢复本轮快照 | `neural/continual.py`、`neural/practice.py`、`neural/sleep_guard.py` |
+| `SRGConfig` | [neural/config.py](neural/config.py) | Architecture presets (`tiny`, `small`, `verify_0.1b`, `scale_10b`) & exact parameter accounting |
+| `SequenceOpPool` | [neural/sequence_ops.py](neural/sequence_ops.py) | Layerless `LatentAttnOp` (M-RoPE causal attention) + `DeltaRecurrentOp` (chunkwise WY Gated DeltaNet) sharing per-step `SharedLatentKV` |
+| `PagedUnitPool` | [neural/unit_pool.py](neural/unit_pool.py) | Contiguous `UnitPage` storage, state-transition routing (`E_i`), `Subspace Split Expansion (SSE)` with `Paired Exclusion`, Dual-State `writable_mask`/`lock_factor`, `Page INT8 Freeze` |
+| `AdharaSRG` | [neural/model.py](neural/model.py) | Dynamic routing-step loop, `OnlineSlotWriteHead` (end-conditioned multi-slot + background slot `m=0`), history-free decoding, portable pure-weight checkpoint I/O |
+| `OfflineConsolidator` | [neural/consolidator.py](neural/consolidator.py) | Targeted SSE overrides on conflicting locked units, per-unit zero-masked local updates, in-place `promote_slots`, atomic `RetentionGuard` rollback |
+| `train_with_expansion` | [neural/trainer.py](neural/trainer.py) | Progressive SSE pretraining (`0.104B-A0.052B -> 0.314B-A0.052B`) + end-to-end dual-state episodic correction meta-training |
+| `audit` & `baselines` | [neural/audit.py](neural/audit.py), [neural/baselines.py](neural/baselines.py) | State-dict anatomy check, `transition_ablation_report` (`E_i -> 0`), routing topology export, isolated cold-subprocess evaluator, 3-arm baselines |
 
-当前公开权重有 342,402,160 个慢参数和 20,971,520 个实时快权重。合计 363,373,680，不重复计入优化动量。`adhara25_3b_moe`、`adhara25_7b_moe` 等名称对应代码里的预设。应根据实际实例与路由衡量参数量和计算量。
+## Key Properties
 
-## 快权重与读写训练
-
-Adhara2 每层从慢参数学习查询、键、值、输出投影及更新门。核心记忆按 `SiLU(q W1) W2` 读取，按键值预测误差的解析梯度更新在线矩阵和动量。更新量受漂移约束限制。增长的记忆库按因果前缀路由。低精度主干下，实时快权重、动量和微专家的路由中心保留 FP32。
-
-Titans 对值向量逐维平方误差求和，DeltaNet 的统计量已经取均值。写入检查将前者除以 `memory_dim` 再与异常阈值比较。原始统计仍用于诊断，`security.surprise_per_dimension` 给出用于准入的量。重复、数值异常、低信任以及部署方的可选策略均可阻止写入。写入拒绝不会替换模型答案。
-
-`neural/trainer.py` 在语言建模之外支持反事实回忆和规则迁移。训练时写入独立事实，清除写入文本上下文，再预测答案。写入前的分数作为对照，写入后的损失可以反向传播到写入投影和门控。`neural/train_memory.py` 单独更新 Titans 的五组投影，便于在固定主干上做小规模实验。
-
-## 慢权重与参数增长
-
-- 普通对话可贡献用户侧自监督样本。未经确认的模型回复不作为它自己的正确答案。
-- 明确教学与纠错可以更新微专家，并在开启在线更新时选择最后两层之一的前馈输出矩阵。`--online-experts-only` 限制自动学习的更新范围。
-- 微专家输出投影从零开始。新增结构刚创建时不应干扰旧输出。新知识能否保留要看训练后的重测。容量由误差、路由、新颖度和增长间隔共同决定。
-- `grow_backbone_layers`、`widen_ffn`、记忆库增长和剪枝等接口支持额外的结构实验。每次交互都增参没有保证。分布式训练需要另行处理参数变更、优化器和分片同步。
-
-## 持久化与隔离
-
-`save_soul` 记录网络配置、状态字典、增长记忆库、微专家和可选模块规格。`load_soul` 先恢复结构，再严格加载参数。在线服务还可以保存回放、反馈、访客状态和睡眠报告。私有导出只留模型、分词器和配置，去掉自由文本专家标签及会话元数据。训练回放仍可能包含可恢复的文本，私人模型也可能复现教学内容。
-
-服务的用户 ID 仅用于选择槽位。对外运行请使用独立的只读基础模型，或在受信任的网关后隔离可写实例。删除快权重槽不会从共享慢权重中反训练掉既有知识。
-
-[控制变量与实测方法](spec/memory_recall.md) · [接口和睡眠流程](spec/continual_learning.md) · [路线图](docs/ADHARA_FRONTIER_ROADMAP.md)
+1. **Autonomous Operator & Unit Self-Routing**: Both sequence operators (`SequenceOpPool`) and paged compute units (`PagedUnitPool`) are routed by a shared spherical `routing_state` $r^{(s)}$ steered by active transition projections $E_i h_i$, with `Revisit Damping` preventing trivial single-step loops while allowing multi-step revisits.
+2. **Non-Zero Capacity Expansion at Fixed Active Compute**: `Subspace Split Expansion (SSE)` clones full trained weights of high-variance parent units into new pages and bisects their routing cones under `Paired Exclusion`, tripling base capacity (`0.104B -> 0.314B`) with zero increase in active parameters per token.
+3. **Single-Pool Dual-State Continual Updates**: Online dialogue updates only `writable_mask` slots inside `PagedUnitPool` (strictly ignoring model replies); `OfflineConsolidator` promotes validated updates in place and applies targeted SSE to prevent old-error resurfacing after clearing writable slots.
+4. **Strict Verification Firewalls**: Zero pretrained weights, zero external LLM libraries, zero first-party regular expressions (`tests/test_source_policy.py`), zero embedded JSON rule/knowledge tables, and history-free inference by default.

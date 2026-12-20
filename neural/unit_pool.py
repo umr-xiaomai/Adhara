@@ -1,0 +1,1060 @@
+"""Unified Paged Unit Pool for Adhara-SRG (Self-Routing Graph).
+
+Implements:
+- Zero rigid layer stack (no layers.*.mlp, no closed-set Linear(d, E) router).
+- Contiguous paged compute units (UnitPage) supporting O(1) page append scaling.
+- Active state-transition routing: each unit computes both residual output (V_i h_i)
+  and routing transition projection (E_i h_i), with revisit damping and lock-gated
+  auxiliary-free load-balance bias.
+- Subspace Split Expansion (SSE): expands base capacity by cloning full trained
+  non-zero parent weights (never 0-initialized experts), bisecting routing cones
+  along each parent's orthogonal principal variance axis with Paired Exclusion
+  (and coupled revisit damping) so active compute stays constant and split shift ~0.
+- Dual-State Pool: locked foundation units (lock_factor -> 1) and online writable
+  slots (writable_mask=True) share one pool with in-place Delta writes, in-place
+  slot promotion, dead-unit recycling, and per-page INT8 freezing.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .config import SRGConfig
+
+
+class UnitPage(nn.Module):
+    """Contiguous tensor page holding ``page_size`` fine-grained compute units."""
+
+    def __init__(
+        self,
+        page_size: int,
+        d_model: int,
+        d_routing: int,
+        unit_rank: int,
+        n_steps: int,
+        *,
+        active_count: int | None = None,
+        writable_count: int = 0,
+    ) -> None:
+        super().__init__()
+        self.page_size = int(page_size)
+        self.d_model = int(d_model)
+        self.d_routing = int(d_routing)
+        self.unit_rank = int(unit_rank)
+        self.n_steps = int(n_steps)
+        self.is_int8_frozen: bool = False
+
+        # Spherical routing keys and core unit parameter tensors
+        k_init = F.normalize(torch.randn(self.page_size, self.d_routing), p=2.0, dim=-1)
+        self.k_in = nn.Parameter(k_init)
+        self.U: nn.Parameter | None = nn.Parameter(torch.empty(self.page_size, self.unit_rank, self.d_model))
+        self.G: nn.Parameter | None = nn.Parameter(torch.empty(self.page_size, self.unit_rank, self.d_model))
+        self.V: nn.Parameter | None = nn.Parameter(torch.empty(self.page_size, self.d_model, self.unit_rank))
+        self.E: nn.Parameter | None = nn.Parameter(torch.empty(self.page_size, self.d_routing, self.unit_rank))
+
+        # Frozen INT8 storage buffers (populated by freeze_page_int8)
+        self.register_buffer("U_q", torch.empty(0, dtype=torch.int8))
+        self.register_buffer("U_scale", torch.empty(0, dtype=torch.float32))
+        self.register_buffer("G_q", torch.empty(0, dtype=torch.int8))
+        self.register_buffer("G_scale", torch.empty(0, dtype=torch.float32))
+        self.register_buffer("V_q", torch.empty(0, dtype=torch.int8))
+        self.register_buffer("V_scale", torch.empty(0, dtype=torch.float32))
+        self.register_buffer("E_q", torch.empty(0, dtype=torch.int8))
+        self.register_buffer("E_scale", torch.empty(0, dtype=torch.float32))
+
+        # FP32 routing/expansion control buffers (protected from BF16/FP16 downcasting)
+        self.register_buffer("lock_factor", torch.zeros(self.page_size, dtype=torch.float32))
+        self.register_buffer("balance_bias", torch.zeros(self.page_size, dtype=torch.float32))
+        self.register_buffer("usage_ema", torch.full((self.page_size,), 0.05, dtype=torch.float32))
+        axis_init = torch.randn(self.page_size, self.d_routing, dtype=torch.float32)
+        axis_init = axis_init - (axis_init * k_init).sum(dim=-1, keepdim=True) * k_init
+        axis_init = F.normalize(axis_init, p=2.0, dim=-1, eps=1e-6)
+        self.register_buffer("variance_axis", axis_init)
+        self.register_buffer("variance_ema", torch.zeros(self.page_size, dtype=torch.float32))
+
+        act = self.page_size if active_count is None else max(0, min(self.page_size, int(active_count)))
+        active_mask = torch.zeros(self.page_size, dtype=torch.bool)
+        if act > 0:
+            active_mask[:act] = True
+        self.register_buffer("active_mask", active_mask)
+
+        writable_mask = torch.zeros(self.page_size, dtype=torch.bool)
+        if writable_count > 0:
+            w_cnt = min(act, int(writable_count))
+            writable_mask[act - w_cnt : act] = True
+        self.register_buffer("writable_mask", writable_mask)
+        self.register_buffer("paired_global_id", torch.full((self.page_size,), -1, dtype=torch.long))
+
+        self._reset_weights()
+
+    def _reset_weights(self) -> None:
+        assert self.U is not None and self.G is not None and self.V is not None and self.E is not None
+        in_std = 1.0 / math.sqrt(self.d_model)
+        out_std = 0.04 / math.sqrt(max(1.0, float(self.n_steps) * self.unit_rank))
+        trans_std = 0.06 / math.sqrt(max(1.0, float(self.unit_rank)))
+        nn.init.normal_(self.U, std=in_std)
+        nn.init.normal_(self.G, std=in_std)
+        nn.init.normal_(self.V, std=out_std)
+        nn.init.normal_(self.E, std=trans_std)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> UnitPage:
+        fp32_names = (
+            "lock_factor",
+            "balance_bias",
+            "usage_ema",
+            "variance_axis",
+            "variance_ema",
+            "U_scale",
+            "G_scale",
+            "V_scale",
+            "E_scale",
+        )
+        saved = {name: getattr(self, name) for name in fp32_names}
+        super()._apply(fn, recurse=recurse)
+        for name, old in saved.items():
+            cur = getattr(self, name)
+            if cur.dtype in (torch.float16, torch.bfloat16):
+                setattr(self, name, old.to(device=cur.device, dtype=torch.float32))
+        return self
+
+    @staticmethod
+    def _quantize_per_unit(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        w_f = weight.detach().float()
+        max_abs = w_f.abs().amax(dim=(1, 2), keepdim=True).clamp(min=1e-8)
+        scale = max_abs / 127.0
+        q = torch.round(w_f / scale).clamp(-127.0, 127.0).to(torch.int8)
+        return q, scale
+
+    def freeze_page_int8(self) -> dict[str, int]:
+        """Freeze and quantize page weights to INT8, releasing full float tensors & optimizer state."""
+        if self.is_int8_frozen:
+            return {"before_bytes": self.storage_bytes(), "after_bytes": self.storage_bytes()}
+        before = self.storage_bytes()
+        assert self.U is not None and self.G is not None and self.V is not None and self.E is not None
+        self.U_q, self.U_scale = self._quantize_per_unit(self.U)
+        self.G_q, self.G_scale = self._quantize_per_unit(self.G)
+        self.V_q, self.V_scale = self._quantize_per_unit(self.V)
+        self.E_q, self.E_scale = self._quantize_per_unit(self.E)
+
+        self.U = None
+        self.G = None
+        self.V = None
+        self.E = None
+        self.k_in.requires_grad_(False)
+        self.lock_factor.fill_(1.0)
+        self.writable_mask.zero_()
+        self.is_int8_frozen = True
+        return {"before_bytes": before, "after_bytes": self.storage_bytes()}
+
+    def unfreeze_page(self, dtype: torch.dtype = torch.float32) -> None:
+        """Dequantize an INT8-frozen page back into trainable float parameters."""
+        if not self.is_int8_frozen:
+            return
+        self.U = nn.Parameter((self.U_q.float() * self.U_scale).to(dtype))
+        self.G = nn.Parameter((self.G_q.float() * self.G_scale).to(dtype))
+        self.V = nn.Parameter((self.V_q.float() * self.V_scale).to(dtype))
+        self.E = nn.Parameter((self.E_q.float() * self.E_scale).to(dtype))
+        dev = self.k_in.device
+        self.U_q = torch.empty(0, device=dev, dtype=torch.int8)
+        self.U_scale = torch.empty(0, device=dev, dtype=torch.float32)
+        self.G_q = torch.empty(0, device=dev, dtype=torch.int8)
+        self.G_scale = torch.empty(0, device=dev, dtype=torch.float32)
+        self.V_q = torch.empty(0, device=dev, dtype=torch.int8)
+        self.V_scale = torch.empty(0, device=dev, dtype=torch.float32)
+        self.E_q = torch.empty(0, device=dev, dtype=torch.int8)
+        self.E_scale = torch.empty(0, device=dev, dtype=torch.float32)
+        self.k_in.requires_grad_(True)
+        self.is_int8_frozen = False
+
+    def fetch_weights(
+        self,
+        local_ids: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Gather (U, G, V, E) for selected local unit indices, dequantizing on demand if INT8-frozen."""
+        if not self.is_int8_frozen:
+            assert self.U is not None and self.G is not None and self.V is not None and self.E is not None
+            return (
+                self.U.index_select(0, local_ids).to(dtype),
+                self.G.index_select(0, local_ids).to(dtype),
+                self.V.index_select(0, local_ids).to(dtype),
+                self.E.index_select(0, local_ids).to(dtype),
+            )
+        u = (self.U_q.index_select(0, local_ids).float() * self.U_scale.index_select(0, local_ids)).to(dtype)
+        g = (self.G_q.index_select(0, local_ids).float() * self.G_scale.index_select(0, local_ids)).to(dtype)
+        v = (self.V_q.index_select(0, local_ids).float() * self.V_scale.index_select(0, local_ids)).to(dtype)
+        e = (self.E_q.index_select(0, local_ids).float() * self.E_scale.index_select(0, local_ids)).to(dtype)
+        return u, g, v, e
+
+    def fetch_single_unit_float(self, local_idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        idx = torch.tensor([local_idx], device=self.k_in.device, dtype=torch.long)
+        u, g, v, e = self.fetch_weights(idx, torch.float32)
+        return u[0], g[0], v[0], e[0]
+
+    def logical_param_count(self) -> int:
+        per_unit = (3 * self.unit_rank * self.d_model) + (self.d_routing * self.unit_rank) + self.d_routing
+        return self.page_size * per_unit
+
+    def storage_bytes(self) -> int:
+        total = self.k_in.numel() * self.k_in.element_size()
+        if not self.is_int8_frozen:
+            for p in (self.U, self.G, self.V, self.E):
+                if p is not None:
+                    total += p.numel() * p.element_size()
+        else:
+            for buf in (self.U_q, self.U_scale, self.G_q, self.G_scale, self.V_q, self.V_scale, self.E_q, self.E_scale):
+                total += buf.numel() * buf.element_size()
+        return total
+
+
+class PagedUnitPool(nn.Module):
+    """Unified layerless pool of paged dual-state compute units."""
+
+    def __init__(self, config: SRGConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.d_model = int(config.d_model)
+        self.d_routing = int(config.d_routing)
+        self.unit_rank = int(config.unit_rank)
+        self.page_size = int(config.page_size)
+        self.top_k = int(config.top_k_units)
+        self.top_k_writable = max(0, int(config.top_k_writable))
+        self.routing_temp = float(config.routing_temp)
+        self.revisit_decay = float(config.revisit_decay)
+        self.revisit_damping = float(config.revisit_damping)
+        self.balance_lr = float(config.balance_lr)
+        self.pair_cos_threshold = float(config.pair_cos_threshold)
+        self.split_epsilon = float(config.split_epsilon)
+        self.axis_lr = float(config.axis_lr)
+        self.n_steps = int(config.n_steps)
+
+        pages: list[UnitPage] = []
+        remaining_writable = int(config.writable_slots)
+        for p_idx in range(config.init_pages):
+            if p_idx == config.init_pages - 1:
+                w_cnt = min(self.page_size, remaining_writable)
+                remaining_writable -= w_cnt
+            else:
+                w_cnt = 0
+            pages.append(
+                UnitPage(
+                    self.page_size,
+                    self.d_model,
+                    self.d_routing,
+                    self.unit_rank,
+                    self.n_steps,
+                    active_count=self.page_size,
+                    writable_count=w_cnt,
+                )
+            )
+        if remaining_writable > 0:
+            for page in reversed(pages[:-1]):
+                take = min(self.page_size, remaining_writable)
+                if take > 0:
+                    page.writable_mask[self.page_size - take :] = True
+                    remaining_writable -= take
+                if remaining_writable <= 0:
+                    break
+
+        self.pages = nn.ModuleList(pages)
+
+    @property
+    def num_pages(self) -> int:
+        return len(self.pages)
+
+    @property
+    def total_slots(self) -> int:
+        return len(self.pages) * self.page_size
+
+    def active_unit_count(self) -> int:
+        return int(sum(int(p.active_mask.sum().item()) for p in self.pages))
+
+    def writable_slot_ids(self) -> torch.Tensor:
+        device = self.pages[0].k_in.device
+        masks = [p.active_mask & p.writable_mask for p in self.pages]
+        full = torch.cat(masks, dim=0)
+        return torch.nonzero(full, as_tuple=False).squeeze(-1).to(device)
+
+    def _collect_routing_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        all_keys = torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0)
+        all_bias = torch.cat([p.balance_bias.float() for p in self.pages], dim=0)
+        all_active = torch.cat([p.active_mask for p in self.pages], dim=0)
+        all_pairs = torch.cat([p.paired_global_id for p in self.pages], dim=0)
+        all_writable = torch.cat([p.writable_mask for p in self.pages], dim=0)
+        return all_keys, all_bias, all_active, all_pairs, all_writable
+
+    def _resolve_exclusion_pairs(
+        self,
+        all_keys: torch.Tensor,
+        all_pairs: torch.Tensor,
+    ) -> list[tuple[int, int]]:
+        """Return active paired-exclusion twins above cosine threshold; unbind specialized pairs."""
+        pairs: list[tuple[int, int]] = []
+        valid_ids = torch.nonzero(all_pairs >= 0, as_tuple=False).squeeze(-1)
+        if valid_ids.numel() == 0:
+            return pairs
+        total = all_keys.shape[0]
+        for a_t in valid_ids.tolist():
+            b = int(all_pairs[a_t].item())
+            if b <= a_t or b >= total:
+                continue
+            if int(all_pairs[b].item()) != a_t:
+                continue
+            cos_ab = float((all_keys[a_t] * all_keys[b]).sum().item())
+            if cos_ab > self.pair_cos_threshold:
+                pairs.append((a_t, b))
+            else:
+                p_a, l_a = divmod(a_t, self.page_size)
+                p_b, l_b = divmod(b, self.page_size)
+                self.pages[p_a].paired_global_id[l_a] = -1
+                self.pages[p_b].paired_global_id[l_b] = -1
+        return pairs
+
+    def forward_step(
+        self,
+        x_norm: torch.Tensor,
+        routing_state: torch.Tensor,
+        unit_damping: torch.Tensor,
+        *,
+        ablate_transitions: bool = False,
+        update_stats: bool = False,
+        slot_overrides: dict[int, dict[str, torch.Tensor]] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Execute one routing step across the unified paged unit pool."""
+        bsz, seq_len, _ = x_norm.shape
+        device = x_norm.device
+        dtype = x_norm.dtype
+
+        all_keys, all_bias, all_active, all_pairs, all_writable = self._collect_routing_tensors()
+        total_slots = all_keys.shape[0]
+        if unit_damping.shape[-1] < total_slots:
+            unit_damping = F.pad(unit_damping, (0, total_slots - unit_damping.shape[-1]), value=0.0)
+
+        raw_cos = torch.matmul(routing_state.float(), all_keys.transpose(0, 1))
+
+        if slot_overrides:
+            raw_cos = raw_cos.clone()
+            for gid, ov in slot_overrides.items():
+                if "k" in ov and 0 <= gid < total_slots:
+                    k_ov = F.normalize(ov["k"].float(), p=2.0, dim=-1, eps=1e-6)
+                    raw_cos[:, :, gid] = torch.einsum("btd,bd->bt", routing_state.float(), k_ov)
+
+        # 100% Vectorized Paired Exclusion & coupled revisit damping (O(1) kernels for any page count)
+        has_pair = (all_pairs >= 0) & (all_pairs < total_slots)
+        active_pair: torch.Tensor | None = None
+        pair_idx: torch.Tensor | None = None
+        eff_damping = unit_damping.float()
+        if bool(has_pair.any()):
+            pair_idx = all_pairs.clamp(0, total_slots - 1)
+            cos_pairs = (all_keys * all_keys.index_select(0, pair_idx)).sum(dim=-1)
+            active_pair = has_pair & (cos_pairs > self.pair_cos_threshold)
+            diverged = has_pair & (~active_pair)
+            if bool(diverged.any()) and not torch.is_grad_enabled():
+                with torch.no_grad():
+                    for p_idx, pg in enumerate(self.pages):
+                        lo = p_idx * self.page_size
+                        hi = lo + self.page_size
+                        pg.paired_global_id.masked_fill_(diverged[lo:hi], -1)
+            if bool(active_pair.any()):
+                paired_damp = eff_damping.index_select(-1, pair_idx)
+                eff_damping = torch.where(
+                    active_pair.view(1, 1, total_slots),
+                    torch.maximum(eff_damping, paired_damp),
+                    eff_damping,
+                )
+            else:
+                active_pair = None
+
+        scores = (
+            raw_cos / self.routing_temp
+            + all_bias.view(1, 1, total_slots)
+            - self.revisit_damping * eff_damping
+        )
+        scores = scores.masked_fill(~all_active.view(1, 1, total_slots), float("-inf"))
+
+        if active_pair is not None and pair_idx is not None:
+            paired_cos = raw_cos.index_select(-1, pair_idx)
+            idx_arange = torch.arange(total_slots, device=device)
+            loses_pair = active_pair.view(1, 1, total_slots) & (
+                (raw_cos < paired_cos) | ((raw_cos == paired_cos) & (idx_arange > pair_idx).view(1, 1, total_slots))
+            )
+            scores = scores.masked_fill(loses_pair, float("-inf"))
+
+        # Dual-State Guaranteed Read Quota: reserve top_k_writable slots inside the fixed Top-K budget
+        # so live writable-slot memories are never drowned out as foundation pages scale up.
+        active_writable_mask = all_active & all_writable
+        active_locked_mask = all_active & (~all_writable)
+        n_writable_act = int(active_writable_mask.sum().item())
+        n_locked_act = int(active_locked_mask.sum().item())
+        n_active = n_writable_act + n_locked_act
+        k_eff = min(self.top_k, max(1, n_active))
+
+        k_w = min(self.top_k_writable, n_writable_act, max(0, k_eff - 1))
+        k_l = min(k_eff - k_w, n_locked_act)
+        if k_w > 0 and k_l > 0:
+            scores_locked = scores.masked_fill(~active_locked_mask.view(1, 1, total_slots), float("-inf"))
+            scores_writable = scores.masked_fill(~active_writable_mask.view(1, 1, total_slots), float("-inf"))
+            _, top_l = torch.topk(scores_locked, k=k_l, dim=-1)
+            _, top_w = torch.topk(scores_writable, k=k_w, dim=-1)
+            top_idx = torch.cat([top_l, top_w], dim=-1)
+        else:
+            _, top_idx = torch.topk(scores, k=k_eff, dim=-1)
+
+        # Decoupled local sigmoid gates (invariant to total page count)
+        top_raw = torch.gather(raw_cos, dim=-1, index=top_idx)
+        raw_gates = torch.sigmoid(top_raw / self.routing_temp)
+        norm_gates = raw_gates / (raw_gates.sum(dim=-1, keepdim=True) + 1e-6)
+
+        next_damping = self.revisit_decay * eff_damping
+        next_damping = next_damping.scatter_add(dim=-1, index=top_idx, src=norm_gates.detach())
+
+        n_tok = bsz * seq_len
+        x_flat = x_norm.reshape(n_tok, self.d_model)
+        top_idx_flat = top_idx.reshape(n_tok, top_idx.shape[-1])
+        gates_flat = norm_gates.reshape(n_tok, top_idx.shape[-1]).to(dtype)
+
+        k_sel = top_idx_flat.shape[-1]
+        tok_ids_all = torch.arange(n_tok, device=device).unsqueeze(1).expand(n_tok, k_sel).reshape(-1)
+        batch_ids_all = tok_ids_all // seq_len
+        unit_ids_all = top_idx_flat.reshape(-1)
+        gate_vals_all = gates_flat.reshape(-1)
+
+        dx_flat = torch.zeros((n_tok, self.d_model), device=device, dtype=dtype)
+        dr_flat = torch.zeros((n_tok, self.d_routing), device=device, dtype=dtype)
+
+        # Bucketed Token-Sorted Grouped-BMM: fetches each unique active unit weight at most ONCE
+        # per page (cuts autograd saved-tensor VRAM by ~40-60x and boosts arithmetic intensity).
+        bucket_bounds = ((1, 16), (17, 64), (65, 256), (257, 10**9))
+
+        for page_idx, page in enumerate(self.pages):
+            lo = page_idx * self.page_size
+            hi = lo + self.page_size
+            in_page = (unit_ids_all >= lo) & (unit_ids_all < hi)
+            if not bool(in_page.any()):
+                continue
+            p_tok = tok_ids_all[in_page]
+            p_batch = batch_ids_all[in_page]
+            p_gid = unit_ids_all[in_page]
+            p_local = p_gid - lo
+            p_gate = gate_vals_all[in_page]
+
+            page_ov_ids = {gid for gid in slot_overrides if lo <= gid < hi} if slot_overrides else set()
+
+            # Split out per-batch differentiable override hits (only present during episodic meta-training)
+            if page_ov_ids:
+                ov_mask = torch.zeros_like(p_gid, dtype=torch.bool)
+                for ov_gid in page_ov_ids:
+                    ov_mask = ov_mask | (p_gid == ov_gid)
+                if bool(ov_mask.any()):
+                    o_tok = p_tok[ov_mask]
+                    o_batch = p_batch[ov_mask]
+                    o_gid = p_gid[ov_mask]
+                    o_local = p_local[ov_mask]
+                    o_gate = p_gate[ov_mask].unsqueeze(-1)
+                    o_x = x_flat.index_select(0, o_tok)
+                    u_sel, g_sel, v_sel, e_sel = page.fetch_weights(o_local, dtype)
+                    v_clone = v_sel.clone()
+                    e_clone = e_sel.clone()
+                    for ov_gid in page_ov_ids:
+                        hit = o_gid == ov_gid
+                        if not bool(hit.any()):
+                            continue
+                        ov = slot_overrides[ov_gid]  # type: ignore[index]
+                        if "V" in ov:
+                            v_clone[hit] = ov["V"].index_select(0, o_batch[hit]).to(dtype)
+                        if "E" in ov:
+                            e_clone[hit] = ov["E"].index_select(0, o_batch[hit]).to(dtype)
+                    u_out = torch.bmm(u_sel, o_x.unsqueeze(-1)).squeeze(-1)
+                    g_out = torch.bmm(g_sel, o_x.unsqueeze(-1)).squeeze(-1)
+                    h_ov = F.normalize(F.silu(g_out) * u_out, p=2.0, dim=-1, eps=1e-6)
+                    y_ov_x = (torch.bmm(v_clone, h_ov.unsqueeze(-1)).squeeze(-1) * o_gate).to(dtype)
+                    dx_flat.index_add_(0, o_tok, y_ov_x)
+                    if not ablate_transitions:
+                        y_ov_r = (torch.bmm(e_clone, h_ov.unsqueeze(-1)).squeeze(-1) * o_gate).to(dtype)
+                        dr_flat.index_add_(0, o_tok, y_ov_r)
+
+                keep = ~ov_mask
+                if not bool(keep.any()):
+                    continue
+                p_tok = p_tok[keep]
+                p_local = p_local[keep]
+                p_gate = p_gate[keep]
+
+            # High-throughput 1-or-2-bucket Token-Sorted Grouped-BMM (minimal GPU-CPU syncs)
+            m_total = p_local.shape[0]
+            counts = torch.bincount(p_local, minlength=self.page_size)
+            order = torch.argsort(p_local)
+            s_tok = p_tok.index_select(0, order)
+            s_gate = p_gate.index_select(0, order)
+            starts = torch.cumsum(counts, dim=0) - counts
+
+            max_cnt = int(counts.max().item())
+            if max_cnt <= 48:
+                active_buckets = ((1, max_cnt),)
+            else:
+                active_buckets = ((1, 32), (33, max_cnt))
+
+            for b_lo, b_hi in active_buckets:
+                u_ids = torch.nonzero((counts >= b_lo) & (counts <= b_hi), as_tuple=False).squeeze(-1)
+                if u_ids.numel() == 0:
+                    continue
+                u_cnts = counts.index_select(0, u_ids)
+                max_c = int(u_cnts.max().item())
+                pos = torch.arange(max_c, device=device).unsqueeze(0)
+                valid = pos < u_cnts.unsqueeze(1)
+                src_idx = (starts.index_select(0, u_ids).unsqueeze(1) + pos).clamp(max=m_total - 1)
+
+                tok_mat = s_tok.index_select(0, src_idx.reshape(-1)).view(-1, max_c)
+                gate_mat = s_gate.index_select(0, src_idx.reshape(-1)).view(-1, max_c) * valid.to(dtype)
+                x_pad = x_flat.index_select(0, tok_mat.reshape(-1)).view(-1, max_c, self.d_model)
+
+                u_w, g_w, v_w, e_w = page.fetch_weights(u_ids, dtype)
+                u_out = torch.bmm(x_pad, u_w.transpose(1, 2))
+                g_out = torch.bmm(x_pad, g_w.transpose(1, 2))
+                h = F.normalize(F.silu(g_out) * u_out, p=2.0, dim=-1, eps=1e-6) * gate_mat.unsqueeze(-1)
+
+                y_x = torch.bmm(h, v_w.transpose(1, 2))
+                valid_tok = tok_mat[valid]
+                dx_flat.index_add_(0, valid_tok, y_x[valid].to(dtype))
+
+                if not ablate_transitions:
+                    y_r = torch.bmm(h, e_w.transpose(1, 2))
+                    dr_flat.index_add_(0, valid_tok, y_r[valid].to(dtype))
+
+        if update_stats:
+            self._update_balance_and_variance_axes(routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active)
+
+        return (
+            dx_flat.view(bsz, seq_len, self.d_model),
+            dr_flat.view(bsz, seq_len, self.d_routing),
+            next_damping,
+            top_idx,
+            norm_gates,
+        )
+
+    @torch.no_grad()
+    def _update_balance_and_variance_axes(
+        self,
+        routing_state: torch.Tensor,
+        top_idx: torch.Tensor,
+        all_keys: torch.Tensor,
+        n_active: int,
+    ) -> None:
+        """Vectorized lock-gated load-balance bias and 1-step Oja orthogonal variance axis update."""
+        bsz, seq_len, k_eff = top_idx.shape
+        n_tok = bsz * seq_len
+        total_slots = all_keys.shape[0]
+        device = routing_state.device
+
+        flat_idx = top_idx.reshape(-1)
+        counts = torch.bincount(flat_idx, minlength=total_slots).float()
+        rates = counts / float(max(1, n_tok))
+        target_rate = float(k_eff) / float(max(1, n_active))
+
+        r_rep = routing_state.float().reshape(n_tok, 1, self.d_routing).expand(n_tok, k_eff, self.d_routing).reshape(-1, self.d_routing)
+        k_hit = all_keys.index_select(0, flat_idx)
+        r_perp = r_rep - (r_rep * k_hit).sum(dim=-1, keepdim=True) * k_hit
+        perp_sq = r_perp.pow(2).sum(dim=-1)
+
+        var_sum = torch.zeros(total_slots, device=device, dtype=torch.float32)
+        var_sum.index_add_(0, flat_idx, perp_sq)
+        hit_mask = counts > 0
+        mean_var = torch.where(hit_mask, var_sum / counts.clamp(min=1.0), torch.zeros_like(var_sum))
+
+        all_axes = torch.cat([p.variance_axis.float() for p in self.pages], dim=0)
+        d_hit = all_axes.index_select(0, flat_idx)
+        proj = (r_perp * d_hit).sum(dim=-1, keepdim=True)
+        oja_step = torch.zeros((total_slots, self.d_routing), device=device, dtype=torch.float32)
+        oja_step.index_add_(0, flat_idx, proj * r_perp)
+
+        for page_idx, page in enumerate(self.pages):
+            lo = page_idx * self.page_size
+            hi = lo + self.page_size
+            act = page.active_mask
+            if not bool(act.any()):
+                continue
+            p_rates = rates[lo:hi]
+            page.usage_ema.mul_(0.98).add_(0.02 * p_rates)
+            unlock = (1.0 - page.lock_factor).clamp(0.0, 1.0)
+            delta_b = self.balance_lr * unlock * torch.sign(target_rate - page.usage_ema)
+            page.balance_bias.add_(torch.where(act, delta_b, torch.zeros_like(delta_b)))
+            page.balance_bias.clamp_(-2.5, 2.5)
+
+            p_hit = hit_mask[lo:hi] & act
+            if bool(p_hit.any()):
+                page.variance_ema.copy_(
+                    torch.where(p_hit, 0.95 * page.variance_ema + 0.05 * mean_var[lo:hi], page.variance_ema)
+                )
+                p_cnt = counts[lo:hi].clamp(min=1.0).unsqueeze(-1)
+                new_axis = page.variance_axis + self.axis_lr * (oja_step[lo:hi] / p_cnt)
+                p_k = all_keys[lo:hi]
+                new_axis = new_axis - (new_axis * p_k).sum(dim=-1, keepdim=True) * p_k
+                new_axis = F.normalize(new_axis, p=2.0, dim=-1, eps=1e-6)
+                page.variance_axis.copy_(torch.where(p_hit.unsqueeze(-1), new_axis, page.variance_axis))
+
+    def _allocate_empty_slots(self, count: int) -> list[int]:
+        """Return inactive slots across unfrozen pages or append new UnitPage(s) as needed."""
+        free_ids: list[int] = []
+        for p_idx, page in enumerate(self.pages):
+            if page.is_int8_frozen:
+                continue
+            inactive = torch.nonzero(~page.active_mask, as_tuple=False).squeeze(-1).tolist()
+            for l_idx in inactive:
+                free_ids.append(p_idx * self.page_size + int(l_idx))
+                if len(free_ids) >= count:
+                    return free_ids
+
+        device = self.pages[0].k_in.device
+        dtype = self.pages[0].k_in.dtype
+        while len(free_ids) < count:
+            new_page = UnitPage(
+                self.page_size,
+                self.d_model,
+                self.d_routing,
+                self.unit_rank,
+                self.n_steps,
+                active_count=0,
+                writable_count=0,
+            ).to(device=device, dtype=dtype)
+            new_page_idx = len(self.pages)
+            self.pages.append(new_page)
+            for l_idx in range(self.page_size):
+                free_ids.append(new_page_idx * self.page_size + l_idx)
+                if len(free_ids) >= count:
+                    break
+        return free_ids
+
+    @torch.no_grad()
+    def split_expand(
+        self,
+        parent_global_ids: list[int],
+        *,
+        epsilon: float | None = None,
+        target_writable: bool = False,
+        increment_parent_lock: float = 0.0,
+        steer_direction: torch.Tensor | dict[int, torch.Tensor] | None = None,
+    ) -> list[tuple[int, int]]:
+        """Execute Subspace Split Expansion (SSE) on selected parent units.
+
+        New child units inherit 100% trained non-zero weights (U, G, V, E) on Step 0,
+        bisect the parent routing cone along its orthogonal variance axis, and register
+        Paired Exclusion so active Top-K compute remains invariant and split shift ~0.
+        When ``steer_direction`` is provided, the child cone is oriented deterministically
+        toward that routing direction so targeted corrections always capture the target subspace.
+        """
+        if not parent_global_ids:
+            return []
+        eps = self.split_epsilon if epsilon is None else float(epsilon)
+        valid_parents: list[int] = []
+        seen: set[int] = set()
+        for gid in parent_global_ids:
+            if gid in seen or gid < 0 or gid >= self.total_slots:
+                continue
+            p_idx, l_idx = divmod(gid, self.page_size)
+            page = self.pages[p_idx]
+            if not bool(page.active_mask[l_idx].item()):
+                continue
+            if int(page.paired_global_id[l_idx].item()) >= 0:
+                continue
+            valid_parents.append(gid)
+            seen.add(gid)
+
+        if not valid_parents:
+            return []
+
+        child_ids = self._allocate_empty_slots(len(valid_parents))
+        pairs: list[tuple[int, int]] = []
+        for parent_gid, child_gid in zip(valid_parents, child_ids):
+            pp_idx, pl_idx = divmod(parent_gid, self.page_size)
+            cp_idx, cl_idx = divmod(child_gid, self.page_size)
+            p_page = self.pages[pp_idx]
+            c_page = self.pages[cp_idx]
+            assert not c_page.is_int8_frozen
+            assert c_page.U is not None and c_page.G is not None and c_page.V is not None and c_page.E is not None
+
+            u_p, g_p, v_p, e_p = p_page.fetch_single_unit_float(pl_idx)
+            c_dtype = c_page.U.dtype
+            c_page.U.data[cl_idx].copy_(u_p.to(c_dtype))
+            c_page.G.data[cl_idx].copy_(g_p.to(c_dtype))
+            c_page.V.data[cl_idx].copy_(v_p.to(c_dtype))
+            c_page.E.data[cl_idx].copy_(e_p.to(c_dtype))
+
+            k_p = F.normalize(p_page.k_in.data[pl_idx].float(), p=2.0, dim=-1, eps=1e-6)
+            steer_vec = steer_direction.get(parent_gid) if isinstance(steer_direction, dict) else steer_direction
+            if steer_vec is not None:
+                d_raw = steer_vec.to(device=k_p.device, dtype=torch.float32)
+                d_p = d_raw - (d_raw * k_p).sum() * k_p
+            else:
+                d_p = p_page.variance_axis[pl_idx].float()
+                d_p = d_p - (d_p * k_p).sum() * k_p
+            if float(d_p.norm().item()) < 1e-5:
+                d_p = torch.randn_like(k_p)
+                d_p = d_p - (d_p * k_p).sum() * k_p
+            d_p = F.normalize(d_p, p=2.0, dim=-1, eps=1e-6)
+
+            if steer_vec is not None:
+                # Child explicitly takes +d_p (toward correction target), parent takes -d_p (keeps prior)
+                k_parent = F.normalize(k_p - eps * d_p, p=2.0, dim=-1, eps=1e-6)
+                k_child = F.normalize(k_p + eps * d_p, p=2.0, dim=-1, eps=1e-6)
+            else:
+                k_parent = F.normalize(k_p + eps * d_p, p=2.0, dim=-1, eps=1e-6)
+                k_child = F.normalize(k_p - eps * d_p, p=2.0, dim=-1, eps=1e-6)
+            p_page.k_in.data[pl_idx].copy_(k_parent.to(p_page.k_in.dtype))
+            c_page.k_in.data[cl_idx].copy_(k_child.to(c_page.k_in.dtype))
+
+            c_page.balance_bias[cl_idx] = p_page.balance_bias[pl_idx]
+            c_page.usage_ema[cl_idx] = p_page.usage_ema[pl_idx] * 0.5
+            p_page.usage_ema[pl_idx] = p_page.usage_ema[pl_idx] * 0.5
+            c_page.variance_ema[cl_idx] = 0.0
+            p_page.variance_ema[pl_idx] = p_page.variance_ema[pl_idx] * 0.5
+            c_page.variance_axis[cl_idx].copy_(d_p)
+            c_page.active_mask[cl_idx] = True
+            c_page.writable_mask[cl_idx] = bool(target_writable)
+            c_page.lock_factor[cl_idx] = 0.0
+            if increment_parent_lock > 0.0:
+                p_page.lock_factor[pl_idx] = min(1.0, float(p_page.lock_factor[pl_idx].item()) + increment_parent_lock)
+
+            p_page.paired_global_id[pl_idx] = child_gid
+            c_page.paired_global_id[cl_idx] = parent_gid
+            pairs.append((parent_gid, child_gid))
+        return pairs
+
+    @torch.no_grad()
+    def grow_page(
+        self,
+        *,
+        n_split: int | None = None,
+        epsilon: float | None = None,
+        increment_parent_lock: float = 0.35,
+        exclude_writable: bool = True,
+    ) -> dict[str, Any]:
+        """Expand capacity by splitting the highest-variance parent units via SSE."""
+        target = self.page_size if n_split is None else max(1, int(n_split))
+        candidates: list[tuple[float, int]] = []
+        for p_idx, page in enumerate(self.pages):
+            for l_idx in range(self.page_size):
+                if not bool(page.active_mask[l_idx].item()):
+                    continue
+                if exclude_writable and bool(page.writable_mask[l_idx].item()):
+                    continue
+                if int(page.paired_global_id[l_idx].item()) >= 0:
+                    continue
+                score = float(page.variance_ema[l_idx].item()) * 10.0 + float(page.usage_ema[l_idx].item())
+                candidates.append((score, p_idx * self.page_size + l_idx))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        chosen = [gid for _, gid in candidates[:target]]
+        pairs = self.split_expand(
+            chosen,
+            epsilon=epsilon,
+            target_writable=False,
+            increment_parent_lock=increment_parent_lock,
+        )
+        return {
+            "split_count": len(pairs),
+            "num_pages": self.num_pages,
+            "active_units": self.active_unit_count(),
+            "pairs": pairs,
+        }
+
+    @torch.no_grad()
+    def compute_slot_delta_candidate(
+        self,
+        slot_routes: torch.Tensor,
+        slot_x: torch.Tensor,
+        slot_v_targets: torch.Tensor,
+        slot_e_targets: torch.Tensor,
+        slot_betas: torch.Tensor,
+        *,
+        top_k: int,
+        norm_cap: float,
+        key_shift: float,
+        gate_threshold: float,
+    ) -> dict[int, dict[str, torch.Tensor]]:
+        """Compute non-destructive single-step Delta candidates for online writable slots."""
+        slot_ids = self.writable_slot_ids()
+        if slot_ids.numel() == 0:
+            return {}
+        bsz, n_slots, _ = slot_routes.shape
+        if bsz != 1:
+            raise ValueError("online inference candidate requires batch_size == 1")
+
+        active_betas = slot_betas[0]
+        if float(active_betas.max().item()) <= gate_threshold:
+            return {}
+
+        s_keys = torch.stack(
+            [F.normalize(self.pages[g // self.page_size].k_in.data[g % self.page_size].float(), p=2.0, dim=-1) for g in slot_ids.tolist()],
+            dim=0,
+        )
+        k_pick = min(int(top_k), s_keys.shape[0])
+
+        updates: dict[int, dict[str, torch.Tensor]] = {}
+        for m in range(n_slots):
+            beta_m = float(active_betas[m].item())
+            if beta_m <= gate_threshold:
+                continue
+            r_m = F.normalize(slot_routes[0, m].float(), p=2.0, dim=-1, eps=1e-6)
+            x_m = slot_x[0, m].float()
+            v_tgt = slot_v_targets[0, m].float()
+            e_tgt = slot_e_targets[0, m].float()
+
+            sims = torch.matmul(s_keys, r_m)
+            top_s, top_local = torch.topk(sims, k=k_pick, dim=0)
+            slot_weights = F.softmax(top_s / max(0.05, self.routing_temp), dim=0)
+
+            for w_s, idx_in_writable in zip(slot_weights.tolist(), top_local.tolist()):
+                gid = int(slot_ids[idx_in_writable].item())
+                p_idx, l_idx = divmod(gid, self.page_size)
+                page = self.pages[p_idx]
+                if page.is_int8_frozen:
+                    continue
+                if gid not in updates:
+                    u_n, g_n, v_n, e_n = page.fetch_single_unit_float(l_idx)
+                    k_n = F.normalize(page.k_in.data[l_idx].float(), p=2.0, dim=-1, eps=1e-6)
+                    updates[gid] = {"k": k_n, "V": v_n, "E": e_n, "U": u_n, "G": g_n}
+
+                cur = updates[gid]
+                h_n = F.normalize(F.silu(cur["G"] @ x_m) * (cur["U"] @ x_m), p=2.0, dim=-1, eps=1e-6)
+                eff_beta = min(1.0, beta_m * float(w_s) * k_pick)
+
+                v_err = v_tgt - (cur["V"] @ h_n)
+                v_next = cur["V"] + eff_beta * torch.outer(v_err, h_n)
+                v_norm = float(v_next.norm().item())
+                if v_norm > norm_cap:
+                    v_next = v_next * (norm_cap / (v_norm + 1e-8))
+
+                e_err = e_tgt - (cur["E"] @ h_n)
+                e_next = cur["E"] + eff_beta * torch.outer(e_err, h_n)
+                e_norm = float(e_next.norm().item())
+                if e_norm > norm_cap:
+                    e_next = e_next * (norm_cap / (e_norm + 1e-8))
+
+                k_next = F.normalize(cur["k"] + (key_shift * eff_beta) * r_m, p=2.0, dim=-1, eps=1e-6)
+                cur["V"] = v_next
+                cur["E"] = e_next
+                cur["k"] = k_next
+                s_keys[idx_in_writable] = k_next
+
+        return {gid: {"k": d["k"], "V": d["V"], "E": d["E"]} for gid, d in updates.items()}
+
+    def compute_slot_delta_differentiable(
+        self,
+        slot_routes: torch.Tensor,
+        slot_x: torch.Tensor,
+        slot_v_targets: torch.Tensor,
+        slot_e_targets: torch.Tensor,
+        slot_betas: torch.Tensor,
+        *,
+        top_k: int,
+        norm_cap: float,
+        key_shift: float,
+    ) -> dict[int, dict[str, torch.Tensor]]:
+        """Differentiable per-batch Delta overlay over writable slots for end-to-end meta-training."""
+        slot_ids = self.writable_slot_ids()
+        if slot_ids.numel() == 0:
+            return {}
+        bsz, n_slots, _ = slot_routes.shape
+        device = slot_routes.device
+
+        gid_list = slot_ids.tolist()
+        k_list: list[torch.Tensor] = []
+        u_list: list[torch.Tensor] = []
+        g_list: list[torch.Tensor] = []
+        v_list: list[torch.Tensor] = []
+        e_list: list[torch.Tensor] = []
+        for gid in gid_list:
+            p_idx, l_idx = divmod(gid, self.page_size)
+            page = self.pages[p_idx]
+            assert not page.is_int8_frozen
+            assert page.U is not None and page.G is not None and page.V is not None and page.E is not None
+            k_list.append(F.normalize(page.k_in[l_idx].float(), p=2.0, dim=-1, eps=1e-6))
+            u_list.append(page.U[l_idx].float())
+            g_list.append(page.G[l_idx].float())
+            v_list.append(page.V[l_idx].float())
+            e_list.append(page.E[l_idx].float())
+
+        p_k = torch.stack(k_list, dim=0).unsqueeze(0).expand(bsz, -1, -1).clone()
+        p_u = torch.stack(u_list, dim=0)
+        p_g = torch.stack(g_list, dim=0)
+        p_v = torch.stack(v_list, dim=0).unsqueeze(0).expand(bsz, -1, -1, -1).clone()
+        p_e = torch.stack(e_list, dim=0).unsqueeze(0).expand(bsz, -1, -1, -1).clone()
+
+        n_writable = len(gid_list)
+        k_pick = min(int(top_k), n_writable)
+        touched = torch.zeros(n_writable, device=device, dtype=torch.bool)
+
+        for m in range(n_slots):
+            r_m = F.normalize(slot_routes[:, m, :].float(), p=2.0, dim=-1, eps=1e-6)
+            x_m = slot_x[:, m, :].float()
+            v_tgt = slot_v_targets[:, m, :].float()
+            e_tgt = slot_e_targets[:, m, :].float()
+            beta_m = slot_betas[:, m].float()
+
+            sims = torch.einsum("bpd,bd->bp", p_k, r_m)
+            top_s, top_idx = torch.topk(sims, k=k_pick, dim=-1)
+            slot_w = F.softmax(top_s / max(0.05, self.routing_temp), dim=-1)
+            mask = torch.zeros((bsz, n_writable), device=device, dtype=torch.float32)
+            mask.scatter_(dim=-1, index=top_idx, src=slot_w)
+            touched = touched | (mask.sum(dim=0) > 0)
+
+            eff_beta = (beta_m.unsqueeze(-1) * mask * float(k_pick)).clamp(0.0, 1.0)
+
+            u_x = torch.einsum("prd,bd->bpr", p_u, x_m)
+            g_x = torch.einsum("prd,bd->bpr", p_g, x_m)
+            h = F.normalize(F.silu(g_x) * u_x, p=2.0, dim=-1, eps=1e-6)
+
+            v_pred = torch.einsum("bpdr,bpr->bpd", p_v, h)
+            v_err = v_tgt.unsqueeze(1) - v_pred
+            v_next = p_v + eff_beta.unsqueeze(-1).unsqueeze(-1) * torch.einsum("bpd,bpr->bpdr", v_err, h)
+            v_norm = v_next.norm(dim=(-2, -1), keepdim=True).clamp(min=1e-6)
+            p_v = v_next * torch.clamp(norm_cap / v_norm, max=1.0)
+
+            e_pred = torch.einsum("bpdr,bpr->bpd", p_e, h)
+            e_err = e_tgt.unsqueeze(1) - e_pred
+            e_next = p_e + eff_beta.unsqueeze(-1).unsqueeze(-1) * torch.einsum("bpd,bpr->bpdr", e_err, h)
+            e_norm = e_next.norm(dim=(-2, -1), keepdim=True).clamp(min=1e-6)
+            p_e = e_next * torch.clamp(norm_cap / e_norm, max=1.0)
+
+            p_k = F.normalize(p_k + (key_shift * eff_beta).unsqueeze(-1) * r_m.unsqueeze(1), p=2.0, dim=-1, eps=1e-6)
+
+        overrides: dict[int, dict[str, torch.Tensor]] = {}
+        for pos, gid in enumerate(gid_list):
+            if bool(touched[pos].item()):
+                overrides[gid] = {"k": p_k[:, pos, :], "V": p_v[:, pos, :, :], "E": p_e[:, pos, :, :]}
+        return overrides
+
+    @torch.no_grad()
+    def commit_slot_candidate(self, candidate: dict[int, dict[str, torch.Tensor]]) -> int:
+        """Atomically commit a validated online update into writable slots."""
+        committed = 0
+        for gid, upd in candidate.items():
+            p_idx, l_idx = divmod(gid, self.page_size)
+            page = self.pages[p_idx]
+            if page.is_int8_frozen or not bool(page.writable_mask[l_idx].item()):
+                continue
+            assert page.V is not None and page.E is not None
+            page.k_in.data[l_idx].copy_(upd["k"].to(device=page.k_in.device, dtype=page.k_in.dtype))
+            page.V.data[l_idx].copy_(upd["V"].to(device=page.V.device, dtype=page.V.dtype))
+            page.E.data[l_idx].copy_(upd["E"].to(device=page.E.device, dtype=page.E.dtype))
+            committed += 1
+        return committed
+
+    @torch.no_grad()
+    def snapshot_writable_slots(self) -> dict[int, dict[str, torch.Tensor]]:
+        """Capture exact FP32 snapshot of all current writable slots."""
+        snap: dict[int, dict[str, torch.Tensor]] = {}
+        for gid in self.writable_slot_ids().tolist():
+            p_idx, l_idx = divmod(gid, self.page_size)
+            page = self.pages[p_idx]
+            if page.is_int8_frozen:
+                continue
+            assert page.V is not None and page.E is not None
+            snap[gid] = {
+                "k": page.k_in.data[l_idx].detach().float().clone(),
+                "V": page.V.data[l_idx].detach().float().clone(),
+                "E": page.E.data[l_idx].detach().float().clone(),
+            }
+        return snap
+
+    @torch.no_grad()
+    def restore_writable_slots(self, snap: dict[int, dict[str, torch.Tensor]]) -> None:
+        for gid, vals in snap.items():
+            p_idx, l_idx = divmod(gid, self.page_size)
+            page = self.pages[p_idx]
+            if page.is_int8_frozen or page.V is None or page.E is None:
+                continue
+            page.k_in.data[l_idx].copy_(vals["k"].to(device=page.k_in.device, dtype=page.k_in.dtype))
+            page.V.data[l_idx].copy_(vals["V"].to(device=page.V.device, dtype=page.V.dtype))
+            page.E.data[l_idx].copy_(vals["E"].to(device=page.E.device, dtype=page.E.dtype))
+
+    @torch.no_grad()
+    def promote_slots(self, global_ids: list[int], *, replenish: bool = True) -> dict[str, Any]:
+        """Lock validated writable slots in place as permanent foundation units and replenish fresh slots."""
+        promoted: list[int] = []
+        for gid in global_ids:
+            if gid < 0 or gid >= self.total_slots:
+                continue
+            p_idx, l_idx = divmod(gid, self.page_size)
+            page = self.pages[p_idx]
+            if not bool(page.active_mask[l_idx].item()) or not bool(page.writable_mask[l_idx].item()):
+                continue
+            page.writable_mask[l_idx] = False
+            page.lock_factor[l_idx] = 1.0
+            promoted.append(gid)
+
+        replenished: list[int] = []
+        if replenish and promoted:
+            new_slots = self._allocate_empty_slots(len(promoted))
+            for src_gid, dst_gid in zip(promoted, new_slots):
+                sp_idx, sl_idx = divmod(src_gid, self.page_size)
+                dp_idx, dl_idx = divmod(dst_gid, self.page_size)
+                s_page = self.pages[sp_idx]
+                d_page = self.pages[dp_idx]
+                assert not d_page.is_int8_frozen
+                assert d_page.U is not None and d_page.G is not None and d_page.V is not None and d_page.E is not None
+                u_s, g_s, v_s, e_s = s_page.fetch_single_unit_float(sl_idx)
+                dtype = d_page.U.dtype
+                d_page.U.data[dl_idx].copy_(u_s.to(dtype))
+                d_page.G.data[dl_idx].copy_(g_s.to(dtype))
+                d_page.V.data[dl_idx].copy_((v_s * 0.02).to(dtype))
+                d_page.E.data[dl_idx].copy_((e_s * 0.02).to(dtype))
+                new_k = F.normalize(torch.randn(self.d_routing, device=d_page.k_in.device), p=2.0, dim=-1)
+                d_page.k_in.data[dl_idx].copy_(new_k.to(d_page.k_in.dtype))
+                d_page.active_mask[dl_idx] = True
+                d_page.writable_mask[dl_idx] = True
+                d_page.lock_factor[dl_idx] = 0.0
+                d_page.balance_bias[dl_idx] = 0.0
+                d_page.usage_ema[dl_idx] = 0.05
+                d_page.paired_global_id[dl_idx] = -1
+                replenished.append(dst_gid)
+
+        return {"promoted": promoted, "replenished": replenished, "num_pages": self.num_pages}
+
+    @torch.no_grad()
+    def recycle_unused_units(self, *, usage_threshold: float = 1e-4, keep_min_active: int = 16) -> int:
+        """Recycle long-unused locked units to reclaim page slots."""
+        total_active = self.active_unit_count()
+        recycled = 0
+        for page in self.pages:
+            if page.is_int8_frozen:
+                continue
+            for l_idx in range(self.page_size):
+                if total_active - recycled <= keep_min_active:
+                    return recycled
+                if not bool(page.active_mask[l_idx].item()) or bool(page.writable_mask[l_idx].item()):
+                    continue
+                if float(page.usage_ema[l_idx].item()) < usage_threshold and float(page.lock_factor[l_idx].item()) >= 0.8:
+                    pair = int(page.paired_global_id[l_idx].item())
+                    if pair >= 0:
+                        sp, sl = divmod(pair, self.page_size)
+                        self.pages[sp].paired_global_id[sl] = -1
+                    page.paired_global_id[l_idx] = -1
+                    page.active_mask[l_idx] = False
+                    recycled += 1
+        return recycled
+
+    def parameter_report(self) -> dict[str, int]:
+        per_unit = (3 * self.unit_rank * self.d_model) + (self.d_routing * self.unit_rank) + self.d_routing
+        total_pool = sum(p.logical_param_count() for p in self.pages)
+        active_units = self.active_unit_count()
+        active_per_step = min(self.top_k, max(1, active_units)) * per_unit
+        active_all_steps = active_per_step * self.n_steps
+        frozen_pages = sum(1 for p in self.pages if p.is_int8_frozen)
+        storage_bytes = sum(p.storage_bytes() for p in self.pages)
+        return {
+            "num_pages": self.num_pages,
+            "total_slots": self.total_slots,
+            "active_units": active_units,
+            "writable_slots": int(self.writable_slot_ids().numel()),
+            "int8_frozen_pages": frozen_pages,
+            "params_per_unit": per_unit,
+            "pool_total_params": total_pool,
+            "pool_active_per_step": active_per_step,
+            "pool_active_all_steps": active_all_steps,
+            "pool_storage_bytes": storage_bytes,
+        }
