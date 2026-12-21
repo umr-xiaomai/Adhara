@@ -45,6 +45,29 @@ bash scripts/run_0.1b_to_0.3b.sh /path/to/corpus /path/to/out_dir
 
 `SRGRuntime` disables writes for missing or false training metadata and prints a warning. A request can disable writes but cannot bypass that restriction. The operator can explicitly allow experiments with `--force-online-write`. `GET /api/status` shows both flags. The CLI runs one prompt and exits without saving changes.
 
+### Streaming pretraining and recovery
+
+Pack training Parquet files with the same byte BPE vocabulary used by the model. The two-GPU example below requires two visible CUDA devices. The benchmark host had one. Use `python` in place of the launcher for one process.
+
+~~~bash
+python -B -m scripts.pack_parquet corpus/*.parquet --tokenizer vocab.json --out work/packed
+torchrun --standalone --nproc-per-node=2 scripts/train_srg.py \
+  --shards work/packed/*.bin --tokenizer work/packed/tokenizer.json \
+  --stage pretrain --preset verify_0.1b --device cuda --dtype bf16 \
+  --batch-size 8 --seq-len 128 --grad-accum 2 --steps 1000 \
+  --routing-steps 8 --top-k-units 158 --unit-rank 12 --diverse --balance-key-budget \
+  --span-top-k 2 --span-content-dim 64 --span-search-bands 1 --write-context-gate \
+  --fast-dispatch --grad-ckpt --checkpoint-segment 1 \
+  --expansion-steps 300,600 --freeze-after 4 \
+  --training-state work/training.pt --save-every 100 --out-dir work/base
+~~~
+
+- Each rank reads its slice of a shared packed stream. The reader maps one 4 MiB window, plus minibatch tensors and per-shard metadata. Packing memory also depends on the largest input record and Arrow batch. A sparse billion-token file tested window, shard and epoch boundaries.
+- Add `--resume work/training.pt` to the same launch command. For a planned interruption use `--stop-after 400` with the original total step count. Keep the vocabulary, shard contents and order, world size, architecture and schedule fixed. The first state save and each restore hash every input shard.
+- Rank zero atomically replaces the training file. It holds model and page state, AdamW moments, step and scheduler settings, scaler, per-rank RNGs, probe batches and stream cursors. The portable inference directory is separate. Run `--stage meta --model-dir work/base --meta-file episodes.jsonl --align-writer` in a single process after pretraining. The writer needs labeled positive and negative training episodes.
+- Add `--deterministic` on both launches for strict repeatability on the same hardware and software. `--balance-key-budget` trades unit seats for extra routing keys as the model grows. The example uses 158 seats on three pages and would use 130 on eleven.
+- `--attention-window 128 --summary-block 128` enables local attention with compressed older blocks. Leave both at zero for the original attention. `--fast-dispatch` enables grouped unit dispatch. The ordinary PyTorch path remains selectable.
+
 ## Confirmed feedback and idle updates
 
 Both `guard.jsonl` and `corrections.jsonl` contain one `{"question":"...","answer":"..."}` per line. Supply independent validation prompts in the guard file. Use the HTTP calls while the service is running. The last command illustrates a separate batch job.
@@ -60,6 +83,25 @@ python -m adhara_core.serve --model-dir work/model --checkpoint-dir work/offline
 - One instance shares one model and binds to loopback. A chat that actually writes records the user text, peak gate and slot count. Separate in-process queues hold signals and confirmed corrections. Neither queue is available to model generation.
 - `/v1/feedback` supplies an operator-confirmed answer. Each manual run consumes one correction. The optional scheduler checks for idle time at the configured interval in seconds. It defaults to off. `GET /api/status` exposes queue counts, revision and last result. Pending items are volatile.
 - A private copy restores the last committed slots before training. Publication requires lower correction loss, validation within tolerance, exact correction decoding and preservation of previously correct holdout responses. Publication resets transient slots. A rejected correction leaves the live instance unchanged. Exceptions and conflicting online writes leave the item pending. To resume, set `--model-dir` to the published directory.
+
+## Sprint 5 · Joint evaluation and pretraining readiness
+
+**No model passed all release thresholds.** All 117 implementation tests passed on the single-GPU server. The current model still trades language quality for editable knowledge. The six-seed writer experiment and the three-seed joint experiment use different backbones. See [the measurements, ablations and commands](ARCHITECTURE.md#11-sprint-5-experiments).
+
+The joint experiment uses one starting checkpoint per seed for WikiText-103, dialogue and the edit stream. Both arms see 542 identical language batches under a 30,000-row training limit. The paged model has compressed keys, a wider shared FFN and zero-initialized mixing. Auxiliary gradients are limited to embeddings and addressing after warm-up. The activation difference includes all keys. A dialogue success requires the direct answer and both associated inferences to match. Each edit supplies only a corrected premise. No calibration set or retention probes are used for this stream.
+
+| Seed | Static → paged PPL | Change | Active difference | Immediate / cold, each out of 12 | Explicit / implicit after 50 edits |
+|---:|---:|---:|---:|---:|---:|
+| 42 | 39.3815 → 41.0508 | +4.24% | −0.35% | 11 / 11 | 50 / 50 |
+| 43 | 39.9873 → 41.6917 | +4.26% | −0.12% | 12 / 12 | 41 / 41 |
+| 44 | 39.6397 → 40.5688 | +2.34% | −0.55% | 10 / 10 | 47 / 49 |
+
+Mean PPL rose 3.62%. Immediate and autonomous cold correction both scored 33/36. Transfer reached 138/150 and 140/150 against a 97% target. Raising lexical and FFN learning rates in both arms reduced the mean PPL gap to 1.60% but lowered transfer to 134/150 and 131/150. No run passed every criterion.
+
+- Refitting only the writer on six Sprint 4 checkpoints gave 67/72 immediate, 67/72 autonomous cold and 71/72 confirmed cold successes. Hypothetical and casual writes were both 0/72. Autonomous publication now rejects divergent continuations. Agreement checks reconstruction fidelity and cannot establish truth.
+- The compact INT8 scan and float reranking recovered 384/384 novel Top-4 seats per seed at 1,024 and 10,240 units. Exact GPU search was faster. Under 200 edits in 36 or 50 locked units, local inverse moments gained two explicit answers per capacity but lost six or ten controls. The default is the identity metric.
+- On new conditional programs, the eight-shot paged model answered 30, 24, 26 and 26 of 192 unseen inputs after 0, 10, 25 and 50 prior programs. At the last milestone zero-shot also scored 26. Rule generalization did not improve consistently.
+- At fixed batch 8 × 512, grouped dispatch sped up the backbone by 1.26× at 8 steps and 1.11× at 16 steps. On one RTX 3080 Ti the 8-step backbone at 48 × 128 averaged 3,307 tokens/s. Full phrase routing averaged 1,612 at 104M and 413 at 313M, with approximately 50M active parameters. The full path missed the 5× target. Single-card deterministic BF16 and two-process CPU Gloo restarts matched uninterrupted training exactly. Eight-card estimates are scenarios pending a multi-GPU pilot.
 
 ## Sprint 4 • Paged phrase transitions
 
@@ -295,7 +337,7 @@ flowchart TD
 | verify_0.1b | 512 | 16 | 3 → 11 | 102.58M → 312.56M | 50.09M |
 | scale_10b | 2560 | 24 | 10 → 16 | 11.01B → 17.15B | 2.31B |
 
-The large preset is a projection. The CLI uses the actual learned vocabulary. The current trainer is single-device and materializes its training stream in memory.
+The large preset is a projection. The CLI uses the actual learned vocabulary. The text loader materializes its training stream. Use `--shards` for bounded input memory and `torchrun` for distributed pretraining.
 
 Earlier RTX 3080 Ti measurements are preserved in [ARCHITECTURE.md](ARCHITECTURE.md). The historical WikiText-103 PPLs were 130.12 (dense), 133.64 (MoE), 86.18 (static SRG) and 90.44 (growth). The earlier growth run predates optimizer-state preservation. The new command reconstructs the comparison with explicit splits and settings. Verification of this historical four-arm configuration covers three steps on 100 rows per split. The 600-step numbers await a fresh run. Earlier supervised correction results use a different protocol from the blind test above.
 
@@ -312,6 +354,9 @@ Earlier RTX 3080 Ti measurements are preserved in [ARCHITECTURE.md](ARCHITECTURE
 | [adhara_core/model.py](adhara_core/model.py) | `AdharaSRG`, `ResidualCore`, `OnlineSlotWriteHead`, deferred checkpoint stats, history-free decode & portable checkpoint I/O |
 | [adhara_core/contextual.py](adhara_core/contextual.py) | Continuous span prediction, role-conditioned addresses and causal readout |
 | [adhara_core/updater.py](adhara_core/updater.py) | `OfflineUpdater`, `UpdateReport`, batched `_sequence_loss`, low-rank span updates, targeted SSE & atomic `RetentionGuard` |
+| [adhara_core/training_state.py](adhara_core/training_state.py) and [streaming.py](adhara_core/streaming.py) | DDP synchronization, pretraining state and mapped shards |
+| [scripts/bench_skill_learning.py](scripts/bench_skill_learning.py) and [bench_collisions.py](scripts/bench_collisions.py) | Blind rule generalization and repeated edits at reduced capacity |
+| [scripts/bench_training.py](scripts/bench_training.py) and [summarize_joint.py](scripts/summarize_joint.py) | Training costs and same-checkpoint validation |
 | [adhara_core/trainer.py](adhara_core/trainer.py) | `train_with_expansion`, `sync_optimizer_after_expansion`, `train_episodic_correction_meta`, checkpoint export |
 | [adhara_core/audit.py](adhara_core/audit.py) | `anatomy_report`, `transition_ablation_report`, `topology_report`, `cold_subprocess_eval` |
 | [adhara_core/baselines.py](adhara_core/baselines.py) | `BaselineDenseTransformer` and `BaselineLayeredMoE` for held-out comparisons |

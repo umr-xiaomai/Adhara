@@ -323,6 +323,7 @@ def test_identity_feedback_intervention_preserves_cold_answers():
 
 
 def test_transfer_protocol_defaults_and_calibration(monkeypatch, tmp_path):
+    import os
     from scripts import bench_transfer
 
     class Parsed(Exception):
@@ -337,6 +338,9 @@ def test_transfer_protocol_defaults_and_calibration(monkeypatch, tmp_path):
         return error.value.args[0]
 
     monkeypatch.setattr(bench_transfer, "run", capture)
+    monkeypatch.setattr(bench_transfer.torch, "set_num_threads", lambda _: None)
+    for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
     base = parse()
     assert base.protocol == "multi_rel_v3" and base.variant is None and not base.precondition
     assert parse("--protocol", "compositional_v2").variant == "aligned"

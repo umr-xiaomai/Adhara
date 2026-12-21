@@ -16,7 +16,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .config import EOS_ID, PAD_ID
+from .config import AI_ID, BOS_ID, EOS_ID, PAD_ID
 from .model import AdharaSRG
 from .unit_pool import UnitPage
 
@@ -499,6 +499,29 @@ class OfflineUpdater:
         weight.add_(delta.to(weight.dtype))
         return len(k), float(delta.norm())
 
+    @staticmethod
+    @torch.no_grad()
+    def _slot_continuation(model, anchors):
+        """Greedy continuation conditioned on a neural span and an empty turn.
+
+        Include the autoregressive residual and stop comparisons at EOS.
+        There is no prompt, label or cached user data in this probe.
+        """
+        raw = model.unit_pool.read_spans(anchors)
+        basis = F.normalize(model.tok_emb.weight.float(), dim=-1)
+        forecast = 18 * F.linear(F.normalize(raw.float(), dim=-1), basis)
+        prefix = torch.tensor([BOS_ID, AI_ID], device=anchors.device).expand(len(anchors), -1)
+        done = torch.zeros(len(prefix), dtype=torch.bool, device=anchors.device)
+        for offset in range(forecast.size(1)):
+            out = model(prefix, update_stats=False, return_hidden=True)
+            logits = model._compute_logits(out["hidden"][:, -1]).float() + forecast[:, offset]
+            if not logits.isfinite().all():
+                raise FloatingPointError("nonfinite slot continuation")
+            token = logits.argmax(-1).masked_fill(done, EOS_ID)
+            done |= token == EOS_ID
+            prefix = torch.cat((prefix, token[:, None]), 1)
+        return prefix[:, 2:]
+
     @torch.no_grad()
     def consolidate_slots(self, model: AdharaSRG) -> dict[str, Any]:
         """Transfer neural proposals to locked units without text, teacher or replay.
@@ -528,19 +551,29 @@ class OfflineUpdater:
         aligned = similarity.masked_fill(weights == 0, -torch.inf).flatten(1).amax(1)
         if not torch.isfinite(target).all() or not torch.isfinite(aligned).all() or aligned.min() < 0.80:
             return {"accepted": False, "reason": "uncertain_slot_address"}
+        nearest = similarity.masked_fill(weights == 0, -torch.inf).flatten(1).argmax(1)
+        anchors = F.normalize(locked.flatten(1, 2)[torch.arange(len(q), device=q.device), nearest].float(), dim=-1)
+        probes = torch.cat((q.float(), anchors))
+        before = self._slot_continuation(model, probes)
+        # Fit the proposal at the actual locked key used after publication.
+        ids, weights = pool.span_features(anchors, locked_only=True)
         features = weights.new_zeros(len(q), pool.total_slots, pool.unit_rank)
         features.scatter_add_(1, ids[..., None].expand_as(weights), weights)
         snap = self._capture_full_snapshot(model)
         try:
             pool.clear_span_slots()
-            initial = pool.read_spans(q, locked_only=True).flatten(1)
+            initial = pool.read_spans(anchors, locked_only=True).flatten(1)
             delta = target.float() - initial.float()
             rank, norm = self._apply_blocks(model, features, delta)
-            error = (pool.read_spans(q, locked_only=True).flatten(1) - target).float().norm(dim=1)
+            error = (pool.read_spans(anchors, locked_only=True).flatten(1) - target).float().norm(dim=1)
             if not torch.isfinite(error).all() or (error >= delta.norm(dim=1) * 0.1).any():
                 self._restore_full_snapshot(model, snap)
                 return {"accepted": False, "reason": "inconsistent_slot_rollback"}
+            if not torch.equal(before, self._slot_continuation(model, probes)):
+                self._restore_full_snapshot(model, snap)
+                return {"accepted": False, "reason": "continuation_mismatch"}
             return dict(accepted=True, reason="slots_consolidated", rank=rank, norm=norm,
+                        checked_continuations=len(probes),
                         min_similarity=float(aligned.min()), max_error=float(error.max()))
         except Exception:
             self._restore_full_snapshot(model, snap)

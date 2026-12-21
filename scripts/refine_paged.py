@@ -8,6 +8,7 @@ import torch
 from torch.nn import functional as F
 
 from adhara_core import AdharaSRG
+from adhara_core.contextual import pool_content
 from scripts.bench_implicit import ImplicitLink
 from scripts.joint_training import support_weights
 from scripts.multi_rel import families, pack, sample_world, clear_slots
@@ -38,7 +39,7 @@ def path_loss(model, weights, out, labels):
     source = F.normalize((normalized * focus).sum(1), dim=-1)
     content_width = model.config.span_dim - model.config.role_rank
     if content_width != d:
-        source = F.normalize(F.adaptive_avg_pool1d(source, content_width), dim=-1)
+        source = F.normalize(pool_content(source, content_width), dim=-1)
     role = F.normalize(addr[:, 1, content_width:], dim=-1)
     content_score = source @ keys[:, :content_width].T
     role_score = role @ keys[:, content_width:].T
@@ -55,7 +56,7 @@ def path_loss(model, weights, out, labels):
     return -torch.logsumexp(prior + likelihood, 1).mean()
 
 
-def refine(folder, destination, seed, device, steps=160):
+def refine(folder, destination, seed, device, steps=160, address_only=False):
     model, tok = AdharaSRG.load_checkpoint(folder, device=device)
     train, held = families(seed, 50)
     queries = [q for f in train for q in (
@@ -66,7 +67,8 @@ def refine(folder, destination, seed, device, steps=160):
     rng = random.Random(seed + 1000)
     # Use randomized support built only from training entities. Tune the
     # continuous address encoder without perturbing the language backbone.
-    params = list(model.contextual.parameters())
+    params = [p for name, p in model.contextual.named_parameters()
+              if not address_only or name.split(".")[0] in {"cue", "role", "focus", "energy"}]
     opt = torch.optim.AdamW(params, lr=0.0018, weight_decay=0)
     model.eval()
     log = []
@@ -103,5 +105,6 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--steps", type=int, default=160)
     parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--address-only", action="store_true")
     args = parser.parse_args()
-    refine(args.folder, args.destination, args.seed, args.device, args.steps)
+    refine(args.folder, args.destination, args.seed, args.device, args.steps, args.address_only)

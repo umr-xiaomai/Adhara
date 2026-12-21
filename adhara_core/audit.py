@@ -89,9 +89,12 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
         counts += (ops == idx).any(dim=1).long() * sum(p.numel() for p in op.parameters())
     pool_keys = model.unit_pool.total_slots
     scored = pool_keys + seq.n_total
-    # With approximate search each step may examine a disjoint shortlist.
-    key_bound = min(pool_keys * cfg.unit_rank, extra_scores * trace["steps"])
-    including_keys = counts + (pool_keys - unique) * model.d_routing + key_bound * cfg.span_dim
+    # A full INT8 scan still reads every direction. Count the logical key
+    # once even when the float shortlist reranks the same direction.
+    bank = pool_keys * cfg.unit_rank if cfg.span_top_k else 0
+    indexed = bank if extra_scores < bank else 0
+    including_keys = counts + (pool_keys - unique) * model.d_routing + bank * cfg.span_dim
+    extra_scores += indexed
     return {
         "tokens": input_ids.numel(), "steps": trace["steps"],
         "mean_active_params": counts.double().mean().item(),
@@ -100,6 +103,7 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
         "peak_unique_units": int(unique.max().item()),
         "mean_including_all_keys": including_keys.double().mean().item(),
         "peak_including_all_keys": int(including_keys.max().item()),
+        "int8_directions_per_step": indexed,
         "routing_scores_per_token_per_step": scored + extra_scores,
         "routing_dot_flops_per_token_per_step": 2 * (scored * model.d_routing + extra_scores * cfg.span_dim),
         "aligned_vocab_dot_flops_per_token": (

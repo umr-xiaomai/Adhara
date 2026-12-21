@@ -47,6 +47,29 @@ bash scripts/run_0.1b_to_0.3b.sh /path/to/corpus /path/to/out_dir
 
 `SRGRuntime` 读取到标志为假或缺少标志的旧权重时，默认关闭写入并提示。普通请求传 `allow_write=true` 也无法解锁。只有操作者显式指定 `--force-online-write` 才能允许实验性写入。`--no-write` 和单次请求的 `allow_write=false` 始终有效。`GET /api/status` 返回训练和写入状态。单次命令行对话结束后不会自动保存。
 
+### 流式训练和恢复
+
+用模型配套的字节 BPE 词表打包训练集。下面的命令需要两张可见的 CUDA 卡。单进程运行时将 `torchrun --standalone --nproc-per-node=2` 替换为 `python`。
+
+~~~bash
+python -B -m scripts.pack_parquet corpus/*.parquet --tokenizer vocab.json --out work/packed
+torchrun --standalone --nproc-per-node=2 scripts/train_srg.py \
+  --shards work/packed/*.bin --tokenizer work/packed/tokenizer.json \
+  --stage pretrain --preset verify_0.1b --device cuda --dtype bf16 \
+  --batch-size 8 --seq-len 128 --grad-accum 2 --steps 1000 \
+  --routing-steps 8 --top-k-units 158 --unit-rank 12 --diverse --balance-key-budget \
+  --span-top-k 2 --span-content-dim 64 --span-search-bands 1 --write-context-gate \
+  --fast-dispatch --grad-ckpt --checkpoint-segment 1 \
+  --expansion-steps 300,600 --freeze-after 4 \
+  --training-state work/training.pt --save-every 100 --out-dir work/base
+~~~
+
+- 每个进程只读全局批次中属于自己的区段。读取器按 4 MiB 窗口映射文件，另需批次张量和分片元数据。打包内存还受最长一行和 Arrow 批次大小影响。十亿 Token 稀疏文件测试覆盖窗口切换和末尾回绕。
+- 续训时在原命令后追加 `--resume work/training.pt`。计划中断可加 `--stop-after 400`，保留原总步数。词表、分片内容与顺序、进程数、架构和训练计划须一致。首次保存及每次恢复都要扫描分片计算哈希。
+- 只有 rank 0 原子替换训练状态文件。文件保存模型、分页和冻结状态、AdamW 一二阶矩、调度参数、训练步数、缩放器，以及各进程的随机状态、探针和分片游标。推理目录单独导出。预训练后可用单进程运行 `--stage meta --model-dir work/base --meta-file episodes.jsonl --align-writer`，需提供标注过的写入与抑制样本。
+- 同一软硬件环境下如需严格复现，首次训练和续训都加 `--deterministic`。`--balance-key-budget` 在扩页后减少计算单元席位，给额外路由键留出预算。示例配置从 3 页的每步 158 席扩到 11 页时会降到每步 130 席。
+- `--attention-window 128 --summary-block 128` 开启局部窗口和历史块压缩。两项均设为 0 则沿用完整注意力。`--fast-dispatch` 开启分组计算，默认保留原生 PyTorch 路径。
+
 ## 确认纠错和后台更新
 
 `guard.jsonl` 和 `corrections.jsonl` 每行各放一条 `{"question":"...","answer":"..."}`。前者是独立的验收题，后者是已确认纠错。两者的问题必须分开。下面的 HTTP 请求用于运行中的服务，最后一条命令演示独立的批量更新。
@@ -62,6 +85,25 @@ python -m adhara_core.serve --model-dir work/model --checkpoint-dir work/offline
 - 服务监听本机 8000 端口，一个实例共享一套权重。普通聊天只在允许写入且实际写槽时记录用户输入、写入强度和槽数。候选和已确认纠错各有独立的内存队列。模型生成时无法访问这两个队列。
 - `/v1/feedback` 表示操作者明确确认答案。手动触发一次处理一条。闲置调度默认关闭，开启后每隔指定秒数检查一次。队列不会跨进程保存。用 `GET /api/status` 查看数量、版本和最近结果。
 - 后台从上次提交的可写槽状态开始，在副本上更新。验收同时检查损失、纠错的完整生成结果和原来答对的保留题。通过后原子发布并切换模型。确认反馈路径会丢弃未确认的临时槽。拒绝时丢弃该次纠错，遇到并发写入或运行异常时保留队首待重试。重启时把 `--model-dir` 指向已发布目录。
+
+## Sprint 5 · 同权重验证与预训练准备
+
+**正式预训练验收尚未通过。** 单卡服务器上 117 项实现测试全部通过。当前模型仍需改善语言建模和连续编辑后的迁移。六种子写入头实验和三种子联合实验使用不同主干。[完整实测、消融和复现命令](ARCHITECTURE.md#11-sprint-5-experiments)列出了各组差异。
+
+联合实验中，每个种子的 WikiText-103、对话与连续编辑从同一份权重开始。两组取训练集前 30,000 行，语言训练使用相同的 542 批数据。分页模型压缩地址、加宽共享前馈层，混合门从零开始。预热后，辅助损失只更新词嵌入与寻址模块。激活统计包括全部路由键。对话纠错要同时答对直接题、显式推论和省略关系的推论。连续编辑只给纠正后的原子前提，不用校准集或保留探针。
+
+| 种子 | 静态 → 分页 PPL | 相对变化 | 激活差异 | 即时 / 自主冷启，各 12 次 | 50 连改后显式 / 省略，各 50 题 |
+|---:|---:|---:|---:|---:|---:|
+| 42 | 39.3815 → 41.0508 | +4.24% | −0.35% | 11 / 11 | 50 / 50 |
+| 43 | 39.9873 → 41.6917 | +4.26% | −0.12% | 12 / 12 | 41 / 41 |
+| 44 | 39.6397 → 40.5688 | +2.34% | −0.55% | 10 / 10 | 47 / 49 |
+
+平均 PPL 上升 3.62%。即时与自主冷启均为 33/36。两类推论分别为 138/150、140/150，低于 97% 目标。另一组同时提高两边词嵌入和前馈层学习率，平均 PPL 差距缩到 1.60%，推论降到 134/150、131/150。所有配置都未同时达标。
+
+- 只重训 Sprint 4 六份权重的写入头，即时纠错 67/72，自主冷启 67/72，确认冷启 71/72。假设句、闲聊误写各 0/72。自主提交前会比较可写态和锁定态的续写，发现不一致即回滚。该检查能发现部分写入失真，无法判断事实真假。
+- 在 1,024 与 10,240 个单元上，INT8 全量扫描配合浮点精排，每个种子在陌生方向均召回 384/384 个 Top-4 席位。实测 GPU 浮点精确搜索更快。把容量压到 36 或 50 个锁定单元再连续编辑 200 次，局部逆矩阵在两档各多答对 2 道显式推论，但各少保留 6、10 道控制题。默认更新使用单位阵。
+- 分页模型经历 0、10、25、50 个规则后，给出 8 条新规则示例，未见输入分别答对 30、24、26、26 题，每组 192 题。最后一组不给示例也能答对 26 题，尚未观察到稳定的学习加速。
+- 固定批次 8 × 512 时，分组计算让 8 步和 16 步主干分别提速 1.26 倍和 1.11 倍。单张 RTX 3080 Ti 在 48 × 128 下，8 步主干平均 3,307 tok/s。完整分页短语模型激活约 50M，104M 和 313M 两端分别为 1,612 和 413 tok/s，未达到 5 倍目标。单卡确定性 BF16 和双进程 CPU Gloo 的断点续训都逐项对齐。八卡工期按情景估算，多卡 GPU 仍待实测。
 
 ## Sprint 4 · 分页短语转移
 
@@ -307,7 +349,7 @@ $$r_t^{(s+1)} = \operatorname{Norm}\!\Big(\alpha_r r_t^{(s)} + \Delta r_{t,\text
 | verify_0.1b | 512 | 16 | 3 → 11 | 102.58M → 312.56M | 50.09M |
 | scale_10b | 2560 | 24 | 10 → 16 | 11.01B → 17.15B | 2.31B |
 
-大规模预设是配置估算。训练命令采用实际学到的词表大小。当前训练入口使用单设备，训练 Token 流驻留内存。
+大规模预设是配置估算。训练命令采用实际学到的词表大小。文本入口会把整个 Token 流放进内存。大规模训练可使用 `--shards` 分片读取和 `torchrun` 分布式预训练。
 
 [架构文档](ARCHITECTURE.md) 保留了早期 RTX 3080 Ti 的实验记录。WikiText-103 历史 PPL 依次为 Dense 130.12、分层 MoE 133.64、静态 SRG 86.18、扩容 SRG 90.44。原扩容实验早于优化器动量保留改动。历史四模型配置只复测了训练集与验证集各前 100 行的 3 步运行，600 步结果待复测。旧版纠错实验与本页的推论盲测采用不同协议。
 
@@ -324,6 +366,9 @@ $$r_t^{(s+1)} = \operatorname{Norm}\!\Big(\alpha_r r_t^{(s)} + \Delta r_{t,\text
 | [adhara_core/model.py](adhara_core/model.py) | `AdharaSRG`、`ResidualCore`、`OnlineSlotWriteHead`、延迟检查点统计、零历史生成与便携权重 I/O |
 | [adhara_core/contextual.py](adhara_core/contextual.py) | 连续短语预测、关系条件化地址与因果读出 |
 | [adhara_core/updater.py](adhara_core/updater.py) | `OfflineUpdater`、`UpdateReport`、低秩短语更新、定向 SSE、两次验收与原子回滚 |
+| [adhara_core/training_state.py](adhara_core/training_state.py) 和 [streaming.py](adhara_core/streaming.py) | DDP 同步、预训练状态和分片读取 |
+| [scripts/bench_skill_learning.py](scripts/bench_skill_learning.py) 和 [bench_collisions.py](scripts/bench_collisions.py) | 新规则泛化与高密度连续编辑 |
+| [scripts/bench_training.py](scripts/bench_training.py) 和 [summarize_joint.py](scripts/summarize_joint.py) | 吞吐测量与同权重验收 |
 | [adhara_core/trainer.py](adhara_core/trainer.py) | `train_with_expansion`、`sync_optimizer_after_expansion`、`train_episodic_correction_meta` |
 | [adhara_core/audit.py](adhara_core/audit.py) | `anatomy_report`、`transition_ablation_report`、`topology_report`、`cold_subprocess_eval` |
 | [adhara_core/baselines.py](adhara_core/baselines.py) | 同 Token 预算对照组 `BaselineDenseTransformer` 与 `BaselineLayeredMoE` |

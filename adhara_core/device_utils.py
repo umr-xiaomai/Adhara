@@ -206,6 +206,13 @@ def autocast_disabled(device: torch.device) -> ContextManager[Any]:
 class _NoOpGradScaler:
     """Fallback scaler interface when mixed-precision fp16 scaling is disabled."""
 
+    def state_dict(self):
+        return {}
+
+    def load_state_dict(self, state):
+        if state:
+            raise ValueError("expected unscaled optimizer state")
+
     def scale(self, loss: torch.Tensor) -> torch.Tensor:
         return loss
 

@@ -56,7 +56,14 @@ class SpanRows(nn.Module):
         self.quantized = self.quantized.new_empty(0)
         self.scales = self.scales.new_empty(0)
 
-    def emit(self, ids, h):
+    def emit(self, ids, h, *, compact=False):
+        if compact and self.values is not None and len(ids):
+            # Fuse rank-weighted gather and reduction without materializing
+            # one [rank, width * d] tensor per assignment.
+            rank = h.size(-1)
+            rows = ids[:, None] * rank + torch.arange(rank, device=h.device)
+            return F.embedding_bag(rows, self.values.flatten(0, 1), mode="sum",
+                                   per_sample_weights=h.to(self.values.dtype))
         # Cap temporary gathers even when one direction emits a long span.
         width = self.quantized.size(-1) if self.values is None else self.values.size(-1)
         batch = max(1, (8 << 20) // (width * h.size(-1)))
@@ -281,7 +288,6 @@ class PagedUnitPool(nn.Module):
         self.unit_rank = int(config.unit_rank)
         self.page_size = int(config.page_size)
         self.max_pages = int(config.max_pages)
-        self.top_k = int(config.top_k_units)
         self.top_k_writable = max(0, int(config.top_k_writable))
         self.routing_temp = float(config.routing_temp)
         self.revisit_decay = float(config.revisit_decay)
@@ -332,6 +338,10 @@ class PagedUnitPool(nn.Module):
         return len(self.pages)
 
     @property
+    def top_k(self) -> int:
+        return self.config.seats_for_pages(self.num_pages)
+
+    @property
     def total_slots(self) -> int:
         return len(self.pages) * self.page_size
 
@@ -359,48 +369,37 @@ class PagedUnitPool(nn.Module):
 
     @property
     def span_probe_count(self):
-        # Each ordering probes at most 128 directions, regardless of page count.
+        # Floating point probes for reranking. The compact index is scanned separately.
         return min(self.total_slots * self.unit_rank,
-                   128 * self.config.span_search_bands + self.config.span_top_k * self.unit_rank)
-
-    def _sign_codes(self, x):
-        # Interleave coordinates from across the entire address. These codes
-        # only prune candidates. Scores and transitions remain continuous.
-        bits = torch.arange(16, device=x.device)
-        bands = self.config.span_search_bands
-        # Interleaved coordinates in each group of four, with a rotation
-        # and a different stride for each additional group.
-        group = torch.arange(bands, device=x.device)
-        base = (bits[:, None] * 4 + group % 4) * x.size(-1) // 64
-        cols = (base + (group // 4) * (bits[:, None].square() + 7)) % x.size(-1)
-        sign = (x.index_select(1, cols.flatten()) >= 0).view(-1, 16, bands)
-        return (sign.long() << bits[None, :, None]).sum(1).T.contiguous()
+                   (max(self.config.span_top_k, 128 * self.config.span_search_bands // self.unit_rank)
+                    + self.config.span_top_k) * self.unit_rank)
 
     @torch.no_grad()
     def _span_order(self, locked_only):
-        # Rebuild on key/occupancy mutation, page growth, or device changes.
-        # Only derived integer permutations are cached, never query data.
+        """Cache a symmetric int8 cosine index, invalidated on key or mask mutation."""
         tensors = [t for p in self.pages for t in (p.span.keys, p.active_mask, p.writable_mask)]
         stamp = tuple((t.device, t.data_ptr(), t._version) for t in tensors if not t.is_inference())
-        stamp = (self.config.span_search_bands, *stamp)
         cached = self._span_index.get(locked_only)
-        if len(stamp) == 1 + len(tensors) and cached and stamp == cached[0]:
+        if len(stamp) == len(tensors) and cached and stamp == cached[0]:
             return cached[1]
-        codes, directions = [], []
-        for index, page in enumerate(self.pages):
-            keys = page.span.keys.flatten(0, 1)
+        codes, scales, masks = [], [], []
+        for page in self.pages:
+            keys = page.span.keys.float()
             active = page.active_mask & ~page.writable_mask if locked_only else page.active_mask
-            ids = torch.where(active.repeat_interleave(self.unit_rank) & keys.ne(0).any(-1))[0]
-            codes.append(self._sign_codes(keys[ids]))
-            directions.append(ids + index * self.page_size * self.unit_rank)
-        sorted_codes, order = torch.cat(codes, 1).sort(1)
-        result = sorted_codes, torch.cat(directions)[order]
+            masks.append(active[:, None] & keys.ne(0).any(-1))
+            unit = F.normalize(keys.flatten(0, 1), dim=-1)
+            scale = unit.abs().amax(-1).clamp_min(1e-12) / 127
+            codes.append((unit / scale[:, None]).round().to(torch.int8))
+            scales.append(scale)
+        result = torch.cat(codes), torch.cat(scales), torch.cat(masks)
         self._span_index[locked_only] = (stamp, result)
         return result
 
     def _span_keys(self, indices):
         # Gather directions from their owning pages without stacking the pool.
         width = self.page_size * self.unit_rank
+        if len(self.pages) == 1:
+            return self.pages[0].span.keys.flatten(0, 1)[indices]
         flat = indices.flatten()
         keys = self.pages[0].span.keys.new_empty(len(flat), self.config.span_dim)
         for i, page in enumerate(self.pages):
@@ -409,48 +408,53 @@ class PagedUnitPool(nn.Module):
         return keys.view(*indices.shape, -1)
 
     @torch.no_grad()
-    def _span_shortlist(self, flat, writable, locked_only):
-        codes, order = self._span_order(locked_only)
+    def _span_shortlist(self, flat, writable, locked_only, bank=None):
+        codes, scales, valid = self._span_order(locked_only)
         k = self.config.span_top_k
-        if not codes.size(1):
-            return torch.arange(k, device=flat.device).expand(len(flat), -1)
-        pos = torch.searchsorted(codes, self._sign_codes(flat))
-        size = min(128, codes.size(1))
-        start = (pos - size // 2).clamp(0, codes.size(1) - size)
-        window = start[..., None] + torch.arange(size, device=flat.device)
-        candidates = order.gather(1, window.flatten(1)).view_as(window).transpose(0, 1).flatten(1)
-        units = candidates // self.unit_rank
-        vectors = F.normalize(self._span_keys(candidates).float(), dim=-1)
-        scores = (vectors * flat[:, None]).sum(-1) + 0.18 * writable[units, 0]
-        # Reduce duplicates across bands and directions before selecting seats.
-        ordered, perm = scores.sort(dim=1, descending=True)
-        ranked = units.gather(1, perm)
-        # Pick the first occurrence of each id in descending score order.
-        grouped, ranks = ranked.sort(dim=1, stable=True)
-        repeated = F.pad(grouped[:, 1:] == grouped[:, :-1], (1, 0))
-        unique_scores = ordered.gather(1, ranks).masked_fill(repeated, -torch.inf)
-        chosen = unique_scores.topk(min(k, grouped.size(1)), 1)
-        selected = grouped.gather(1, chosen.indices)
-        if chosen.values.size(1) < k or not chosen.values.isfinite().all():
-            # Only needed on nearly empty pages or concentrated buckets.
-            best = flat.new_full((len(flat), self.total_slots), -torch.inf)
-            best.scatter_reduce_(1, units, scores, reduce="amax")
-            return best.topk(k, 1).indices
-        return selected
+        # Linear scan of compact directions. Only the shortlist touches
+        # floating point keys. Bound the scratch space for dequantization.
+        width = self.unit_rank
+        limit = min(self.total_slots, max(k, 128 * self.config.span_search_bands // width))
+        dtype = torch.float16 if flat.is_cuda else torch.float32
+        query = flat.to(dtype)
+        parts = [F.linear(query, chunk.to(dtype)).float() for chunk in codes.split(32768)]
+        approx = (torch.cat(parts, 1) * scales).view(len(flat), -1, width)
+        scores = approx.masked_fill(~valid, -torch.inf).amax(-1) + 0.18 * writable.T
+        candidates = scores.topk(limit, -1).indices
+        ids = candidates[..., None] * width + torch.arange(width, device=flat.device)
+        raw = self._span_keys(ids) if bank is None else bank[ids]
+        keys = F.normalize(raw.float(), dim=-1)
+        exact = (keys * flat[:, None, None]).sum(-1).masked_fill(~valid[candidates], -torch.inf)
+        best = (exact.amax(-1) + 0.18 * writable[candidates, 0]).topk(k, -1)
+        return candidates.gather(1, best.indices)
 
     def span_features(self, address, *, locked_only=False):
         """Exact on small banks. Bound the number of key probes on larger pools."""
         flat = address.reshape(-1, self.config.span_dim).float()
-        if self.span_probe_count < self.total_slots * self.unit_rank:
+        use_exact_gpu = (
+            self.config.fast_dispatch
+            and flat.is_cuda
+            and self.total_slots * self.unit_rank <= 131072
+        )
+        if not use_exact_gpu and self.span_probe_count < self.total_slots * self.unit_rank:
             writable = torch.cat([p.writable_mask for p in self.pages])[:, None]
             active = torch.cat([p.active_mask for p in self.pages])[:, None]
             if locked_only:
                 active = active & ~writable
             indices, weights = [], []
-            for batch in flat.split(64):
-                ids = self._span_shortlist(batch, writable, locked_only)
-                offsets = torch.arange(self.unit_rank, device=flat.device)
-                keys = self._span_keys(ids[..., None] * self.unit_rank + offsets)
+            bank = None
+            chunk = 64
+            if self.config.fast_dispatch and len(flat) >= 64:
+                # One bank view per step avoids a host synchronization per page
+                # and query block. Limit both score and reranking scratch space.
+                bank = torch.cat([p.span.keys.flatten(0, 1) for p in self.pages])
+                width = max(self.total_slots * self.unit_rank, self.span_probe_count * self.config.span_dim)
+                chunk = max(1, min(1024, (16 << 20) // width))
+            offsets = torch.arange(self.unit_rank, device=flat.device)
+            for batch in flat.split(chunk):
+                ids = self._span_shortlist(batch, writable, locked_only, bank)
+                coords = ids[..., None] * self.unit_rank + offsets
+                keys = self._span_keys(coords) if bank is None else bank[coords]
                 valid = active[ids] & keys.ne(0).any(-1)
                 scores = (F.normalize(keys.float(), dim=-1) * batch[:, None, None]).sum(-1)
                 selected = (scores + 0.18 * writable[ids]).masked_fill(~valid, -torch.inf)
@@ -462,7 +466,12 @@ class PagedUnitPool(nn.Module):
         writable = torch.cat([p.writable_mask for p in self.pages])[:, None]
         if locked_only:
             valid = valid & ~writable
-        score = F.linear(flat, F.normalize(keys.float().flatten(0, 1), dim=-1))
+        norm_keys = F.normalize(keys.float().flatten(0, 1), dim=-1)
+        if flat.is_cuda and self.config.fast_dispatch and torch.is_autocast_enabled():
+            mm_dtype = torch.get_autocast_dtype("cuda")
+            score = F.linear(flat.to(mm_dtype), norm_keys.to(mm_dtype)).float()
+        else:
+            score = F.linear(flat, norm_keys)
         score = score.view(-1, self.total_slots, self.unit_rank)
         # A nearby temporary correction has precedence over a stale locked read.
         score = (score + 0.18 * writable).masked_fill(~valid, -torch.inf)
@@ -481,11 +490,27 @@ class PagedUnitPool(nn.Module):
         ids, h = self.span_features(address, locked_only=locked_only)
         if trace is not None:
             trace.append(ids.view(*address.shape[:-1], -1).detach())
+        if len(self.pages) == 1:
+            emission = self.pages[0].span.emit(ids.flatten(), h.flatten(0, 1), compact=self.config.fast_dispatch)
+            return emission.view(*ids.shape, -1).sum(1).to(address.dtype).view(
+                *address.shape[:-1], self.config.span_width, self.d_model)
+        if self.config.fast_dispatch and all(not p.is_int8_frozen and p.span.values is not None for p in self.pages):
+            all_vals = torch.cat([p.span.values.flatten(0, 1) for p in self.pages], dim=0)
+            rank = h.size(-1)
+            rows = ids.flatten()[:, None] * rank + torch.arange(rank, device=h.device)
+            emission = F.embedding_bag(
+                rows,
+                all_vals,
+                mode="sum",
+                per_sample_weights=h.flatten(0, 1).to(all_vals.dtype),
+            )
+            return emission.view(*ids.shape, -1).sum(1).to(address.dtype).view(
+                *address.shape[:-1], self.config.span_width, self.d_model)
         out = address.new_zeros((ids.size(0), self.config.span_width * self.d_model))
         for i, page in enumerate(self.pages):
             local = ids - i * self.page_size
             rows, cols = torch.where((local >= 0) & (local < self.page_size))
-            emission = page.span.emit(local[rows, cols], h[rows, cols])
+            emission = page.span.emit(local[rows, cols], h[rows, cols], compact=self.config.fast_dispatch)
             out.index_add_(0, rows, emission.to(out.dtype))
         return out.view(*address.shape[:-1], self.config.span_width, self.d_model)
 
@@ -531,6 +556,101 @@ class PagedUnitPool(nn.Module):
                 self.pages[p_b].paired_global_id[l_b] = -1
         return pairs
 
+    def _grouped_dispatch(self, x, ids, gates, ablate):
+        """One global sort and fused cross-page grouped BMM dispatch.
+
+        When all pages are trainable, eliminates the per-page Python loop so 11+ pages
+        issue the exact same O(1) number of fused BMM launches as 1 page.
+        """
+        n, k = ids.shape
+        flat = ids.flatten()
+        order = flat.argsort()
+        counts = flat.new_zeros(self.total_slots).scatter_add_(0, flat, torch.ones_like(flat))
+        starts = counts.cumsum(0) - counts
+        cuts = [0, 32, 96, 192, 384, n] if n * k >= 65536 and n > 384 else [0, 32, max(n, 33)]
+        bounds = counts.new_tensor(cuts)
+        dx, dr = x.new_zeros(n, self.d_model), x.new_zeros(n, self.d_routing)
+        matmul_dtype = x.dtype
+        if x.is_cuda and torch.is_autocast_enabled():
+            matmul_dtype = torch.get_autocast_dtype("cuda")
+        compact = x.to(matmul_dtype)
+
+        if all(not p.is_int8_frozen for p in self.pages):
+            masks = (counts[None, :] > bounds[:-1, None]) & (counts[None, :] <= bounds[1:, None])
+            sizes = torch.stack((masks.sum(1), (counts[None, :] * masks).amax(1)), -1).tolist()
+            ranking = counts.argsort(descending=True)
+            if self.num_pages == 1:
+                p0 = self.pages[0]
+                u_all, g_all, v_all, e_all = p0.U, p0.G, p0.V, p0.E
+            else:
+                u_all = torch.cat([p.U for p in self.pages], dim=0)
+                g_all = torch.cat([p.G for p in self.pages], dim=0)
+                v_all = torch.cat([p.V for p in self.pages], dim=0)
+                e_all = torch.cat([p.E for p in self.pages], dim=0)
+            start = 0
+            for count, width in reversed(sizes):
+                if not width:
+                    continue
+                gid = ranking[start : start + count]
+                start += count
+                pos = torch.arange(width, device=x.device)
+                valid = pos < counts[gid, None]
+                at = (starts[gid, None] + pos).clamp_max(flat.numel() - 1)
+                slots = order[at]
+                tokens = slots // k
+                scale = gates.flatten()[slots] * valid
+                inputs = compact.index_select(0, tokens.flatten()).view(-1, width, self.d_model)
+                u = u_all.index_select(0, gid).to(matmul_dtype)
+                g = g_all.index_select(0, gid).to(matmul_dtype)
+                ug = torch.cat((u, g), dim=1)
+                ag = torch.bmm(inputs, ug.transpose(1, 2))
+                a1, a2 = ag.chunk(2, dim=-1)
+                h = F.normalize(F.silu(a2) * a1, dim=-1, eps=1e-6) * scale[..., None]
+                v = v_all.index_select(0, gid).to(matmul_dtype)
+                if ablate:
+                    values = torch.bmm(h, v.transpose(1, 2))
+                    dx.index_add_(0, tokens.flatten(), values.flatten(0, 1).to(x.dtype))
+                else:
+                    e = e_all.index_select(0, gid).to(matmul_dtype)
+                    ve = torch.cat((v, e), dim=1)
+                    out_ve = torch.bmm(h, ve.transpose(1, 2))
+                    values, change = out_ve.split((self.d_model, self.d_routing), dim=-1)
+                    flat_tok = tokens.flatten()
+                    dx.index_add_(0, flat_tok, values.flatten(0, 1).to(x.dtype))
+                    dr.index_add_(0, flat_tok, change.flatten(0, 1).to(x.dtype))
+            return dx, dr
+
+        populations = counts.view(self.num_pages, self.page_size)
+        masks = (populations[:, None] > bounds[:-1, None]) & (populations[:, None] <= bounds[1:, None])
+        sizes = torch.stack((masks.sum(2), (populations[:, None] * masks).amax(2)), -1).tolist()
+        ranking = populations.argsort(1, descending=True)
+        for i, groups in enumerate(sizes):
+            page = self.pages[i]
+            start = 0
+            for count, width in reversed(groups):
+                if not width:
+                    continue
+                rows = ranking[i, start : start + count]
+                start += count
+                gid = i * self.page_size + rows
+                pos = torch.arange(width, device=x.device)
+                valid = pos < counts[gid, None]
+                at = (starts[gid, None] + pos).clamp_max(flat.numel() - 1)
+                slots = order[at]
+                tokens = slots // k
+                scale = gates.flatten()[slots] * valid
+                inputs = compact.index_select(0, tokens.flatten()).view(-1, width, self.d_model)
+                u, g, v, e = page.fetch_weights(rows, matmul_dtype)
+                a1 = torch.bmm(inputs, u.transpose(1, 2))
+                a2 = torch.bmm(inputs, g.transpose(1, 2))
+                h = F.normalize(F.silu(a2) * a1, dim=-1, eps=1e-6) * scale[..., None]
+                values = torch.bmm(h, v.transpose(1, 2))
+                dx.index_add_(0, tokens.flatten(), values.flatten(0, 1).to(x.dtype))
+                if not ablate:
+                    change = torch.bmm(h, e.transpose(1, 2))
+                    dr.index_add_(0, tokens.flatten(), change.flatten(0, 1).to(x.dtype))
+        return dx, dr
+
     def forward_step(
         self,
         x_norm: torch.Tensor,
@@ -540,6 +660,7 @@ class PagedUnitPool(nn.Module):
         ablate_transitions: bool = False,
         update_stats: bool = False,
         slot_overrides: dict[int, dict[str, torch.Tensor]] | None = None,
+        fixed_top_idx: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Execute one routing step across the unified paged unit pool."""
         bsz, seq_len, _ = x_norm.shape
@@ -565,61 +686,66 @@ class PagedUnitPool(nn.Module):
         active_pair: torch.Tensor | None = None
         pair_idx: torch.Tensor | None = None
         eff_damping = unit_damping.float()
-        if bool(has_pair.any()):
-            pair_idx = all_pairs.clamp(0, total_slots - 1)
-            cos_pairs = (all_keys * all_keys.index_select(0, pair_idx)).sum(dim=-1)
-            active_pair = has_pair & (cos_pairs > self.pair_cos_threshold)
-            diverged = has_pair & (~active_pair)
-            if bool(diverged.any()) and not torch.is_grad_enabled():
-                with torch.no_grad():
-                    for p_idx, pg in enumerate(self.pages):
-                        lo = p_idx * self.page_size
-                        hi = lo + self.page_size
-                        pg.paired_global_id.masked_fill_(diverged[lo:hi], -1)
-            if bool(active_pair.any()):
-                paired_damp = eff_damping.index_select(-1, pair_idx)
-                eff_damping = torch.where(
-                    active_pair.view(1, 1, total_slots),
-                    torch.maximum(eff_damping, paired_damp),
-                    eff_damping,
-                )
-            else:
-                active_pair = None
-
-        scores = (
-            raw_cos / self.routing_temp
-            + all_bias.view(1, 1, total_slots)
-            - self.revisit_damping * eff_damping
-        )
-        scores = scores.masked_fill(~all_active.view(1, 1, total_slots), float("-inf"))
-
-        if active_pair is not None and pair_idx is not None:
-            paired_cos = raw_cos.index_select(-1, pair_idx)
-            idx_arange = torch.arange(total_slots, device=device)
-            loses_pair = active_pair.view(1, 1, total_slots) & (
-                (raw_cos < paired_cos) | ((raw_cos == paired_cos) & (idx_arange > pair_idx).view(1, 1, total_slots))
-            )
-            scores = scores.masked_fill(loses_pair, float("-inf"))
-
-        # Dual-State Guaranteed Read Quota: reserve top_k_writable slots inside the fixed Top-K budget
-        # so live writable-slot memories are never drowned out as foundation pages scale up.
-        active_writable_mask = all_active & all_writable
-        active_locked_mask = all_active & (~all_writable)
-        n_writable_act = int(active_writable_mask.sum().item())
-        n_locked_act = int(active_locked_mask.sum().item())
-        n_active = n_writable_act + n_locked_act
-        k_eff = min(self.top_k, max(1, n_active))
-
-        k_w = min(self.top_k_writable, n_writable_act, max(0, k_eff - 1))
-        k_l = min(k_eff - k_w, n_locked_act)
-        if k_w > 0 and k_l > 0:
-            scores_locked = scores.masked_fill(~active_locked_mask.view(1, 1, total_slots), float("-inf"))
-            scores_writable = scores.masked_fill(~active_writable_mask.view(1, 1, total_slots), float("-inf"))
-            _, top_l = torch.topk(scores_locked, k=k_l, dim=-1)
-            _, top_w = torch.topk(scores_writable, k=k_w, dim=-1)
-            top_idx = torch.cat([top_l, top_w], dim=-1)
+        if fixed_top_idx is not None:
+            top_idx = fixed_top_idx
+            n_active = self.active_unit_count() if update_stats else total_slots
         else:
-            _, top_idx = torch.topk(scores, k=k_eff, dim=-1)
+            grad_on = torch.is_grad_enabled()
+            with torch.no_grad():
+                active_writable_mask = all_active & all_writable
+                active_locked_mask = all_active & (~all_writable)
+                n_writable_act, n_locked_act, paired = torch.stack(
+                    (active_writable_mask.sum(), active_locked_mask.sum(), has_pair.any())).tolist()
+                if paired:
+                    pair_idx = all_pairs.clamp(0, total_slots - 1)
+                    cos_pairs = (all_keys * all_keys.index_select(0, pair_idx)).sum(dim=-1)
+                    active_pair = has_pair & (cos_pairs > self.pair_cos_threshold)
+                    diverged = has_pair & (~active_pair)
+                    if bool(diverged.any()) and not grad_on:
+                        for p_idx, pg in enumerate(self.pages):
+                            lo = p_idx * self.page_size
+                            hi = lo + self.page_size
+                            pg.paired_global_id.masked_fill_(diverged[lo:hi], -1)
+                    if bool(active_pair.any()):
+                        paired_damp = eff_damping.index_select(-1, pair_idx)
+                        eff_damping = torch.where(
+                            active_pair.view(1, 1, total_slots),
+                            torch.maximum(eff_damping, paired_damp),
+                            eff_damping,
+                        )
+                    else:
+                        active_pair = None
+
+                scores = (
+                    raw_cos / self.routing_temp
+                    + all_bias.view(1, 1, total_slots)
+                    - self.revisit_damping * eff_damping
+                )
+                scores = scores.masked_fill(~all_active.view(1, 1, total_slots), float("-inf"))
+
+                if active_pair is not None and pair_idx is not None:
+                    paired_cos = raw_cos.index_select(-1, pair_idx)
+                    idx_arange = torch.arange(total_slots, device=device)
+                    loses_pair = active_pair.view(1, 1, total_slots) & (
+                        (raw_cos < paired_cos) | ((raw_cos == paired_cos) & (idx_arange > pair_idx).view(1, 1, total_slots))
+                    )
+                    scores = scores.masked_fill(loses_pair, float("-inf"))
+
+                # Dual-State Guaranteed Read Quota: reserve top_k_writable slots inside the fixed Top-K budget
+                # so live writable-slot memories are never drowned out as foundation pages scale up.
+                n_active = n_writable_act + n_locked_act
+                k_eff = min(self.top_k, max(1, n_active))
+
+                k_w = min(self.top_k_writable, n_writable_act, max(0, k_eff - 1))
+                k_l = min(k_eff - k_w, n_locked_act)
+                if k_w > 0 and k_l > 0:
+                    scores_locked = scores.masked_fill(~active_locked_mask.view(1, 1, total_slots), float("-inf"))
+                    scores_writable = scores.masked_fill(~active_writable_mask.view(1, 1, total_slots), float("-inf"))
+                    _, top_l = torch.topk(scores_locked, k=k_l, dim=-1)
+                    _, top_w = torch.topk(scores_writable, k=k_w, dim=-1)
+                    top_idx = torch.cat([top_l, top_w], dim=-1)
+                else:
+                    _, top_idx = torch.topk(scores, k=k_eff, dim=-1)
 
         # Decoupled local sigmoid gates (invariant to total page count)
         top_raw = torch.gather(raw_cos, dim=-1, index=top_idx)
@@ -633,6 +759,12 @@ class PagedUnitPool(nn.Module):
         x_flat = x_norm.reshape(n_tok, self.d_model)
         top_idx_flat = top_idx.reshape(n_tok, top_idx.shape[-1])
         gates_flat = norm_gates.reshape(n_tok, top_idx.shape[-1]).to(dtype)
+
+        if self.config.fast_dispatch and slot_overrides is None:
+            dx, dr = self._grouped_dispatch(x_flat, top_idx_flat, gates_flat, ablate_transitions)
+            if update_stats:
+                self._update_balance_and_variance_axes(routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active)
+            return (dx.view(bsz, seq_len, -1), dr.view(bsz, seq_len, -1), next_damping, top_idx, norm_gates)
 
         k_sel = top_idx_flat.shape[-1]
         tok_ids_all = torch.arange(n_tok, device=device).unsqueeze(1).expand(n_tok, k_sel).reshape(-1)
@@ -768,7 +900,8 @@ class PagedUnitPool(nn.Module):
         device = routing_state.device
 
         flat_idx = top_idx.reshape(-1)
-        counts = torch.bincount(flat_idx, minlength=total_slots).float()
+        counts = torch.zeros(total_slots, device=device)
+        counts.scatter_add_(0, flat_idx, torch.ones_like(flat_idx, dtype=torch.float32))
         rates = counts / float(max(1, n_tok))
         target_rate = float(k_eff) / float(max(1, n_active))
 
@@ -787,6 +920,32 @@ class PagedUnitPool(nn.Module):
         proj = (r_perp * d_hit).sum(dim=-1, keepdim=True)
         oja_step = torch.zeros((total_slots, self.d_routing), device=device, dtype=torch.float32)
         oja_step.index_add_(0, flat_idx, proj * r_perp)
+
+        if self.config.fast_dispatch:
+            # One set of elementwise kernels, even when SSE has added many pages.
+            def collect(name):
+                return torch.cat([getattr(page, name) for page in self.pages])
+
+            def publish(name, result):
+                for page, chunk in zip(self.pages, result.split(self.page_size)):
+                    getattr(page, name).copy_(chunk)
+
+            active = collect("active_mask")
+            occupied = active.view(-1, self.page_size).any(1).repeat_interleave(self.page_size)
+            old_usage = collect("usage_ema")
+            usage = torch.where(occupied, old_usage * 0.98 + 0.02 * rates, old_usage)
+            publish("usage_ema", usage)
+            unlock = (1 - collect("lock_factor")).clamp(0, 1)
+            offset = self.balance_lr * unlock * torch.sign(target_rate - usage)
+            bias = collect("balance_bias")
+            publish("balance_bias", torch.where(occupied, (bias + offset.masked_fill(~active, 0)).clamp(-2.5, 2.5), bias))
+            hit = hit_mask & active
+            var = collect("variance_ema")
+            publish("variance_ema", torch.where(hit, 0.95 * var + 0.05 * mean_var, var))
+            axis = all_axes + self.axis_lr * (oja_step / counts.clamp_min(1)[:, None])
+            axis = axis - (axis * all_keys).sum(-1, keepdim=True) * all_keys
+            publish("variance_axis", torch.where(hit[:, None], F.normalize(axis, dim=-1, eps=1e-6), all_axes))
+            return
 
         for page_idx, page in enumerate(self.pages):
             lo = page_idx * self.page_size

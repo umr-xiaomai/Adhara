@@ -136,6 +136,9 @@ class LatentAttnOp(nn.Module):
         self.n_heads = int(config.attn_heads)
         self.head_dim = int(config.attn_head_dim)
         self.rope_theta = float(config.rope_theta)
+        self.window = config.attention_window
+        self.summary = config.summary_block
+        self.decay = config.attention_decay
 
         self.q_proj = nn.Linear(self.d_model, self.d_model, bias=False)
         self.k_up = nn.Linear(self.d_kv_latent, self.d_model, bias=False)
@@ -170,20 +173,16 @@ class LatentAttnOp(nn.Module):
         past_len = t_kv - t_q
 
         # Sparse-query fast path: only compute Q/SDPA/O for tokens that actually routed to this op
-        if token_gate is not None and t_q > 1:
+        if token_gate is not None and t_q > 1 and not self.window and not self.decay:
             active_mask = token_gate > 0
             per_b_counts = active_mask.long().sum(dim=1)
             max_act = int(per_b_counts.max().item())
             if 0 < max_act <= (t_q // 2):
                 device = x_norm.device
-                idx_pad = torch.zeros((bsz, max_act), device=device, dtype=torch.long)
-                valid_q = torch.zeros((bsz, max_act), device=device, dtype=torch.bool)
-                for b in range(bsz):
-                    pos_b = torch.nonzero(active_mask[b], as_tuple=False).squeeze(-1)
-                    n_b = pos_b.shape[0]
-                    if n_b > 0:
-                        idx_pad[b, :n_b] = pos_b
-                        valid_q[b, :n_b] = True
+                positions = torch.arange(t_q, device=device).expand(bsz, -1)
+                chosen = positions.masked_fill(~active_mask, t_q).topk(max_act, largest=False).values
+                valid_q = chosen < t_q
+                idx_pad = chosen.clamp_max(t_q - 1)
 
                 idx_x = idx_pad.unsqueeze(-1).expand(bsz, max_act, self.d_model)
                 idx_p = idx_pad.unsqueeze(-1).expand(bsz, max_act, q_pos_coords.shape[-1])
@@ -228,11 +227,13 @@ class LatentAttnOp(nn.Module):
         k = apply_mrope(self.k_norm(k), kv_pos_coords, theta=self.rope_theta)
 
         has_doc_split = (
-            q_doc_ids is not None
+            not self.window and q_doc_ids is not None
             and kv_doc_ids is not None
             and bool((kv_doc_ids != kv_doc_ids[:, :1]).any())
         )
-        if not has_doc_split and past_len == 0:
+        if self.window:
+            attn_out = self._windowed(q, k, v, q_doc_ids, kv_doc_ids)
+        elif not has_doc_split and past_len == 0 and not self.decay:
             attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         else:
             q_idx = torch.arange(past_len, past_len + t_q, device=x_norm.device).unsqueeze(1)
@@ -244,6 +245,11 @@ class LatentAttnOp(nn.Module):
                 mask = causal & same_doc
             else:
                 mask = causal.expand(bsz, 1, t_q, t_kv)
+            if self.decay:
+                # Head-specific distance priors in addition to the rotary coordinates.
+                slopes = torch.linspace(0., 2.5, self.n_heads, device=q.device)
+                prior = -(q_idx - k_idx).clamp_min(0).float().log1p() * slopes[:, None, None]
+                mask = prior[None].expand(bsz, -1, -1, -1).masked_fill(~mask, -torch.inf)
             attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False)
 
         merged = attn_out.transpose(1, 2).contiguous().view(bsz, t_q, self.d_model)
@@ -255,6 +261,56 @@ class LatentAttnOp(nn.Module):
         else:
             dr = self.transition_proj(dx)
         return dx, dr
+
+
+    def _windowed(self, q, k, v, q_docs, kv_docs):
+        """Batch adjacent query tiles. Pool only complete, older single-document blocks."""
+        b, h, length, d = q.shape
+        total = k.shape[2]
+        device = q.device
+        tile = min(128, self.window, length)
+        groups = (length + tile - 1) // tile
+        pad = groups * tile - length
+        q = F.pad(q, (0, 0, 0, pad)).view(b, h, groups, tile, d).transpose(1, 2)
+        queries = torch.arange(length + pad, device=device).view(groups, tile) + total - length
+        local = queries[:, :1] + torch.arange(1 - self.window, tile, device=device)
+        valid = (local[:, None] >= 0) & (local[:, None] <= queries[..., None])
+        valid &= (local[:, None] > queries[..., None] - self.window)
+        idx = local.clamp(0, total - 1)
+        mask = valid[None].expand(b, -1, -1, -1)
+        doc = None
+        if kv_docs is not None and q_docs is not None:
+            doc = F.pad(q_docs, (0, pad), value=-1).view(b, groups, tile)
+            mask = mask & (doc[..., None] == kv_docs[:, idx][:, :, None])
+        # Reuse overlapping views until the final SDPA packing step. Each
+        # tile starts at the oldest valid key of its first query.
+        prefix = total - length + 1 - self.window
+        def tiles(full):
+            tail = full[:, :, max(prefix, 0):]
+            padded = F.pad(tail, (0, 0, max(0, -prefix), pad))
+            return padded.unfold(2, self.window + tile - 1, tile).permute(0, 2, 1, 4, 3)
+
+        keys, vals = tiles(k), tiles(v)
+        blocks = total // self.summary if self.summary else 0
+        if blocks:
+            n = blocks * self.summary
+            ends = torch.arange(self.summary - 1, n, self.summary, device=device)
+            earlier = ends[None, None, None] <= queries[None, ..., None] - self.window
+            earlier = earlier.expand(b, -1, -1, -1)
+            if doc is not None:
+                starts = ends + 1 - self.summary
+                same = (kv_docs[:, starts] == kv_docs[:, ends])[:, None, None]
+                earlier = earlier & same & (doc[..., None] == kv_docs[:, None, None, ends])
+            mask = torch.cat((mask, earlier), -1)
+
+            def append(local_values, full):
+                pooled = full[:, :, :n].reshape(b, h, blocks, self.summary, d).mean(3)
+                return torch.cat((local_values, pooled[:, None].expand(-1, groups, -1, -1, -1)), 3)
+            keys = append(keys, k)
+            vals = append(vals, v)
+        out = F.scaled_dot_product_attention(q.flatten(0, 1), keys.flatten(0, 1), vals.flatten(0, 1),
+                                             attn_mask=mask.flatten(0, 1)[:, None])
+        return out.view(b, groups, h, tile, d).transpose(1, 2).reshape(b, h, -1, d)[:, :, :length]
 
 
 class DeltaRecurrentOp(nn.Module):
@@ -603,6 +659,41 @@ class SequenceOpPool(nn.Module):
             self.usage_ema = ue.to(device=self.usage_ema.device, dtype=torch.float32)
         return self
 
+    def _attention_group(self, x, z, pos, kv_pos, docs, kv_docs, gates, ablate):
+        """One Q/K/V projection and SDPA call per group for ordinary packed training."""
+        ops = self.attn_ops
+        n, b, t, d = len(ops), *x.shape
+        heads, width, length = ops[0].n_heads, ops[0].head_dim, z.size(1)
+
+        def project(name, inputs):
+            weight = torch.cat([getattr(op, name).weight for op in ops])
+            y = F.linear(inputs, weight)
+            return y.view(b, -1, n, heads, width).permute(0, 2, 3, 1, 4)
+
+        def norm(y, name, coords):
+            weight = torch.stack([getattr(op, name).weight for op in ops])
+            inv = torch.rsqrt(y.float().square().mean(-1, keepdim=True) + self.config.norm_eps)
+            normalized = (y.float() * inv).to(y.dtype) * weight[None, :, None, None].to(y.dtype)
+            return apply_mrope(normalized.flatten(1, 2), coords, theta=ops[0].rope_theta)
+
+        q = norm(project("q_proj", x), "q_norm", pos)
+        k = norm(project("k_up", z), "k_norm", kv_pos)
+        v = project("v_up", z).flatten(1, 2)
+        mask = None
+        if docs is not None and kv_docs is not None:
+            mask = (docs[:, :, None] == kv_docs[:, None]).tril(diagonal=length-t)[:, None]
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None)
+        out = out.reshape(b, n, heads, t, width).permute(1, 0, 3, 2, 4).reshape(n, b*t, d)
+        o = torch.stack([op.o_proj.weight for op in ops])
+        dx = torch.bmm(out, o.transpose(1, 2))
+        dx = dx * gates[..., :n].reshape(-1, n).T.to(dx.dtype).unsqueeze(-1)
+        if ablate:
+            dr = x.new_zeros(b, t, self.d_routing)
+        else:
+            e = torch.stack([op.transition_proj.weight for op in ops])
+            dr = torch.bmm(dx, e.transpose(1, 2)).to(x.dtype).sum(0).view(b, t, -1)
+        return dx.to(x.dtype).sum(0).view(b, t, d), dr
+
     def forward_step(
         self,
         x: torch.Tensor,
@@ -614,6 +705,7 @@ class SequenceOpPool(nn.Module):
         step_cache: dict[str, Any] | None = None,
         ablate_transitions: bool = False,
         update_balance: bool = False,
+        fixed_top_idx: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any], torch.Tensor]:
         bsz, seq_len, _ = x.shape
         x_norm = self.in_norm(x)
@@ -634,12 +726,16 @@ class SequenceOpPool(nn.Module):
 
         keys_unit = F.normalize(self.op_keys.float(), p=2.0, dim=-1, eps=1e-6)
         raw_cos = torch.matmul(routing_state.float(), keys_unit.transpose(0, 1))
-        scores = (
-            raw_cos / self.seq_op_temp
-            + self.balance_bias.view(1, 1, self.n_total)
-            - self.revisit_damping * op_damping.float()
-        )
-        _, top_idx = torch.topk(scores, k=self.top_k, dim=-1)
+        if fixed_top_idx is not None:
+            top_idx = fixed_top_idx
+        else:
+            with torch.no_grad():
+                scores = (
+                    raw_cos / self.seq_op_temp
+                    + self.balance_bias.view(1, 1, self.n_total)
+                    - self.revisit_damping * op_damping.float()
+                )
+                _, top_idx = torch.topk(scores, k=self.top_k, dim=-1)
 
         top_raw = torch.gather(raw_cos, dim=-1, index=top_idx)
         raw_gates = torch.sigmoid(top_raw / self.seq_op_temp)
@@ -656,9 +752,17 @@ class SequenceOpPool(nn.Module):
         dx_total = torch.zeros_like(x)
         dr_total = torch.zeros((bsz, seq_len, self.d_routing), device=x.device, dtype=x.dtype)
 
-        for idx, op in enumerate(self.attn_ops):
+        # BF16 and FP16 SDPA can round differently when changing the query
+        # grouping. A one-ULP change can change discrete choices downstream.
+        grouped = (self.config.fast_dispatch and self.n_attn > 1 and step_cache is None
+                   and (not x.is_cuda or self.top_k == self.n_total)
+                   and not self.config.attention_decay and not self.config.attention_window and x.dtype == z_cur.dtype == torch.float32)
+        if grouped:
+            dx_total, dr_total = self._attention_group(
+                x_norm, z_all, pos_coords, kv_pos, doc_ids, kv_doc, dense_gates, ablate_transitions)
+        for idx, op in enumerate(() if grouped else self.attn_ops):
             gate_c = dense_gates[:, :, idx]
-            if not bool((gate_c > 0).any()):
+            if not self.config.fast_dispatch and not bool((gate_c > 0).any()):
                 continue
             dx_c, dr_c = op(
                 x_norm,
@@ -681,7 +785,7 @@ class SequenceOpPool(nn.Module):
         new_delta_caches: list[dict[str, Any] | None] = []
         for j, op in enumerate(self.delta_ops):
             gate_c = dense_gates[:, :, self.n_attn + j]
-            has_any = bool((gate_c > 0).any())
+            has_any = self.config.fast_dispatch or bool((gate_c > 0).any())
             if not has_any and step_cache is None and prev_delta_caches[j] is None:
                 new_delta_caches.append(None)
                 continue

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import torch
 
-from scripts.bench_paged import digest
+from scripts.bench_paged import artifact_digest, digest
 from scripts.bench_three_arm import _evaluate, _measure, _parquet_rows, _stream
 from scripts.transfer_eval import clean_load
 
@@ -24,6 +24,7 @@ def evaluate(args):
     result = _evaluate(model, val, args.device, args, update_stats=False)
     sample = val[:args.batch_size * args.seq_len].view(-1, args.seq_len).long()
     result.update(seed=args.seed, arm=args.arm, checkpoint=digest(args.checkpoint), pid=os.getpid(),
+                  artifact=artifact_digest(args.checkpoint),
                   tokenizer=hashlib.sha256((args.checkpoint / "tokenizer.json").read_bytes()).hexdigest(),
                   windows=hashlib.sha256(val.numpy().tobytes()).hexdigest(), seq_len=args.seq_len,
                   torch=torch.__version__, device=str(model.tok_emb.weight.device),

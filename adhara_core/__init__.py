@@ -21,6 +21,7 @@ from .updater import OfflineUpdater, UpdateReport
 from .model import AdharaSRG, OnlineSlotWriteHead
 from .sequence_ops import DeltaRecurrentOp, LatentAttnOp, SequenceOpPool
 from .tokenizer import ByteBPETokenizer
+from .streaming import TokenShards
 from .trainer import (
     EpisodicMetaSample,
     ExpansionTrainConfig,
@@ -59,6 +60,7 @@ __all__ = [
     "SRGConfig",
     "SequenceOpPool",
     "UnitPage",
+    "TokenShards",
     "UpdateReport",
     "anatomy_report",
     "cold_subprocess_eval",

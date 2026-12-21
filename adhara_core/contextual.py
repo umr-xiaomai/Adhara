@@ -15,6 +15,18 @@ def unit(x):
     return F.normalize(x.float(), dim=-1, eps=1e-6).to(x.dtype)
 
 
+def pool_content(x, width):
+    """Adaptive averages with a deterministic backward for CUDA training."""
+    if not x.is_cuda or not torch.are_deterministic_algorithms_enabled():
+        return F.adaptive_avg_pool1d(x, width)
+    length = x.shape[-1]
+    if length % width == 0:
+        return x.unflatten(-1, (width, length // width)).mean(-1)
+    # Window boundaries follow floor(i*L/W) and ceil((i+1)*L/W).
+    return torch.stack([x[..., i*length//width:((i+1)*length+width-1)//width].mean(-1)
+                        for i in range(width)], -1)
+
+
 def prefix_pool(scores, features, docs, previous=None):
     """Segmented softmax scan. A summary is (log partition, mean, last document).
 
@@ -64,6 +76,7 @@ class SpanTransition(nn.Module):
         d, r = cfg.d_model, cfg.d_routing
         self.scale = math.sqrt(d)
         self.width = cfg.span_width
+        self.content_dim = cfg.span_dim - cfg.role_rank
         self.gain = cfg.span_interaction
         # Independently learn residual mixing in the dispatch and readout paths.
         self.mix = nn.Parameter(torch.zeros(3)) if cfg.gated_context else None
@@ -114,8 +127,8 @@ class SpanTransition(nn.Module):
         role = unit(self.role(cue + 0.12 * hidden))
         energy = self.energy((cue + hidden) * self.scale)[..., index]
         if dispatch is not None:
-            if source.size(-1) > 128:
-                source = unit(F.adaptive_avg_pool1d(source, 128))
+            if source.size(-1) > self.content_dim:
+                source = unit(pool_content(source, self.content_dim))
             address = unit(torch.cat((source, 0.8 * role), -1))
             if feedback is not None:
                 address = address * feedback.abs().sum((-1, -2)).gt(0).unsqueeze(-1)

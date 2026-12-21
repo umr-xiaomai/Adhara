@@ -30,6 +30,14 @@ def digest(folder):
     return hashlib.sha256((folder / "model.pt").read_bytes()).hexdigest()
 
 
+def artifact_digest(folder):
+    """Bind the effective configuration and vocabulary to the stored tensors."""
+    h = hashlib.sha256()
+    for name in ("config.json", "tokenizer.json", "model.pt"):
+        h.update(hashlib.sha256((folder / name).read_bytes()).digest())
+    return h.hexdigest()
+
+
 def calibration(model, tok, train, held):
     queries = [q for f in train for q, _ in f.premises()]
     prompts = [tok.encode_chat_turn(q) for q in queries]
@@ -76,7 +84,7 @@ def diagnose(folder, output, seed):
         print(seed, k, result[k]["inference"]["hits"], min(g["matched"] for g in result[k]["geometry"]))
 
 
-def evaluate(folder, results, seed, device, budget=50, tracks="AB", *, identity=False):
+def evaluate(folder, results, seed, device, budget=50, tracks="AB", *, identity=False, calibrate=False):
     train, held = families(seed, budget)
     alt = [ImplicitLink(**vars(f)) for f in held]
     questions = list(dict.fromkeys(q for f in held + alt for q in f.questions().values()))
@@ -91,13 +99,13 @@ def evaluate(folder, results, seed, device, budget=50, tracks="AB", *, identity=
         model, tok = AdharaSRG.load_checkpoint(base, device=device)
         if not model.config.span_top_k or not model.online_write_trained:
             raise ValueError("expected a joint paged checkpoint")
-        blocks = None if identity else calibration(model.eval(), tok, train, held)
+        blocks = calibration(model.eval(), tok, train, held) if calibrate else None
         updater = OfflineUpdater(span_precision=blocks)
         raw = cold(base, True)
         before = raw["replies"]
-        data = dict(seed=seed, protocol="paged_v4", checkpoint=digest(base),
-                    calibration=dict(training_queries=0 if identity else 2*len(train), held_out=0,
-                                     shape=[] if identity else list(blocks.shape)),
+        data = dict(seed=seed, protocol="paged_v4", checkpoint=digest(base), artifact=artifact_digest(base),
+                    calibration=dict(training_queries=0 if blocks is None else 2*len(train), held_out=0,
+                                     shape=[] if blocks is None else list(blocks.shape)),
                     before=summary(raw, held, alt, {}, before, None))
         (results / "before.json").write_text(json.dumps(data, allow_nan=False))
         for track in tracks:
@@ -131,8 +139,8 @@ def evaluate(folder, results, seed, device, budget=50, tracks="AB", *, identity=
                     if n in (1, 3, 5, 25, budget):
                         print(seed, track, label, n, [row[k]["edited_inference"]["hits"]
                               for k in ("explicit", "implicit")], round(time.monotonic()-start, 1), flush=True)
-                payload = dict(seed=seed, track=track, stream=label, checkpoint=data["checkpoint"],
-                               rounds=history, duration=time.monotonic()-start)
+                payload = dict(seed=seed, track=track, stream=label, checkpoint=data["checkpoint"], artifact=data["artifact"],
+                               rounds=history, precision="local" if calibrate else "identity", duration=time.monotonic()-start)
                 if identity:
                     payload.update(attempts=attempts, precision="identity", cold_rounds=[1, budget])
                 (results / f"{track}_{label}.json").write_text(json.dumps(payload, allow_nan=False))
@@ -146,10 +154,13 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--edits", type=int, default=50)
     parser.add_argument("--tracks", choices=("A", "B", "AB"), default="AB")
-    parser.add_argument("--identity", action="store_true", help="Ablate calibration, cold score at 1 and N")
+    choices = parser.add_mutually_exclusive_group()
+    choices.add_argument("--calibrate", action="store_true", help="Reproduce the local inverse-moment comparison")
+    choices.add_argument("--identity", action="store_true", help="Ablate calibration, cold score at 1 and N")
     parser.add_argument("--diagnose", action="store_true", help="Cold-read one model directory without updating")
     args = parser.parse_args()
     if args.diagnose:
         diagnose(args.folder, args.results, args.seed)
     else:
-        evaluate(args.folder, args.results, args.seed, args.device, args.edits, args.tracks, identity=args.identity)
+        evaluate(args.folder, args.results, args.seed, args.device, args.edits, args.tracks, identity=args.identity,
+                 calibrate=args.calibrate)

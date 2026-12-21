@@ -39,9 +39,13 @@ def rehearse(args):
         else:
             common.append(weight)
     opt = torch.optim.AdamW([dict(params=common, lr=0.00085), dict(params=gates, lr=0.01)], weight_decay=0.01)
+    if args.anneal:
+        opt.param_groups[0]["lr"] = 0.0018
     log = []
     for step in range(args.steps):
-        if step == args.steps * 2 // 3:
+        if args.anneal:
+            opt.param_groups[0]["lr"] = 0.00015 + 0.00165 * (1.0 - step / args.steps)
+        elif step == args.steps * 2 // 3:
             for group in opt.param_groups:
                 group["lr"] *= 0.4
         opt.zero_grad(set_to_none=True)
@@ -50,7 +54,14 @@ def rehearse(args):
         lm.backward()
         x, y = pack(tok, shuffle.sample(samples, 48), args.device)
         ce = model(x, targets=y, update_stats=False)["ce_loss"]
-        (0.4 * ce).backward()
+        if args.isolate_lexicon:
+            if paged:
+                (ce * 0.1).backward(inputs=list(model.contextual.parameters()))
+        elif args.decouple:
+            (ce * 0.1).backward(inputs=[p for n, p in model.named_parameters()
+                                      if n.startswith(("contextual.", "tok_emb."))])
+        else:
+            (ce * (0.1 if args.anneal else 0.4)).backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
         opt.step()
         if paged and ((step + 1) % 32 == 0 or step + 1 == args.steps):
@@ -65,7 +76,8 @@ def rehearse(args):
     clear_slots(model)
     model.save_checkpoint(args.destination, tok)
     arm = "paged" if paged else ("backbone" if model.config.unit_rank == 8 else "static")
-    meta = dict(seed=args.seed, arm=arm, losses=log, training_tokens=1024 * args.steps)
+    meta = dict(seed=args.seed, arm=arm, decouple=args.decouple, isolate_lexicon=args.isolate_lexicon,
+                anneal=args.anneal, train_rows=args.train_rows, losses=log, training_tokens=1024 * args.steps)
     args.output.write_text(json.dumps(meta, allow_nan=False))
 
 
@@ -79,4 +91,9 @@ if __name__ == "__main__":
     parser.add_argument("--train-parquet", type=Path, default=Path("work/wiki/train-00000-of-00002.parquet"))
     parser.add_argument("--train-rows", type=int, default=3000)
     parser.add_argument("--steps", type=int, default=192)
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--decouple", action="store_true")
+    options.add_argument("--isolate-lexicon", action="store_true",
+                         help="Only the contextual branch receives the rehearsal auxiliary gradient")
+    parser.add_argument("--anneal", action="store_true")
     rehearse(parser.parse_args())

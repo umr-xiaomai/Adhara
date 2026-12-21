@@ -689,7 +689,7 @@ Omit `--gated-context` to test full coupling. For plain context, also omit `--sp
 
 ### Scaling constraints
 
-The training entry point still uses one device. The dense transition costs $L r d^2$ parameters. The optional offline inverse second moment costs $(rd)^2$ elements. With $d=2560$, $L=5$ and $r=16$ these add 524,288,000 parameters and 6.25 GiB of FP32 optimizer-side metric storage before factorization workspace. Full update snapshots, causal pooling, per-position forecasts and inter-rank synchronization of selected rows and growth decisions need independent memory and throughput tests. No distributed throughput or multi-GPU correctness claim follows from these runs.
+The Sprint 3 training entry point used one device. Section 11 covers distributed pretraining. The dense transition costs $L r d^2$ parameters. The optional offline inverse second moment costs $(rd)^2$ elements. With $d=2560$, $L=5$ and $r=16$ these add 524,288,000 parameters and 6.25 GiB of FP32 optimizer-side metric storage before factorization workspace. Full update snapshots, causal pooling, per-position forecasts and inter-rank synchronization of selected rows and growth decisions need independent memory and throughput tests. No distributed throughput or multi-GPU correctness claim follows from these runs.
 
 ## 10. Paged phrase transitions
 
@@ -848,7 +848,7 @@ With feedback cut at round 50, direct answers over the complete 72-link set rema
 
 ### Reproducing the joint experiment
 
-Run at the repository root with the WikiText-103 training and validation Parquet files in `work/wiki`. Each command starts its own process. The language controls apply to seeds 42–44. The original developer experiments under `phase2` are kept separately from the final checkpoints.
+The following commands select the historical writer curriculum and inverse moments. For bitwise historical comparisons use revision `9bab05b`, as later code changes the index and publication checks. Run at the repository root with the WikiText-103 training and validation Parquet files in `work/wiki`. Each command starts its own process. The language controls apply to seeds 42–44. The original developer experiments under `phase2` are kept separately from the final checkpoints.
 
 ~~~bash
 set -e
@@ -867,9 +867,9 @@ for i in 42 43 44 45 46 47; do
     model=work/$phase/$i
     out=$d
     if test "$phase" = final; then out=$d/final; fi
-    python -B -m scripts.bench_dialogue "$model" "$out/writer.json" --seed "$i" --fit
-    python -B -m scripts.bench_dialogue "$model" "$out/dialogue.json" --seed "$i"
-    python -B -m scripts.bench_paged "$model" "$out" --seed "$i"
+    python -B -m scripts.bench_dialogue "$model" "$out/writer.json" --seed "$i" --fit --legacy-curriculum
+    python -B -m scripts.bench_dialogue "$model" "$out/dialogue.json" --seed "$i" --calibrate
+    python -B -m scripts.bench_paged "$model" "$out" --seed "$i" --calibrate
     if test "$i" -le 44; then
       python -B -m scripts.bench_joint_eval "$model/joint" "$out/wiki_paged.json" --arm paged --seed "$i"
       python -B -m scripts.bench_joint_ablation "$model/joint" "$d/ablation_$phase.json" --seed "$i"
@@ -894,3 +894,245 @@ python -B -m pytest -q -p no:cacheprovider tests
 ~~~
 
 Both final server runs passed 93 tests (144.28 s and 141.12 s), each with one Starlette TestClient deprecation warning. The suite includes CPU-specific tests and a device-selected long-prefix and reload check.
+
+## 11. Sprint 5 experiments
+
+### Paired language and transfer evaluation
+
+For each seed the joint model starts every evaluation with one identical portable checkpoint. `scripts.summarize_joint` hashes the actual model file and tokenizer, checks the recorded seed, validation token count and complete token-stream digest, checks cold reader IDs, then scores every requested correction including rejected publications. `--control-models` verifies the static files too. Each dialogue test starts from a clean instance with recurrent session carry disabled. Immediate and autonomous trials withhold the answer from the service. Confirmed trials supply it through the feedback interface. The edit test uses an explicit corrected premise. Its 50 updates run in order without a probe set. Fresh CPU processes score the first and fiftieth checkpoints. The hash identifies the common starting weights. Each published edit creates new weights.
+
+The earlier matched-activation comparison allocated rank 16 and FFN width 264 to the static model, versus rank 8 and width 64 to the paged arm. With 64 units of rank 8, 144-dimensional span directions alone cost 73,728 logical parameters. Moving to 80-dimensional keys saves 32,768 and permits a wider shared FFN of 152. The alternative with two ordinary unit seats uses width 186. When enabled, three scalar gates at initialization have exactly zero contribution to routing fusion, feedback and readout. A regression test compares logits with the identical backbone after removing the branch. This checks local neutrality at initialization. The paired arms have different capacity allocations.
+
+The paired course uses a 30,000-row training limit. Both arms see the same 350 + 192 language batches of 8 × 128 tokens per seed. The first stage uses AdamW with second-moment decay 0.95 and group learning rates of 0.0035 for embeddings and 0.0045 for other backbone parameters. The lexical variant raises the embedding and shared FFN rates to 0.006. After 35 warm-up steps only shared embeddings and address modules receive the auxiliary gradient. Rehearsal anneals the backbone rate from 0.0018 toward 0.00015. Temporary support episodes, path marginalization and writer training use training families. Held-out atomic premises supply the initial facts being tested. The held-out compositions never supply targets and no held-out question contributes to calibration. Paged training has extra address and writer fitting work. The comparable budgets here are language tokens and measured activation.
+
+On the decoupled model removing only phrase logits raised PPL from 41.0431 to 41.1807, 41.6901 to 41.7383, and 40.5628 to 40.7073. Zeroing span emissions throughout gave 41.2435, 41.8274 and 40.7357. Mean sigmoid read gates were 0.0234, 0.0195 and 0.0287. These interventions rule out readout interference as a sufficient explanation for the remaining gap on these weights. The capacity and optimization changes interact. An individual causal percentage for each factor is undetermined.
+
+The validation split contains 503,315, 503,429 and 503,454 scored next tokens for seeds 42–44 after tokenization and masking. Within each seed, the paired arms use identical validation windows. Activation is the mean over the first 4,096 positions, including all routing keys. The primary three-seed comparison uses the `generalized` writer curriculum on the decoupled model. `paired` raises the embedding and shared FFN rates in both arms. `isolated` also stops rehearsal auxiliary gradients at the lexical interface. The latter two experiments use the same initial lexical training runs. The three main joint comparisons in the next table and the skill trials use the test host’s CPU. The earlier annealing trial and the distance-bias trial include CUDA evaluations. These are exploratory comparisons on the same validation split.
+
+Each row starts all three tests with the stated `model.pt` SHA-256 prefix. The activation pair is static / paged. The three dialogue counts give immediate / autonomous cold / confirmed cold successes out of 12. The last two edit counts give explicit / implicit inference out of 50. All edits use Track A and the identity metric. The first runs verified the tensor file across protocols and matched tokenizers across language arms. New reports also check a composite digest of configuration, vocabulary and tensors across all three protocols, starting with `isolated`.
+
+| Run | Seed | Static PPL | Paged PPL | Change | Active | Change | Dialogue | Edits | SHA-256 prefix |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| generalized | 42 | 39.3815 | 41.0508 | +4.24% | 493129 / 491387 | -0.35% | 11 / 11 / 12 | 50 / 50 | `8841d30cb2cf` |
+| generalized | 43 | 39.9873 | 41.6917 | +4.26% | 492894 / 492278 | -0.12% | 12 / 12 / 12 | 41 / 41 | `bc69c41ff783` |
+| generalized | 44 | 39.6397 | 40.5688 | +2.34% | 494353 / 491612 | -0.55% | 10 / 10 / 12 | 47 / 49 | `6250c32d36fe` |
+| paired | 42 | 38.6118 | 39.1958 | +1.51% | 494990 / 492498 | -0.50% | 8 / 7 / 8 | 42 / 42 | `a43a10d7ecea` |
+| paired | 43 | 40.9209 | 41.0024 | +0.20% | 490919 / 492106 | +0.24% | 10 / 10 / 10 | 42 / 42 | `cf4653a495c3` |
+| paired | 44 | 39.4533 | 40.6949 | +3.15% | 494366 / 492711 | -0.33% | 9 / 9 / 12 | 50 / 47 | `b543de1ae893` |
+| isolated | 42 | 38.4221 | 39.8276 | +3.66% | 495008 / 494223 | -0.16% | 9 / 8 / 6 | 35 / 35 | `affc3f102702` |
+| isolated | 43 | 40.7893 | 42.2708 | +3.63% | 490552 / 493244 | +0.55% | 9 / 9 / 9 | 42 / 41 | `807c9c2b7d91` |
+| isolated | 44 | 39.3237 | 41.1799 | +4.72% | 494218 / 492942 | -0.26% | 9 / 9 / 10 | 49 / 47 | `f3a527d7b721` |
+
+Mean change is the ratio of the two three-seed PPL means minus one. The worst column is the largest individual change. No tested configuration passed the joint gate. The target is mean change ≤ 0%, worst ≤ +1%, absolute activation gap ≤ 2%, immediate ≥ 85%, autonomous ≥ 80% and both inference scores ≥ 97%.
+
+| Run | Mean | Worst | Immediate /36 | Autonomous /36 | Explicit /150 | Implicit /150 |
+|---|---:|---:|---:|---:|---:|---:|
+| anneal | +5.54% | +5.80% | 27 | 25 | 145 | 145 |
+| refit | +5.54% | +5.80% | 29 | 27 | 145 | 145 |
+| final | +5.55% | +5.81% | 31 | 31 | 144 | 144 |
+| decoupled | +3.60% | +4.26% | 28 | 28 | 142 | 142 |
+| sequential | +13.59% | +17.28% | 30 | 28 | 141 | 143 |
+| shift | +12.97% | +15.03% | 28 | 26 | 141 | 142 |
+| decay | +18.50% | +24.70% | 26 | 19 | 98 | 96 |
+| lexical | +1.58% | +2.66% | 27 | 26 | 134 | 131 |
+| paired | +1.60% | +3.15% | 27 | 26 | 134 | 131 |
+| generalized | +3.62% | +4.26% | 33 | 33 | 138 | 140 |
+| competitive | +3.72% | +4.31% | 33 | 33 | 140 | 143 |
+| isolated | +4.00% | +4.72% | 27 | 26 | 126 | 123 |
+
+`anneal`, `refit` and `final` denote earlier rehearsal and writer trials. `sequential` feeds the sequence update into the shared FFN, `shift` adds a causal feature shift, and `decay` adds attention distance bias. The latter combination collapsed on seed 44 to 2/50 explicit and 1/50 implicit. `lexical` uses the ordinary decoupled control. `paired` reuses exactly the same paged weights with the rate-matched control. `competitive` reuses the `generalized` tensors with `competitive_read` enabled, downweighting residual logits by normalized forecast energy. The small transfer gain came at higher PPL. All four changes remain optional.
+
+For `generalized`, the pre-edit direct / explicit totals were 72/72 and 71/72, 66/72 and 62/72, then 69/72 and 68/72. All 150 updates were accepted. The explicit suite retained 394/394 previously correct controls, with two old responses in 450 direct, explicit and rephrased probes. Cutting either feedback or transitions reduced the 138 correct edited explicit inferences to zero. The seed 43 deficit was visible before any edit. Address refinement alone failed to resolve it. The model still combines a narrow episodic training distribution with an imperfect ability to generate phrases.
+
+### Index and edit stress tests
+
+Large pools cache normalized directions quantized to symmetric INT8 with a per-direction scale. Key or mask changes invalidate the cache. The implementation scans the full compact index in chunks, then reranks candidate units with their original floating-point directions. With one search band and rank 16 it reranks eight units and reads the selected four. The audit counts all scanned keys. The floating-point candidate cap bounds reranking, while the compact scan remains linear in capacity.
+
+One page, 144 coordinates per direction, 96 queries of each kind per seed, 20 timed repeats after warm-up. The exact reference uses normalized keys prepared in advance. INT8 times include conversion for matrix multiplication and reranking. All twelve seed × scale × query groups hit **96/96 Top-1 and 384/384 Top-4**. At both scales the full-precision GPU reference was faster.
+
+| Units | Seed | Novel exact ms | Novel indexed ms |
+|---:|---:|---:|---:|
+| 1,024 | 42 | 0.563 | 3.215 |
+| 1,024 | 43 | 0.510 | 3.192 |
+| 1,024 | 44 | 0.507 | 3.187 |
+| 10,240 | 42 | 0.847 | 3.870 |
+| 10,240 | 43 | 0.846 | 3.594 |
+| 10,240 | 44 | 0.846 | 3.920 |
+
+The collision test starts from Sprint 4 final joint weights and merges the closest directions and their values until 432 occupied coordinates fit in 36 or 50 units of rank 8. This damages the starting representation. The initial column reports correct explicit inferences out of 72 after merging. Both arms begin with that same compressed model. Only 288 training-family premises calibrate the local inverse moments. There are four successive versions for each of 50 edited relations, with cold reads after updates 1, 50, 100, 150 and 200. Each result cell gives explicit and implicit hits out of 50, retained previously correct controls, and old answers across direct, explicit and rephrased prompts.
+
+| Seats | Seed | Initial | Local inverse | Identity |
+|---:|---:|---:|---|---|
+| 36 | 42 | 18 | 25 / 24 · 37/47 · 3/150 | 23 / 23 · 42/47 · 6/150 |
+| 36 | 43 | 13 | 18 / 18 · 48/49 · 5/150 | 19 / 19 · 48/49 · 5/150 |
+| 36 | 44 | 13 | 18 / 17 · 41/43 · 6/150 | 17 / 17 · 42/43 · 6/150 |
+| 50 | 42 | 51 | 39 / 40 · 103/110 · 2/150 | 37 / 39 · 110/110 · 5/150 |
+| 50 | 43 | 50 | 39 / 40 · 114/119 · 2/150 | 39 / 40 · 117/119 · 2/150 |
+| 50 | 44 | 44 | 35 / 34 · 98/98 · 1/150 | 35 / 34 · 98/98 · 1/150 |
+
+At 36 seats the local inverse gains two explicit answers and loses six controls in aggregate. At 50 seats it gains two explicit answers and loses ten controls. The default editor needs no calibration. The inverse remains an explicit ablation via `--calibrate`. Merged directions can encode conflicting values, which neither preconditioner can fully separate.
+
+### Writer and autonomous publication
+
+The negative curriculum includes greetings containing a name, questions and quoted claims. The optional boundary loss learns a mapping between whitespace-prefixed fragments and standalone fragments from the tokenizer. Copy supervision marginalizes over matching positions in the teaching input. The context variation loss substitutes randomly drawn lexical embeddings in a training context and compares a proposal against distinct training addresses. Inference uses only learned weights.
+
+Before consolidation, the updater predicts continuations from each proposal and its nearest locked anchor, including the autoregressive residual from an empty turn. On the candidate copy it clears writable slots, applies the local update, checks reconstruction, then requires identical greedy continuations through EOS or the configured width. A mismatch restores the original weights and buffers. This is a finite probe of publication fidelity. It cannot certify factual truth or guarantee equivalence on every natural-language question.
+
+For the six-seed writer ablation only, the Sprint 4 language and transition weights were held fixed. Each seed has 12 independently loaded trials per category. A correction counts only when the direct, explicit and implicit answers all match. Each trial also checks four same-person unrelated answers against their pre-write outputs.
+
+| Seed | Correction writes | Statement writes | Immediate | Autonomous cold | Confirmed cold | Hypothetical writes | Chat writes |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 42 | 12 | 12 | 11 | 11 | 11 | 0 | 0 |
+| 43 | 12 | 12 | 12 | 12 | 12 | 0 | 0 |
+| 44 | 12 | 12 | 10 | 10 | 12 | 0 | 0 |
+| 45 | 12 | 9 | 11 | 11 | 12 | 0 | 0 |
+| 46 | 12 | 12 | 11 | 11 | 12 | 0 | 0 |
+| 47 | 12 | 11 | 12 | 12 | 12 | 0 | 0 |
+| Total / 72 | 72 | 68 | 67 | 67 | 71 | 0 | 0 |
+
+The old greeting failure contained a name but no asserted fact. Named non-assertions were underrepresented in the old training set. On the identical held-out greeting, the seed 47 gate fell from 0.735110 to 0.000311 with the revised course at the same 0.65 threshold. More negative examples alone eliminated the observed false writes but gave only 52/72 immediate and 50/72 autonomous successes. Fixed-suffix augmentation scored 53 and 50. Boundary alignment at 900 steps scored 64 and 62, including two correct immediate replies that failed after publication. Context variation at 1,100 steps scored 67 and 67 with zero such losses, zero whitespace-only errors and zero changed controls in 288 probes per path. The five remaining errors were present before consolidation. One lost the last symbol, two replaced the first word with a different word and two altered a name. The last course had no continuation mismatches. Other courses triggered real rollbacks. This ablation changes both the training loss and the step count.
+
+### Learning new rules
+
+The skill benchmark builds the byte vocabulary solely on the 30 training programs. It trains a two-step width-64 model for 500 updates. Each experience then provides eight demonstrations of a new program and 12 offline full-model AdamW updates. An evaluation branch copies the same trajectory, uses only its first N demonstrations and starts a fresh optimizer. The cold process receives the checkpoint and test prompts. It never receives the demonstrations. Each blind branch is discarded before the next one. This measures supervised adaptation of the full model, independently of slot publication.
+
+Permutation cycle types separate training, experience and blind rules. The two fixed blind permutations are paired across experience counts. The conditional benchmark separates conditional extrema, single-comparison selection and selection by agreement of two comparisons. At every milestone it draws a fresh pair of blind programs. Rule names, functions and digit inputs are disjoint across the three splits. The conditional task changes test difficulty across milestones. The small number of programs limits inference about a trend.
+
+Each blind cell counts exact answers on 2 programs × 32 new inputs × 3 seeds, out of 192. Fit uses the same eight demonstrations per program, out of 48. Early tests 32 new inputs of the first experience per seed, out of 96.
+
+| Task | Prior programs | 0 | 1 | 2 | 4 | 8 | Fit at 8 | Early |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Five digits | 0 | 2 | 1 | 0 | 4 | 4 | 43 | — |
+| Five digits | 10 | 0 | 0 | 0 | 0 | 1 | 45 | 0 |
+| Five digits | 25 | 0 | 0 | 1 | 0 | 1 | 42 | 0 |
+| Five digits | 50 | 0 | 0 | 2 | 3 | 1 | 48 | 2 |
+| Single position | 0 | 45 | 44 | 40 | 42 | 40 | 47 | — |
+| Single position | 10 | 39 | 34 | 28 | 28 | 28 | 48 | 15 |
+| Single position | 25 | 33 | 29 | 29 | 28 | 35 | 48 | 17 |
+| Single position | 50 | 43 | 44 | 34 | 38 | 36 | 48 | 27 |
+| Conditional | 0 | 14 | 26 | 23 | 23 | 27 | 10 | — |
+| Conditional | 10 | 18 | 18 | 13 | 16 | 19 | 13 | 15 |
+| Conditional | 25 | 21 | 26 | 23 | 23 | 26 | 29 | 14 |
+| Conditional | 50 | 16 | 20 | 21 | 16 | 18 | 39 | 17 |
+| Conditional, paged | 0 | 17 | 26 | 26 | 28 | 30 | 16 | — |
+| Conditional, paged | 10 | 14 | 25 | 20 | 20 | 24 | 18 | 20 |
+| Conditional, paged | 25 | 16 | 24 | 25 | 27 | 26 | 28 | 14 |
+| Conditional, paged | 50 | 26 | 21 | 22 | 17 | 26 | 31 | 7 |
+
+The five-digit model got just 0, 1 and 0 of 30 new inputs on its own training programs. It memorized demonstrations but failed to master the original task. In the paged conditional arm, fit rose from 16 to 31 of 48. The eight-example advantage over zero examples on unseen inputs shrank from 13 to 0 of 192. The first experience itself reached 10/96 on new inputs and 8/24 on its demonstrations. After 50 programs those scores were 7/96 and 2/24. Learning to fit examples became easier. Positive transfer to new inputs remains unproven.
+
+### Training state and dispatch
+
+`torchrun` partitions the packed token stream by rank. A global batch advances each cursor by the same amount, including across file boundaries. Per-rank random sampling is also available for smaller in-memory corpora. DDP delays gradient reduction until the final microbatch. Sequence and unit usage, balance biases and variance statistics are averaged after every microbatch. Each growth event rebuilds DDP and optimizer groups, preserves surviving moments and broadcasts the expanded or frozen model from rank zero.
+
+The pretraining state has a separate atomic file from the portable checkpoint. It stores AdamW, scaler, scheduler position, model and frozen-page metadata, rank-specific RNGs, probe batches, losses, events and a data cursor. The reader rejects incompatible settings, vocabulary, world size or input hashes. Reproducible GPU restarts require `--deterministic` on both launches. The CUDA fallback for deterministic adaptive pooling uses the same integer window boundaries. Meta-training is a separate single-process stage.
+
+Two Parquet sources produced 39 small shards for a seven-step restart test, with two expansions and two INT8 freezes. For each of single-GPU BF16 and two-rank CPU Gloo, the four-step interruption followed by three steps exactly matched the seven uninterrupted losses and all 179 state tensors on the paged test model. The two-rank CPU run processed 1,344 tokens at 107.2 tokens/s including startup in the timed trainer. The host had one GPU, so NCCL throughput and multi-GPU memory remain unmeasured.
+
+The optional dispatch path sorts unit assignments once, buckets per-page occupancy, runs batched products with compact autocast inputs, vectorizes statistics and reduces selected span rows with weighted embedding bags. This still has host synchronization for bucket sizes and per-page loops. A grouped attention variant is restricted to compatible FP32 cases because grouped mixed precision changed discrete routing. `--balance-key-budget` charges each newly allocated page for its additional keys, reducing the nominal number of seats per step. With rank 12, 8 steps, 512 units per page and 80-dimensional keys it moves from 158 seats on three pages to 130 on eleven. Repeated selections, inactive seats and randomized depths can change measured activation.
+
+The optional windowed attention uses causal tiles with earlier complete blocks summarized by mean keys and values. Blocks straddling a document boundary are excluded. The summary count grows with sequence length. At fixed block size the summary work is still quadratic at very long lengths. Timings below cover one FP16 attention operator, batch one, two documents, five timed forwards, including its inputs and parameters in peak allocations. The variant uses a window of 128 and block length 128.
+
+| Length | Seed | Dense ms | Window + summaries ms | Dense MiB | Window + summaries MiB |
+|---:|---:|---:|---:|---:|---:|
+| 4096 | 42 | 2.376 | 2.864 | 118.9 | 65.5 |
+| 4096 | 43 | 2.236 | 2.995 | 118.1 | 64.9 |
+| 4096 | 44 | 2.136 | 2.641 | 118.9 | 66.2 |
+| 8192 | 42 | 6.468 | 3.542 | 379.5 | 118.3 |
+| 8192 | 43 | 5.788 | 3.020 | 378.7 | 116.8 |
+| 8192 | 44 | 5.761 | 2.613 | 379.5 | 117.7 |
+
+All three 4,096-token runs saved memory and took longer. All three 8,192-token runs saved memory and time. The model preset still defaults to 2,048 tokens. End-to-end long-context training and quality need separate measurements.
+
+### Throughput and pretraining envelope
+
+RTX 3080 Ti, PyTorch 2.13.0+cu132, 32,768 learned BPE entries, BF16 autocast, fused AdamW, activation checkpointing with segment length one. Timing includes sampling, forward, backward, statistics, clipping and optimizer steps. One warm-up update precedes five timed updates for the backbone endpoints and three for the other configurations. The independent CUDA reader scores four validation batches after training. The PPL values below diagnose very short runs. They use a different model, vocabulary and token budget from the joint experiments.
+
+| Model | Pages | Steps × K | Batch × length | Allocated M | Active M | tok/s for 42 / 43 / 44 | Peak GiB for 42 / 43 / 44 | Cold PPL for 42 / 43 / 44 |
+|---|---:|---|---|---:|---:|---|---|---|
+| Backbone | 3 | 8 × 64 | 48 × 128 | 102.585 | 49.908 | 3345.3 / 3213.1 / 3361.9 | 6.508 / 6.393 / 6.455 | 3741.60 / 3311.03 / 3536.98 |
+| Backbone | 3 | 16 × 32 | 48 × 128 | 102.585 | 49.908 | 1669.9 / 1617.4 / 1689.1 | 5.794 / 5.791 / 5.793 | 3477.11 / 3112.80 / 3471.50 |
+| Backbone | 11 | 8 × 64 | 24 × 128 | 312.562 | 50.170 | 935.1 / 989.3 / 940.0 | 7.976 / 7.966 / 7.986 | 4416.37 / 4068.31 / 4354.31 |
+| Paged phrases | 3 | 8 × 158 | 24 × 128 | 104.201 | 50.020 | 1552.1 / 1673.1 / 1612.3 | 6.704 / 6.623 / 6.621 | 6692.00 / 5860.94 / 6300.65 |
+| Paged phrases | 11 | 8 × 130 | 10 × 128 | 312.867 | 49.919 | 377.4 / 425.4 / 435.4 | 7.273 / 7.269 / 7.285 | 7127.28 / 6095.26 / 6785.43 |
+
+Logical activation counts use the first sampled sequence at initialization and include all scanned keys. A strong revisit penalty spreads work across the available seats. The 8-step backbone averaged 3,307 tokens/s, 5.70× the historical approximate 580, with a different batch and routing schedule. Its mean diagnostic PPL of 3,530 exceeded the 16-step mean of 3,354. The full paged configuration averaged 1,612 and 413 tokens/s at the endpoints. Eleven pages were initialized as fully occupied for this test. Growth, periodic saves and communication add costs during a real run.
+
+The paired dispatch comparison below keeps batch 8, length 512, depth, seat count, optimizer, data and checkpointing fixed. Each cell gives eager → grouped. Ratios compare mean throughput within one depth.
+
+| Seed | 8 steps tok/s | 8 steps GiB | 16 steps tok/s | 16 steps GiB |
+|---:|---:|---:|---:|---:|
+| 42 | 1655.2 → 2173.8 | 8.005 → 4.307 | 891.2 → 1041.2 | 6.847 → 4.252 |
+| 43 | 1720.3 → 2070.8 | 8.431 → 4.306 | 1001.5 → 1035.6 | 6.820 → 4.252 |
+| 44 | 1682.0 → 2106.6 | 8.165 → 4.319 | 957.0 → 1082.9 | 6.703 → 4.255 |
+
+The isolated gains were 1.26× and 1.11×. The maximum initial FP32 logit gap for this paired test was 0.000905. At batch 48 and length 128 an unforced FP32 run on seed 43 at depth 16 differed by 0.007416, also observed between two eager runs. The reproducible probe enabled deterministic algorithms and the CUDA workspace setting for both implementations. At the two depths and three seeds its maximum FP32 gap was 0.00000286 and BF16 gap was zero. These are first-sequence forward checks. The non-deterministic path cannot promise a uniform 0.001 bound.
+
+#### Eight-device planning assumptions
+
+The estimate uses the complete paged model. At the observed three- and eleven-page endpoints, mean rates were 1,612.49 and 412.75 tokens/s. Assume equal token counts per page count, with seconds per token interpolated linearly. This gives 657.26 tokens/s per reference device. For a measured single-card speed ratio `s` and DDP efficiency `e`, divide tokens by `8 × 657.26 × s × e × 86400` to obtain days. The table uses an explicit reference case of `s = 1` and `e = 0.75`. There is no measured speed ratio for either proposed rental configuration. The second case assumes 1.5× single-card throughput at the same efficiency.
+
+| Requested setup | Reference 3.3B / 10B days | At 1.5× 3.3B / 10B days | Estimated spare GiB per card |
+|---|---|---|---:|
+| 8 × RTX 5080, assumed 16 GiB each | 9.69 / 29.35 | 6.46 / 19.57 | 5.55 |
+| 8 × RTX 4090, requested 48 GiB each | 9.69 / 29.35 | 6.46 / 19.57 | 37.55 |
+
+The memory estimate subtracts 7.285 GiB measured peak, a 1.166 GiB allowance for one full FP32 gradient bucket set, and an assumed 2 GiB runtime reserve. It assumes the measured per-rank batches of 24 and 10 at length 128. Different sequence lengths, fragmentation, data stalls, collective workspaces, checkpoint overhead and the actual growth schedule can change these figures. A timed multi-GPU pilot on the chosen host is still needed before committing to a budget.
+
+### Reproducing Sprint 5
+
+The joint and skill trials below run on CPU. Speed, precision and direction benchmarks run on CUDA. Use training and validation Parquet splits under `work/wiki` as in section 10. Run commands from the repository root. Start a new output directory for each variant. `--enforce` makes the summary exit with an error if any threshold fails.
+
+~~~bash
+set -e
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+for i in 42 43 44; do
+  d=work/models/$i
+  r=work/evaluation/$i
+  mkdir -p "$d" "$r"
+  for arm in static paged; do
+    python -B scripts/bench_three_arm.py --joint-paged --balanced --decouple \
+      --arm "$arm" --seed "$i" --device cpu --train-rows 30000 --out-dir "$d/base_$arm"
+  done
+  python -B -m scripts.refine_paged "$d/base_paged" "$d/refined" --seed "$i" --device cpu
+  python -B -m scripts.joint_rehearsal "$d/base_static" "$d/control" "$r/rehearsal_static.json" \
+    --seed "$i" --anneal --decouple --train-rows 30000 --device cpu
+  python -B -m scripts.joint_rehearsal "$d/refined" "$d/prior" "$r/rehearsal.json" \
+    --seed "$i" --anneal --decouple --train-rows 30000 --device cpu
+  python -B -m scripts.refine_paged "$d/prior" "$d/paged" --address-only --steps 120 --seed "$i" --device cpu
+  python -B -m scripts.bench_dialogue "$d" "$r/writer.json" --fit --align --vary-context --steps 1100 --seed "$i" --device cpu
+  python -B -m scripts.bench_joint_eval "$d/control" "$r/wiki_static.json" --arm static --seed "$i" --device cpu
+  python -B -m scripts.bench_joint_eval "$d/joint" "$r/wiki_paged.json" --arm paged --seed "$i" --device cpu
+  python -B -m scripts.bench_paged "$d" "$r" --identity --tracks A --seed "$i" --device cpu
+  python -B -m scripts.bench_dialogue "$d" "$r/dialogue.json" --seed "$i" --device cpu
+  for mode in sequence position conditional; do
+    python -B -m scripts.bench_skill_learning "$r/$mode.json" --mode "$mode" --seed "$i"
+  done
+  python -B -m scripts.bench_skill_learning "$r/conditional_paged.json" --mode conditional --paged --seed "$i"
+done
+python -B -m scripts.summarize_joint work/models work/evaluation work/evaluation work/joint.json --control-models work/models
+python -B -m scripts.bench_span_index work/index.json
+~~~
+
+For the rate-matched `paired` run, add `--lexical` to both initial arms and use `--align --augment --steps 1200` for the writer. For `isolated`, add `--lexical`, keep the context variation writer and replace the two rehearsal `--decouple` flags with `--isolate-lexicon`. For the six-seed writer experiment, start with the original Sprint 4 final paged checkpoints, train only the writer using the command above and repeat the dialogue evaluation. For collisions, use the historical joint checkpoints before refitting the writer.
+
+~~~bash
+for i in 42 43 44; do
+  for n in 36 50; do
+    python -B -m scripts.bench_collisions "work/final/$i/joint" "work/collision-$i-$n.json" --seed "$i" --seats "$n"
+  done
+  common=(--seed "$i" --tokenizer work/wiki_tokenizer.json --cold --checkpoint --segment 1 --val-batches 4 --diverse)
+  python -B -m scripts.bench_training "work/start-$i.json" "${common[@]}" --fast-only --batch-size 48 --depths 8 16
+  python -B -m scripts.bench_training "work/end-$i.json" "${common[@]}" --fast-only --batch-size 24 --pages 11 --depths 8
+  python -B -m scripts.bench_training "work/paged-$i.json" "${common[@]}" --fast-only --paged --batch-size 24 --depths 8 --repeats 3
+  python -B -m scripts.bench_training "work/paged-end-$i.json" "${common[@]}" --fast-only --paged --pages 11 --batch-size 10 --depths 8 --repeats 3
+  python -B -m scripts.bench_training "work/dispatch-$i.json" "${common[@]}" --batch-size 8 --seq-len 512 --depths 8 16 --repeats 3
+done
+for n in 8 16; do
+  python -B -m scripts.probe_dispatch work/wiki_tokenizer.json "work/check-$n.json" --deterministic --depth "$n" --batch-size 48
+done
+~~~
+
+The performance commands require a training-split byte BPE tokenizer with exactly 32,768 entries. It is separate from the 1,536-entry vocabulary of the joint model.
+
+The final server run of `python -B -m pytest -q -p no:cacheprovider tests` passed all 117 tests in 146.50 seconds with one Starlette TestClient deprecation warning. The suite includes CPU, two-process Gloo and device-selected cases. Numeric thresholds in the empirical summary are separate from the implementation tests.

@@ -11,6 +11,7 @@ import torch
 from torch.nn import functional as F
 
 from adhara_core import AdharaSRG, ByteBPETokenizer, SRGConfig
+from adhara_core.contextual import pool_content
 from adhara_core.trainer import sample_packed_batch
 from scripts.bench_three_arm import _parquet_rows, _stream, _measure
 from scripts.bench_implicit import ImplicitLink
@@ -81,7 +82,7 @@ def support_loss(model, out, weights, batch, positions, target):
     source = F.normalize((F.normalize(mid, dim=-1)*focus).sum(1), dim=-1)
     content_width = model.config.span_dim - model.config.role_rank
     if content_width != d:
-        source = F.normalize(F.adaptive_avg_pool1d(source, content_width), dim=-1)
+        source = F.normalize(pool_content(source, content_width), dim=-1)
     role = F.normalize(out["addresses"][batch, positions, 1, content_width:], dim=-1)
     address = F.normalize(torch.cat((source, 0.8 * role), -1), dim=-1)
     scores.append(F.linear(address, F.normalize(keys, dim=-1)))
@@ -95,15 +96,41 @@ def support_loss(model, out, weights, batch, positions, target):
 def run_training(args, paged, train, held, tok, stream, device):
     torch.manual_seed(args.seed)
     cfg = joint_config(tok.vocab_size, paged)
+    cfg.attention_decay = args.decay
+    cfg.sequential_residual = args.sequential
+    cfg.residual_shift = args.shift
     if args.arm == "backbone":
         # Secondary control only. Same non-span dimensions as the paged model.
         cfg.unit_rank, cfg.residual_ff_dim = 8, 64
+    if args.balanced and paged:
+        cfg.gated_context = True
+        cfg.span_content_dim = 64
+        cfg.residual_ff_dim = 152
+        if args.shift or args.lexical:
+            cfg.top_k_units = 2
+            cfg.residual_ff_dim = 186
     model = AdharaSRG(cfg).to(device)
     clear_slots(model)
     if paged:
         with torch.no_grad():
             model.contextual.energy.bias.copy_(-1.5 * torch.arange(model.config.max_steps, device=device))
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.002, weight_decay=0.01)
+    groups = {}
+    for name, param in model.named_parameters():
+        rate = 0.002
+        if args.balanced:
+            if name == "contextual.mix":
+                rate = 0.02
+            elif not name.startswith("contextual."):
+                rate = 0.0035 if name.startswith("tok_emb.") else 0.0045
+        if args.lexical:
+            if name.startswith("tok_emb."):
+                rate = 0.006
+            elif name.startswith("residual_core."):
+                rate = 0.006
+        groups.setdefault(rate, []).append(param)
+    optimizer = torch.optim.AdamW([dict(params=p, lr=r) for r, p in groups.items()],
+                                  betas=(0.9, 0.95 if args.decouple else 0.999), weight_decay=0.01)
+    auxiliary = [p for n, p in model.named_parameters() if n.startswith(("contextual.", "tok_emb."))]
     rng = random.Random(args.seed)
     shuffle = random.Random(args.seed)
     atoms, _ = supervision(train, held)
@@ -116,7 +143,8 @@ def run_training(args, paged, train, held, tok, stream, device):
     for step in range(args.steps):
         optimizer.zero_grad(set_to_none=True)
         if step == args.steps // 2:
-            optimizer.param_groups[0]["lr"] = 0.0009
+            for group in optimizer.param_groups:
+                group["lr"] *= 0.45
         x, y = sample_packed_batch(stream, args.batch_size, args.seq_len, rng, device)
         lm_loss = model(x.long(), targets=y.long(), update_stats=False)["ce_loss"]
         lm_loss.backward()
@@ -146,7 +174,12 @@ def run_training(args, paged, train, held, tok, stream, device):
                 # Smooth support likelihood supplies gradients for queries whose
                 # correct unit is outside the selected sparse neighborhood.
                 loss = loss + support_loss(model, out, weights, batch, positions, target)
-        (loss * 0.5).backward()
+        if args.decouple and step >= args.steps // 10:
+            # Route the auxiliary gradient only to shared lexical features and
+            # contextual addressing after the initial supervised warmup.
+            (loss * 0.12).backward(inputs=auxiliary)
+        else:
+            (loss * (0.25 if args.balanced else 0.5)).backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
         if step % 25 == 0 or step + 1 == args.steps:
@@ -166,6 +199,12 @@ def run_training(args, paged, train, held, tok, stream, device):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--joint-paged", action="store_true")
+    parser.add_argument("--decouple", action="store_true")
+    parser.add_argument("--lexical", action="store_true", help="Accelerate tied embeddings and shared FFN")
+    parser.add_argument("--sequential", action="store_true")
+    parser.add_argument("--shift", action="store_true")
+    parser.add_argument("--decay", action="store_true")
+    parser.add_argument("--balanced", action="store_true", help="Zero initial mixing, compact keys and grouped learning rates")
     parser.add_argument("--train-parquet", type=Path, default=Path("work/wiki/train-00000-of-00002.parquet"))
     parser.add_argument("--val-parquet", type=Path, default=Path("work/wiki/validation-00000-of-00001.parquet"))
     parser.add_argument("--train-rows", type=int, default=3000)
@@ -185,7 +224,7 @@ def main(argv=None):
     model, log = run_training(args, paged, train, held, tok, data, torch.device(args.device))
     dest = args.out_dir
     model.save_checkpoint(dest, tok)
-    meta = dict(seed=args.seed, arm=args.arm, losses=log, steps=args.steps, batch_size=args.batch_size,
+    meta = dict(seed=args.seed, lexical=args.lexical, decouple=args.decouple, balanced=args.balanced, arm=args.arm, losses=log, steps=args.steps, batch_size=args.batch_size,
                 seq_len=args.seq_len, training_tokens=args.steps * args.batch_size * args.seq_len,
                 train_rows=args.train_rows, config=model.config.to_dict(), torch=torch.__version__,
                 device=str(model.tok_emb.weight.device), parameters=model.parameter_report(),

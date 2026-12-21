@@ -103,7 +103,7 @@ class OnlineSlotWriteHead(nn.Module):
         self.span_offset = nn.Parameter(torch.zeros(w, d))
         self.span_gate = nn.Linear(hidden, 1)
 
-    def span_proposal(self, h, tokens, valid):
+    def span_proposal(self, h, tokens, valid, *, return_attention=False, return_content=False):
         # Attention can select discontiguous constituents anywhere in the turn.
         raw = unit(tokens) * math.sqrt(self.d_model)
         seq = torch.cat((raw, self.in_norm(h)), -1).masked_fill(~valid[..., None], 0)
@@ -122,7 +122,10 @@ class OnlineSlotWriteHead(nn.Module):
             context = self.context_gate(seq.transpose(1, 2))
             summary = context.masked_fill(~valid[:, None], -torch.inf).amax(-1)
             logits = logits + self.context_logit(summary.masked_fill(~valid.any(-1, keepdim=True), 0))
-        return key, values, logits.squeeze(-1).float()
+        proposal = key, values, logits.squeeze(-1).float()
+        if return_content:
+            return *proposal, weights[:, :, 2:], content
+        return (*proposal, weights[:, :, 2:]) if return_attention else proposal
 
     def forward(
         self,
@@ -251,6 +254,8 @@ class AdharaSRG(nn.Module):
 
         self.residual_core = ResidualCore(self.d_model, config.residual_ff_dim, config.n_steps, config.norm_eps)
         self.unit_in_norm = RMSNorm(self.d_model, eps=config.norm_eps)
+        if config.residual_shift:
+            self.residual_core.shift = nn.Parameter(torch.linspace(-0.5, 0.5, self.d_model))
 
         self.sequence_ops = SequenceOpPool(config)
         self.unit_pool = PagedUnitPool(config)
@@ -277,6 +282,14 @@ class AdharaSRG(nn.Module):
             return F.linear(h, self.tok_emb.weight.to(h.dtype))
         return self.lm_head(h)
 
+    def _merge_span_logits(self, logits: torch.Tensor, read: torch.Tensor) -> torch.Tensor:
+        if self.config.competitive_read:
+            # A coherent, confident forecast has near-unit amplitude. Conflicting
+            # forecasts cancel before measuring energy. A zero read is neutral.
+            energy = (read.float() / 18.0).square().sum(-1, keepdim=True)
+            logits = logits * (1 - energy.clamp(max=1)).to(logits.dtype)
+        return logits + F.linear(read, unit(self.tok_emb.weight)).to(logits.dtype)
+
     @staticmethod
     def infer_doc_ids(input_ids: torch.Tensor, prev_last_doc: torch.Tensor | None = None) -> torch.Tensor:
         """Compute monotonically increasing per-document IDs whenever <BOS> appears."""
@@ -299,6 +312,8 @@ class AdharaSRG(nn.Module):
         ablate_transitions: bool,
         update_stats: bool,
         slot_overrides: dict[int, dict[str, torch.Tensor]] | None,
+        fixed_op_ids: torch.Tensor | None = None,
+        fixed_unit_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any],
                torch.Tensor, torch.Tensor, torch.Tensor]:
         scale = 1.0 / math.sqrt(max(1.0, float(n_steps_active)))
@@ -312,6 +327,7 @@ class AdharaSRG(nn.Module):
             step_cache=step_cache,
             ablate_transitions=ablate_transitions,
             update_balance=update_stats,
+            fixed_top_idx=fixed_op_ids,
         )
 
         # Direct and recurrent reads must use the same features and keys.
@@ -326,11 +342,29 @@ class AdharaSRG(nn.Module):
             ablate_transitions=ablate_transitions,
             update_stats=update_stats,
             slot_overrides=slot_overrides,
+            fixed_top_idx=fixed_unit_ids,
         )
 
         # Scale steady residual core consistently with active routing depth for clean step extrapolation
         depth_ratio = math.sqrt(float(self.config.n_steps) / max(1.0, float(n_steps_active)))
-        dx_res = self.residual_core(x) * depth_ratio
+        residual_input = source if self.config.sequential_residual and self.aligned is None else x
+        if self.config.residual_shift:
+            # A single causal tap mixes adjacent features in the shared FFN.
+            # Only one position survives a cached decode, reset on document change.
+            previous = step_cache.get("shift") if step_cache else None
+            if previous is None:
+                previous = torch.zeros_like(residual_input[:, :1])
+            shifted = torch.cat((previous, residual_input[:, :-1]), 1)
+            if doc_ids is not None:
+                last_doc = step_cache.get("shift_doc") if step_cache else None
+                if last_doc is None:
+                    last_doc = doc_ids[:, :1]
+                prior = torch.cat((last_doc, doc_ids[:, :-1]), 1)
+                shifted = shifted * (doc_ids == prior)[..., None]
+                new_step_cache["shift_doc"] = doc_ids[:, -1:].clone()
+            new_step_cache["shift"] = residual_input[:, -1:].detach().clone()
+            residual_input = residual_input + self.residual_core.shift.tanh() * shifted
+        dx_res = self.residual_core(residual_input) * depth_ratio
         x_next = x + scale * (dx_seq + dx_pool) + dx_res
 
         alpha_r = float(self.config.routing_momentum)
@@ -345,11 +379,12 @@ class AdharaSRG(nn.Module):
         all_keys = torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.unit_pool.pages], dim=0)
         n_active = self.unit_pool.active_unit_count()
         for r_det, op_ids, unit_ids in self._pending_ckpt_stats:
-            op_counts = torch.bincount(op_ids.reshape(-1), minlength=self.sequence_ops.n_total).float()
+            indices = op_ids.reshape(-1)
+            op_counts = torch.zeros(self.sequence_ops.n_total, device=op_ids.device)
+            op_counts.scatter_add_(0, indices, torch.ones_like(indices, dtype=op_counts.dtype))
             op_rate = op_counts / float(max(1, op_ids.shape[0] * op_ids.shape[1]))
             self.sequence_ops.apply_balance_update(op_rate)
-            if int(unit_ids.max().item()) < all_keys.shape[0]:
-                self.unit_pool._update_balance_and_variance_axes(r_det, unit_ids, all_keys, n_active)
+            self.unit_pool._update_balance_and_variance_axes(r_det, unit_ids, all_keys, n_active)
         self._pending_ckpt_stats.clear()
 
     def forward(
@@ -457,8 +492,10 @@ class AdharaSRG(nn.Module):
             seg = max(1, int(self.config.checkpoint_steps_per_segment))
             for start_s in range(0, n_steps, seg):
                 end_s = min(n_steps, start_s + seg)
-                # Bind a separate flag to each segment, including its backward replay.
+                # Bind flag & exact discrete route cache per segment so backward replay
+                # never trips CheckpointError under non-deterministic GPU/HIP atomic index_add_.
                 seen = [False]
+                saved_routes: list[tuple[torch.Tensor, torch.Tensor]] = []
 
                 def _seg_fn(
                     x_in: torch.Tensor,
@@ -469,11 +506,13 @@ class AdharaSRG(nn.Module):
                     _start: int = start_s,
                     _end: int = end_s,
                     _seen: list[bool] = seen,
+                    _routes: list[tuple[torch.Tensor, torch.Tensor]] = saved_routes,
                 ) -> tuple[torch.Tensor, ...]:
                     xc, rc, od, ud = x_in, r_in, od_in, ud_in
                     is_initial_pass = not _seen[0]
                     _seen[0] = True
-                    for step in range(_start, _end):
+                    for offset, step in enumerate(range(_start, _end)):
+                        f_op, f_unit = (None, None) if is_initial_pass else _routes[offset]
                         xc, rc_next, od, ud, _, op_ids, unit_ids, dispatch = self._run_step(
                             xc,
                             rc,
@@ -486,9 +525,13 @@ class AdharaSRG(nn.Module):
                             ablate_transitions=ablate_transitions,
                             update_stats=False,
                             slot_overrides=None,
+                            fixed_op_ids=f_op,
+                            fixed_unit_ids=f_unit,
                         )
-                        if do_stats and is_initial_pass:
-                            self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))
+                        if is_initial_pass:
+                            _routes.append((op_ids.detach(), unit_ids.detach()))
+                            if do_stats:
+                                self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))
                         rc, accum = advance(rc_next, accum, step)
                     return xc, rc, od, ud, accum
 
@@ -497,22 +540,55 @@ class AdharaSRG(nn.Module):
                 )
                 steps_executed = end_s
         else:
-            run_step = partial(grad_checkpoint, self._run_step, use_reentrant=False) if use_ckpt else self._run_step
             for s in range(n_steps):
                 s_cache = prev_steps_cache[s] if prev_steps_cache[s] is not None else ({} if use_cache else None)
-                x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch = run_step(
-                    x,
-                    routing_state,
-                    op_damping,
-                    unit_damping,
-                    pos_coords,
-                    doc_ids,
-                    s_cache,
-                    n_steps_active=n_steps,
-                    ablate_transitions=ablate_transitions,
-                    update_stats=do_stats and not use_ckpt,
-                    slot_overrides=slot_overrides,
-                )
+                if use_ckpt:
+                    step_route: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+                    def _one_step(
+                        x_in: torch.Tensor,
+                        r_in: torch.Tensor,
+                        od_in: torch.Tensor,
+                        ud_in: torch.Tensor,
+                        _sr: list[tuple[torch.Tensor, torch.Tensor]] = step_route,
+                    ) -> tuple[torch.Tensor, ...]:
+                        f_op, f_unit = _sr[0] if _sr else (None, None)
+                        res = self._run_step(
+                            x_in,
+                            r_in,
+                            od_in,
+                            ud_in,
+                            pos_coords,
+                            doc_ids,
+                            None,
+                            n_steps_active=n_steps,
+                            ablate_transitions=ablate_transitions,
+                            update_stats=False,
+                            slot_overrides=None,
+                            fixed_op_ids=f_op,
+                            fixed_unit_ids=f_unit,
+                        )
+                        if not _sr:
+                            _sr.append((res[5].detach(), res[6].detach()))
+                        return res
+
+                    x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch = grad_checkpoint(
+                        _one_step, x, routing_state, op_damping, unit_damping, use_reentrant=False
+                    )
+                else:
+                    x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch = self._run_step(
+                        x,
+                        routing_state,
+                        op_damping,
+                        unit_damping,
+                        pos_coords,
+                        doc_ids,
+                        s_cache,
+                        n_steps_active=n_steps,
+                        ablate_transitions=ablate_transitions,
+                        update_stats=do_stats,
+                        slot_overrides=slot_overrides,
+                    )
                 if do_stats and use_ckpt:
                     self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))
                 if record_trace and return_hidden:
@@ -553,7 +629,7 @@ class AdharaSRG(nn.Module):
             read, weights, forecast, confidence, tail = ctx.read(
                 spans, energies, x, doc_ids, prev_ctx[1] if prev_ctx else None,
             )
-            logits = logits + F.linear(read, unit(self.tok_emb.weight)).to(logits.dtype)
+            logits = self._merge_span_logits(logits, read)
             route_cache = (histories, tail)
         if self.aligned is not None:
             logits = weights[..., :1].to(logits.dtype) * logits + 30 * F.linear(readout, basis).to(logits.dtype)
@@ -568,10 +644,9 @@ class AdharaSRG(nn.Module):
             loss = ce_loss
             if self.config.z_loss_weight > 0.0:
                 valid_mask = flat_targets != -100
-                if bool(valid_mask.any()):
-                    lse = torch.logsumexp(flat_logits[valid_mask], dim=-1)
-                    z_loss = lse.pow(2).mean()
-                    loss = loss + float(self.config.z_loss_weight) * z_loss
+                lse = torch.logsumexp(flat_logits, dim=-1)
+                z_loss = (lse.square() * valid_mask).sum() / valid_mask.sum().clamp_min(1)
+                loss = loss + float(self.config.z_loss_weight) * z_loss
 
         out: dict[str, Any] = {
             "logits": logits,

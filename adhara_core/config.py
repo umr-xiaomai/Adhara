@@ -54,6 +54,13 @@ class SRGConfig:
     pos_ndims: int = 3
     max_seq_len: int = 2048
     rope_theta: float = 10000.0
+    attention_window: int = 0
+    summary_block: int = 0
+    fast_dispatch: bool = False
+    balance_key_budget: bool = False
+    sequential_residual: bool = False  # feed the current sequence update into the shared FFN
+    residual_shift: bool = False
+    attention_decay: bool = False
     norm_eps: float = 1e-6
 
     # Layerless dynamic routing steps
@@ -86,9 +93,11 @@ class SRGConfig:
     span_width: int = 5
     span_top_k: int = 0  # zero preserves the legacy checkpoint layout
     span_search_bands: int = 16
+    span_content_dim: int = 128
     role_rank: int = 16
     span_interaction: float = 0.0
     gated_context: bool = False
+    competitive_read: bool = False
     routing_temp: float = 0.25
     routing_momentum: float = 0.70
     revisit_decay: float = 0.50
@@ -113,6 +122,10 @@ class SRGConfig:
     preset_name: str = "verify_0.1b"
 
     def __post_init__(self) -> None:
+        if self.attention_window and self.attention_decay:
+            raise ValueError("attention decay requires full attention")
+        if min(self.attention_window, self.summary_block) < 0 or (self.summary_block and not self.attention_window):
+            raise ValueError("summary blocks require a positive attention window")
         if self.span_top_k < 0 or self.span_top_k > self.init_pages * self.page_size - self.writable_slots:
             raise ValueError("invalid span dispatch budget")
         if not 1 <= self.span_search_bands <= 64:
@@ -123,11 +136,13 @@ class SRGConfig:
             raise ValueError("span dispatch requires contextual routing")
         if self.contextual_routing and (self.aligned_routing or not self.tie_embeddings):
             raise ValueError("contextual routing needs tied embeddings and replaces aligned routing")
+        if self.competitive_read and not self.span_top_k:
+            raise ValueError("competitive read needs a paged transition")
         if (self.gated_context or self.span_interaction) and not self.contextual_routing:
             raise ValueError("context options require contextual_routing")
         if not 0 <= self.span_interaction < float("inf"):
             raise ValueError("span_interaction must be finite and nonnegative")
-        if min(self.span_width, self.role_rank) < 1:
+        if min(self.span_width, self.role_rank, self.span_content_dim) < 1:
             raise ValueError("span_width and role_rank must be positive")
         if self.aligned_routing and (self.d_routing != self.d_model or not self.tie_embeddings):
             raise ValueError("aligned routing requires tied embeddings and d_routing == d_model")
@@ -171,7 +186,17 @@ class SRGConfig:
 
     @property
     def span_dim(self) -> int:
-        return min(128, self.d_model) + self.role_rank
+        return min(self.span_content_dim, self.d_model) + self.role_rank
+
+    def seats_for_pages(self, pages: int) -> int:
+        """Exchange unit seats for extra routing keys at nominal depth."""
+        if not self.balance_key_budget or pages <= self.init_pages:
+            return self.top_k_units
+        key = self.d_routing + (self.unit_rank * self.span_dim if self.span_top_k else 0)
+        seat = (3 * self.d_model + self.d_routing) * self.unit_rank
+        per_page = (self.page_size * key + seat - 1) // seat
+        removed = ((pages - self.init_pages) * per_page + self.n_steps - 1) // self.n_steps
+        return max(1, self.top_k_units - removed)
 
     @property
     def params_per_unit(self) -> int:
