@@ -282,3 +282,62 @@ def test_localized_training_labels():
 
     assert parse_raw_text("用户：x\n助手：y")[0].turns == [("x", "y")]
     assert parse_raw_text("问：a\n答：b")[0].turns == [("a", "b")]
+
+
+def test_assistant_15b_128k_preset_geometry():
+    cfg = SRGConfig.from_preset("assistant_1.5b_128k")
+    assert cfg.d_model == 1024
+    assert cfg.max_seq_len == 131072
+    assert cfg.rope_theta == 1_000_000.0
+    assert cfg.attention_window == 4096
+    assert cfg.summary_block == 128
+    assert cfg.n_attn_ops == 2 and cfg.n_delta_ops == 6
+    with torch.device("meta"):
+        m = AdharaSRG(cfg)
+        total = sum(p.numel() for p in m.parameters())
+        per_page = sum(p.numel() for p in m.unit_pool.pages[0].parameters())
+    assert 1_450_000_000 <= total <= 1_600_000_000
+    assert 3_200_000_000 <= total + (cfg.max_pages - cfg.init_pages) * per_page <= 3_600_000_000
+
+
+def test_safe_causal_sdpa_fallback(monkeypatch):
+    from adhara_core import sequence_ops
+
+    calls = []
+    real_sdpa = sequence_ops.F.scaled_dot_product_attention
+
+    def flaky(q, k, v, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("No matching libraries found for flash_attn_2_cuda*.so")
+        return real_sdpa(q, k, v, **kwargs)
+
+    monkeypatch.setattr(sequence_ops.F, "scaled_dot_product_attention", flaky)
+    q = torch.randn(1, 2, 8, 16)
+    # On CPU tensors, non-CUDA flash_attn errors should propagate unchanged.
+    try:
+        sequence_ops._safe_causal_sdpa(q, q, q)
+        assert False, "expected RuntimeError on non-CUDA tensor"
+    except RuntimeError as exc:
+        assert "flash_attn" in str(exc)
+
+    # Simulate a CUDA-like tensor flag to verify single-retry math fallback path.
+    calls.clear()
+
+    class _FakeCudaTensor:
+        is_cuda = True
+
+    def fake_sdpa(q_in, k_in, v_in, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("No matching libraries found for flash_attn_2_cuda*.so")
+        return torch.zeros(1, 2, 8, 16)
+
+    monkeypatch.setattr(sequence_ops.F, "scaled_dot_product_attention", fake_sdpa)
+    if hasattr(torch.backends, "cuda"):
+        monkeypatch.setattr(torch.backends.cuda, "enable_flash_sdp", lambda _flag: None)
+        monkeypatch.setattr(torch.backends.cuda, "enable_mem_efficient_sdp", lambda _flag: None)
+        monkeypatch.setattr(torch.backends.cuda, "enable_math_sdp", lambda _flag: None)
+    fake = _FakeCudaTensor()
+    out = sequence_ops._safe_causal_sdpa(fake, fake, fake)
+    assert len(calls) == 2 and out.shape == (1, 2, 8, 16)

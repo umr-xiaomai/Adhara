@@ -335,9 +335,10 @@ flowchart TD
 | tiny | 128 | 6 | 2 → 6 | 0.83M → 1.68M | 0.72M |
 | small | 256 | 10 | 3 → 9 | 18.91M → 49.06M | 6.97M |
 | verify_0.1b | 512 | 16 | 3 → 11 | 102.58M → 312.56M | 50.09M |
+| assistant_1.5b_128k | 1024 | 16 | 14 → 32 | 1.53B → 3.40B | 0.49B |
 | scale_10b | 2560 | 24 | 10 → 16 | 11.01B → 17.15B | 2.31B |
 
-The large preset is a projection. The CLI uses the actual learned vocabulary. The text loader materializes its training stream. Use `--shards` for bounded input memory and `torchrun` for distributed pretraining.
+The `assistant_1.5b_128k` (128K context, 4096-token sliding window + 128-token compressed summaries, 6 Delta + 2 Attn ops) and `scale_10b` presets are configuration projections. The CLI uses the actual learned vocabulary. The text loader materializes its training stream. Use `--shards` for bounded input memory and `torchrun` for distributed pretraining.
 
 Earlier RTX 3080 Ti measurements are preserved in [ARCHITECTURE.md](ARCHITECTURE.md). The historical WikiText-103 PPLs were 130.12 (dense), 133.64 (MoE), 86.18 (static SRG) and 90.44 (growth). The earlier growth run predates optimizer-state preservation. The new command reconstructs the comparison with explicit splits and settings. Verification of this historical four-arm configuration covers three steps on 100 rows per split. The 600-step numbers await a fresh run. Earlier supervised correction results use a different protocol from the blind test above.
 
@@ -348,7 +349,7 @@ Earlier RTX 3080 Ti measurements are preserved in [ARCHITECTURE.md](ARCHITECTURE
 | [README_ZH.md](README_ZH.md) | Chinese project overview and measurement notes |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System architecture overview, Mermaid dataflow, and measured-vs-target ledger |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution rules, pure-PyTorch guardrails, and PR checklist |
-| [adhara_core/config.py](adhara_core/config.py) | `SRGConfig`, special tokens, presets (`tiny`, `small`, `verify_0.1b`, `scale_10b`), parameter accounting |
+| [adhara_core/config.py](adhara_core/config.py) | `SRGConfig`, special tokens, presets (`tiny`, `small`, `verify_0.1b`, `assistant_1.5b_128k`, `scale_10b`), parameter accounting |
 | [adhara_core/sequence_ops.py](adhara_core/sequence_ops.py) | `RMSNorm`, 3D `M-RoPE`, `LatentAttnOp`, `DeltaRecurrentOp`, `SequenceOpPool`, `SharedLatentKV` |
 | [adhara_core/unit_pool.py](adhara_core/unit_pool.py) | `UnitPage`, `PagedUnitPool`, Bucketed Grouped-BMM, Vectorized `Paired Exclusion`, Dual-State quota, SSE & INT8 freeze |
 | [adhara_core/model.py](adhara_core/model.py) | `AdharaSRG`, `ResidualCore`, `OnlineSlotWriteHead`, deferred checkpoint stats, history-free decode & portable checkpoint I/O |

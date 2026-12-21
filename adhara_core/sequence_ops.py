@@ -124,6 +124,20 @@ def _invert_unit_lower_triangular(strict_lower: torch.Tensor) -> torch.Tensor:
     return t_blocks.squeeze(-3)
 
 
+def _safe_causal_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Call causal SDPA with automatic math fallback when a GPU build lacks flash_attn libraries."""
+    try:
+        return F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    except RuntimeError as exc:
+        if "flash_attn" not in str(exc).lower() or not q.is_cuda:
+            raise
+        if hasattr(torch.backends, "cuda"):
+            torch.backends.cuda.enable_flash_sdp(False)
+            torch.backends.cuda.enable_mem_efficient_sdp(False)
+            torch.backends.cuda.enable_math_sdp(True)
+        return F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
+
 class LatentAttnOp(nn.Module):
     """Exact causal M-RoPE attention operator reading from per-step SharedLatentKV."""
 
@@ -234,7 +248,7 @@ class LatentAttnOp(nn.Module):
         if self.window:
             attn_out = self._windowed(q, k, v, q_doc_ids, kv_doc_ids)
         elif not has_doc_split and past_len == 0 and not self.decay:
-            attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            attn_out = _safe_causal_sdpa(q, k, v)
         else:
             q_idx = torch.arange(past_len, past_len + t_q, device=x_norm.device).unsqueeze(1)
             k_idx = torch.arange(0, t_kv, device=x_norm.device).unsqueeze(0)

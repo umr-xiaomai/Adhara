@@ -347,9 +347,10 @@ $$r_t^{(s+1)} = \operatorname{Norm}\!\Big(\alpha_r r_t^{(s)} + \Delta r_{t,\text
 | tiny | 128 | 6 | 2 → 6 | 0.83M → 1.68M | 0.72M |
 | small | 256 | 10 | 3 → 9 | 18.91M → 49.06M | 6.97M |
 | verify_0.1b | 512 | 16 | 3 → 11 | 102.58M → 312.56M | 50.09M |
+| assistant_1.5b_128k | 1024 | 16 | 14 → 32 | 1.53B → 3.40B | 0.49B |
 | scale_10b | 2560 | 24 | 10 → 16 | 11.01B → 17.15B | 2.31B |
 
-大规模预设是配置估算。训练命令采用实际学到的词表大小。文本入口会把整个 Token 流放进内存。大规模训练可使用 `--shards` 分片读取和 `torchrun` 分布式预训练。
+`assistant_1.5b_128k`（128K 上下文、4096 滑窗 + 128 分块摘要、6 Delta + 2 Attn 混合算子）与 `scale_10b` 为配置估算。训练命令采用实际学到的词表大小。文本入口会把整个 Token 流放进内存。大规模训练可使用 `--shards` 分片读取和 `torchrun` 分布式预训练。
 
 [架构文档](ARCHITECTURE.md) 保留了早期 RTX 3080 Ti 的实验记录。WikiText-103 历史 PPL 依次为 Dense 130.12、分层 MoE 133.64、静态 SRG 86.18、扩容 SRG 90.44。原扩容实验早于优化器动量保留改动。历史四模型配置只复测了训练集与验证集各前 100 行的 3 步运行，600 步结果待复测。旧版纠错实验与本页的推论盲测采用不同协议。
 
@@ -360,7 +361,7 @@ $$r_t^{(s+1)} = \operatorname{Norm}\!\Big(\alpha_r r_t^{(s)} + \Delta r_{t,\text
 | [README.md](README.md) | 英文主文档 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 架构总览、模块映射与实测摘要 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 贡献规范、纯 PyTorch 零作弊红线与提交清单 |
-| [adhara_core/config.py](adhara_core/config.py) | `SRGConfig`、结构特殊 Token 与预设规模（`tiny` / `small` / `verify_0.1b` / `scale_10b`） |
+| [adhara_core/config.py](adhara_core/config.py) | `SRGConfig`、结构特殊 Token 与预设规模（`tiny` / `small` / `verify_0.1b` / `assistant_1.5b_128k` / `scale_10b`） |
 | [adhara_core/sequence_ops.py](adhara_core/sequence_ops.py) | `SequenceOpPool`、`LatentAttnOp`（3D M-RoPE + `SharedLatentKV`）、`DeltaRecurrentOp`（WY Gated DeltaNet） |
 | [adhara_core/unit_pool.py](adhara_core/unit_pool.py) | `PagedUnitPool`、`UnitPage`、1/2 桶分组 BMM、向量化 `Paired Exclusion`、`split_expand` / `grow_page`、`freeze_page_int8`、双态槽位操作 |
 | [adhara_core/model.py](adhara_core/model.py) | `AdharaSRG`、`ResidualCore`、`OnlineSlotWriteHead`、延迟检查点统计、零历史生成与便携权重 I/O |
