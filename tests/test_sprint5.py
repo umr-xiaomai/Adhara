@@ -253,3 +253,51 @@ def test_fast_statistics_cover_frozen_and_empty_pages():
     for a, b in zip(model.unit_pool.pages, other.unit_pool.pages):
         for field in ("usage_ema", "balance_bias", "variance_axis", "variance_ema"):
             torch.testing.assert_close(getattr(a, field), getattr(b, field), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("with_boundary", [False, True])
+def test_short_window_bypass_and_delta_group_parity(with_boundary):
+    torch.manual_seed(55)
+    cfg = SRGConfig.from_preset(
+        "tiny",
+        n_steps=2,
+        n_attn_ops=2,
+        n_delta_ops=4,
+        top_k_seq_ops=1,
+        init_pages=3,
+        page_size=8,
+        writable_slots=2,
+        top_k_units=8,
+        attention_window=64,
+        summary_block=8,
+        delta_chunk_size=16,
+        fast_dispatch=False,
+    )
+    ref = AdharaSRG(cfg)
+    fast = AdharaSRG(replace(cfg, fast_dispatch=True))
+    fast.load_state_dict(ref.state_dict())
+
+    x = torch.randint(8, 120, (2, 40))
+    if with_boundary:
+        x[:, 19] = 1
+    out_ref = ref(x, targets=x, update_stats=False)
+    out_fast = fast(x, targets=x, update_stats=False)
+    torch.testing.assert_close(out_ref["logits"], out_fast["logits"], atol=1e-5, rtol=1e-5)
+
+    out_ref["loss"].backward()
+    out_fast["loss"].backward()
+    for p, q in zip(ref.parameters(), fast.parameters()):
+        if p.grad is not None:
+            torch.testing.assert_close(p.grad, q.grad, atol=1e-5, rtol=1e-4)
+
+    # Also verify prefill + cached decode equivalence under fast_dispatch (_delta_group prefill cache)
+    ref.eval()
+    fast.eval()
+    with torch.no_grad():
+        pre_r = ref(x[:, :24], use_cache=True)
+        nxt_r = ref(x[:, 24:], kv_cache=pre_r["kv_cache"], use_cache=True)
+        pre_f = fast(x[:, :24], use_cache=True)
+        nxt_f = fast(x[:, 24:], kv_cache=pre_f["kv_cache"], use_cache=True)
+        torch.testing.assert_close(pre_r["logits"], pre_f["logits"], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(nxt_r["logits"], nxt_f["logits"], atol=1e-5, rtol=1e-5)
+

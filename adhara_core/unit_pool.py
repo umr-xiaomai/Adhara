@@ -237,20 +237,27 @@ class UnitPage(nn.Module):
         self,
         local_ids: torch.Tensor,
         dtype: torch.dtype,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        *,
+        need_e: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Gather (U, G, V, E) for selected local unit indices, dequantizing on demand if INT8-frozen."""
         if not self.is_int8_frozen:
             assert self.U is not None and self.G is not None and self.V is not None and self.E is not None
+            e_out = self.E.index_select(0, local_ids).to(dtype) if need_e else None
             return (
                 self.U.index_select(0, local_ids).to(dtype),
                 self.G.index_select(0, local_ids).to(dtype),
                 self.V.index_select(0, local_ids).to(dtype),
-                self.E.index_select(0, local_ids).to(dtype),
+                e_out,
             )
         u = (self.U_q.index_select(0, local_ids).float() * self.U_scale.index_select(0, local_ids)).to(dtype)
         g = (self.G_q.index_select(0, local_ids).float() * self.G_scale.index_select(0, local_ids)).to(dtype)
         v = (self.V_q.index_select(0, local_ids).float() * self.V_scale.index_select(0, local_ids)).to(dtype)
-        e = (self.E_q.index_select(0, local_ids).float() * self.E_scale.index_select(0, local_ids)).to(dtype)
+        e = (
+            (self.E_q.index_select(0, local_ids).float() * self.E_scale.index_select(0, local_ids)).to(dtype)
+            if need_e
+            else None
+        )
         return u, g, v, e
 
     def fetch_single_unit_float(self, local_idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -622,104 +629,160 @@ class PagedUnitPool(nn.Module):
         return pieces[0] if len(pieces) == 1 else tuple(torch.cat(part) for part in zip(*pieces))
 
     def _grouped_dispatch(self, x, ids, gates, ablate):
-        """One global sort and fused cross-page grouped BMM dispatch.
+        """One global sort and memory-bounded per-page grouped BMM dispatch.
 
-        When all pages are trainable, eliminates the per-page Python loop so 11+ pages
-        issue the exact same O(1) number of fused BMM launches as 1 page.
+        Avoids concatenating all pages into full-base FP32 scratch copies so large
+        multi-page pools (e.g., 14-32 pages at 1.5B+) keep temporary VRAM O(1 page)
+        while preserving zero-copy full-page BMM whenever a page is densely populated.
         """
         n, k = ids.shape
         flat = ids.flatten()
         bank = self.bifurcation_children
-        if len(bank):
+        has_children = len(bank) > 0
+        if has_children:
             flat = torch.where(flat < 0, self.total_slots - 1 - flat, flat)
         order = flat.argsort()
         counts = flat.new_zeros(self.total_slots + len(bank)).scatter_add_(0, flat, torch.ones_like(flat))
         starts = counts.cumsum(0) - counts
         cuts = [0, 32, 96, 192, 384, n] if n * k >= 65536 and n > 384 else [0, 32, max(n, 33)]
         bounds = counts.new_tensor(cuts)
-        dx, dr = x.new_zeros(n, self.d_model), x.new_zeros(n, self.d_routing)
+        acc_dtype = torch.float32 if (x.is_cuda and x.dtype in (torch.bfloat16, torch.float16)) else x.dtype
+        dx = torch.zeros((n, self.d_model), device=x.device, dtype=acc_dtype)
+        dr = torch.zeros((n, self.d_routing), device=x.device, dtype=acc_dtype)
         matmul_dtype = x.dtype
         if x.is_cuda and torch.is_autocast_enabled():
             matmul_dtype = torch.get_autocast_dtype("cuda")
         compact = x.to(matmul_dtype)
+        flat_gates = gates.flatten().to(matmul_dtype)
 
-        local = self.config.max_bifurcation_children > 0
-        if local or all(not p.is_int8_frozen for p in self.pages):
+        if has_children:
             masks = (counts[None, :] > bounds[:-1, None]) & (counts[None, :] <= bounds[1:, None])
             sizes = torch.stack((masks.sum(1), (counts[None, :] * masks).amax(1)), -1).tolist()
             ranking = counts.argsort(descending=True)
-            if not local:
-                u_all, g_all, v_all, e_all = (
-                    getattr(self.pages[0], name) if self.num_pages == 1 else
-                    torch.cat([getattr(p, name) for p in self.pages]) for name in bank.names)
             start = 0
             for count, width in reversed(sizes):
                 if not width:
                     continue
-                gid = ranking[start : start + count]
+                gid = ranking[start : start + count].sort().values
                 start += count
-                if local:
-                    gid = gid.sort().values
-                    u, g, v, e = self._selected_weights(gid, matmul_dtype)
-                else:
-                    u = u_all.index_select(0, gid).to(matmul_dtype)
-                    g = g_all.index_select(0, gid).to(matmul_dtype)
-                    v = v_all.index_select(0, gid).to(matmul_dtype)
-                    if not ablate:
-                        e = e_all.index_select(0, gid).to(matmul_dtype)
+                u, g, v, e = self._selected_weights(gid, matmul_dtype)
                 pos = torch.arange(width, device=x.device)
                 valid = pos < counts[gid, None]
                 at = (starts[gid, None] + pos).clamp_max(flat.numel() - 1)
                 slots = order[at]
                 tokens = slots // k
-                scale = gates.flatten()[slots] * valid
+                scale = flat_gates[slots] * valid.to(matmul_dtype)
                 inputs = compact.index_select(0, tokens.flatten()).view(-1, width, self.d_model)
-                ug = torch.cat((u, g), dim=1)
-                ag = torch.bmm(inputs, ug.transpose(1, 2))
-                a1, a2 = ag.chunk(2, dim=-1)
+                a1 = torch.bmm(inputs, u.transpose(1, 2))
+                a2 = torch.bmm(inputs, g.transpose(1, 2))
                 h = F.normalize(F.silu(a2) * a1, dim=-1, eps=1e-6) * scale[..., None]
-                if ablate:
-                    values = torch.bmm(h, v.transpose(1, 2))
-                    dx.index_add_(0, tokens.flatten(), values.flatten(0, 1).to(x.dtype))
-                else:
-                    ve = torch.cat((v, e), dim=1)
-                    out_ve = torch.bmm(h, ve.transpose(1, 2))
-                    values, change = out_ve.split((self.d_model, self.d_routing), dim=-1)
-                    flat_tok = tokens.flatten()
-                    dx.index_add_(0, flat_tok, values.flatten(0, 1).to(x.dtype))
-                    dr.index_add_(0, flat_tok, change.flatten(0, 1).to(x.dtype))
-            return dx, dr
+                flat_tok = tokens.flatten()
+                values = torch.bmm(h, v.transpose(1, 2))
+                dx.index_add_(0, flat_tok, values.flatten(0, 1).to(acc_dtype))
+                if not ablate:
+                    change = torch.bmm(h, e.transpose(1, 2))
+                    dr.index_add_(0, flat_tok, change.flatten(0, 1).to(acc_dtype))
+            return dx.to(x.dtype), dr.to(x.dtype)
 
         populations = counts.view(self.num_pages, self.page_size)
         masks = (populations[:, None] > bounds[:-1, None]) & (populations[:, None] <= bounds[1:, None])
-        sizes = torch.stack((masks.sum(2), (populations[:, None] * masks).amax(2)), -1).tolist()
+        page_summary = torch.stack(
+            ((populations > 0).sum(1), populations.amax(1), populations.sum(1)),
+            dim=-1,
+        )
+        bucket_sizes = torch.stack((masks.sum(2), (populations[:, None] * masks).amax(2)), dim=-1)
+        meta_list = torch.cat((page_summary, bucket_sizes.flatten(1)), dim=-1).tolist()
         ranking = populations.argsort(1, descending=True)
-        for i, groups in enumerate(sizes):
+
+        for i, row_meta in enumerate(meta_list):
+            p_active, p_max, p_total = row_meta[0], row_meta[1], row_meta[2]
+            if not p_active:
+                continue
             page = self.pages[i]
+            base_gid = i * self.page_size
+
+            # Zero-copy full-page BMM when every unit in the page is hit and load is well-balanced.
+            if (
+                not page.is_int8_frozen
+                and p_active == self.page_size
+                and p_max > 0
+                and (p_max <= 64 or p_total * 20 >= 11 * self.page_size * p_max)
+            ):
+                assert page.U is not None and page.G is not None and page.V is not None and page.E is not None
+                gid = torch.arange(base_gid, base_gid + self.page_size, device=x.device)
+                pos = torch.arange(p_max, device=x.device)
+                valid = pos < populations[i][:, None]
+                at = (starts[gid, None] + pos).clamp_max(flat.numel() - 1)
+                slots = order[at]
+                tokens = slots // k
+                scale = flat_gates[slots] * valid.to(matmul_dtype)
+                inputs = compact.index_select(0, tokens.flatten()).view(self.page_size, p_max, self.d_model)
+                u_w = page.U if page.U.dtype == matmul_dtype else page.U.to(matmul_dtype)
+                g_w = page.G if page.G.dtype == matmul_dtype else page.G.to(matmul_dtype)
+                v_w = page.V if page.V.dtype == matmul_dtype else page.V.to(matmul_dtype)
+                a1 = torch.bmm(inputs, u_w.transpose(1, 2))
+                a2 = torch.bmm(inputs, g_w.transpose(1, 2))
+                h = F.normalize(F.silu(a2) * a1, dim=-1, eps=1e-6) * scale[..., None]
+                flat_tok = tokens.flatten()
+                values = torch.bmm(h, v_w.transpose(1, 2))
+                dx.index_add_(0, flat_tok, values.flatten(0, 1).to(acc_dtype))
+                if not ablate:
+                    e_w = page.E if page.E.dtype == matmul_dtype else page.E.to(matmul_dtype)
+                    change = torch.bmm(h, e_w.transpose(1, 2))
+                    dr.index_add_(0, flat_tok, change.flatten(0, 1).to(acc_dtype))
+                continue
+
+            groups = [(row_meta[3 + 2 * b], row_meta[4 + 2 * b]) for b in range(len(cuts) - 1)]
+            nonempty_buckets = sum(1 for _, w in groups if w)
+            precast = (
+                not page.is_int8_frozen
+                and page.U is not None
+                and page.U.dtype != matmul_dtype
+                and nonempty_buckets > 1
+                and p_active > self.page_size // 2
+            )
+            if precast:
+                assert page.U is not None and page.G is not None and page.V is not None and page.E is not None
+                u_page = page.U.to(matmul_dtype)
+                g_page = page.G.to(matmul_dtype)
+                v_page = page.V.to(matmul_dtype)
+                e_page = page.E.to(matmul_dtype) if not ablate else None
+            else:
+                u_page = g_page = v_page = e_page = None
+
             start = 0
             for count, width in reversed(groups):
                 if not width:
                     continue
                 rows = ranking[i, start : start + count]
                 start += count
-                gid = i * self.page_size + rows
+                gid = base_gid + rows
                 pos = torch.arange(width, device=x.device)
                 valid = pos < counts[gid, None]
                 at = (starts[gid, None] + pos).clamp_max(flat.numel() - 1)
                 slots = order[at]
                 tokens = slots // k
-                scale = gates.flatten()[slots] * valid
-                inputs = compact.index_select(0, tokens.flatten()).view(-1, width, self.d_model)
-                u, g, v, e = page.fetch_weights(rows, matmul_dtype)
+                scale = flat_gates[slots] * valid.to(matmul_dtype)
+                inputs = compact.index_select(0, tokens.flatten()).view(count, width, self.d_model)
+                if precast:
+                    assert u_page is not None and g_page is not None and v_page is not None
+                    u = u_page.index_select(0, rows)
+                    g = g_page.index_select(0, rows)
+                    v = v_page.index_select(0, rows)
+                    e = e_page.index_select(0, rows) if e_page is not None else None
+                else:
+                    u, g, v, e = page.fetch_weights(rows, matmul_dtype, need_e=not ablate)
                 a1 = torch.bmm(inputs, u.transpose(1, 2))
                 a2 = torch.bmm(inputs, g.transpose(1, 2))
                 h = F.normalize(F.silu(a2) * a1, dim=-1, eps=1e-6) * scale[..., None]
+                flat_tok = tokens.flatten()
                 values = torch.bmm(h, v.transpose(1, 2))
-                dx.index_add_(0, tokens.flatten(), values.flatten(0, 1).to(x.dtype))
+                dx.index_add_(0, flat_tok, values.flatten(0, 1).to(acc_dtype))
                 if not ablate:
+                    assert e is not None
                     change = torch.bmm(h, e.transpose(1, 2))
-                    dr.index_add_(0, tokens.flatten(), change.flatten(0, 1).to(x.dtype))
-        return dx, dr
+                    dr.index_add_(0, flat_tok, change.flatten(0, 1).to(acc_dtype))
+        return dx.to(x.dtype), dr.to(x.dtype)
 
     def forward_step(
         self,

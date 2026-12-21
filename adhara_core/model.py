@@ -315,6 +315,8 @@ class AdharaSRG(nn.Module):
         fixed_op_ids: torch.Tensor | None = None,
         fixed_unit_ids: torch.Tensor | None = None,
         fixed_members: torch.Tensor | None = None,
+        has_doc_boundary: bool | None = None,
+        need_cache: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any],
                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         scale = 1.0 / math.sqrt(max(1.0, float(n_steps_active)))
@@ -329,6 +331,8 @@ class AdharaSRG(nn.Module):
             ablate_transitions=ablate_transitions,
             update_balance=update_stats,
             fixed_top_idx=fixed_op_ids,
+            has_doc_boundary=has_doc_boundary,
+            need_cache=need_cache,
         )
 
         # Direct and recurrent reads must use the same features and keys.
@@ -428,6 +432,11 @@ class AdharaSRG(nn.Module):
         if doc_ids is None:
             prev_last_doc = kv_cache.get("last_doc_id") if kv_cache is not None else None
             doc_ids = self.infer_doc_ids(input_ids, prev_last_doc=prev_last_doc)
+        has_doc_boundary: bool | None = (
+            bool(seq_len > 1 and (doc_ids[:, 1:] != doc_ids[:, :-1]).any())
+            if (doc_ids is not None and kv_cache is None)
+            else None
+        )
 
         x = self.tok_emb(input_ids)
         tokens = x
@@ -532,6 +541,8 @@ class AdharaSRG(nn.Module):
                             fixed_op_ids=f_op,
                             fixed_unit_ids=f_unit,
                             fixed_members=f_member,
+                            has_doc_boundary=has_doc_boundary,
+                            need_cache=False,
                         )
                         if is_initial_pass:
                             _routes.append((op_ids.detach(), unit_ids.detach(), members.detach()))
@@ -573,6 +584,8 @@ class AdharaSRG(nn.Module):
                             fixed_op_ids=f_op,
                             fixed_unit_ids=f_unit,
                             fixed_members=f_member,
+                            has_doc_boundary=has_doc_boundary,
+                            need_cache=False,
                         )
                         if not _sr:
                             _sr.append((res[5].detach(), res[6].detach(), res[8].detach()))
@@ -594,6 +607,8 @@ class AdharaSRG(nn.Module):
                         ablate_transitions=ablate_transitions,
                         update_stats=do_stats,
                         slot_overrides=slot_overrides,
+                        has_doc_boundary=has_doc_boundary,
+                        need_cache=use_cache,
                     )
                 if do_stats and use_ckpt:
                     self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))

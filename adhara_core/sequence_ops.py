@@ -53,14 +53,13 @@ def build_text_pos_coords(
     return coords
 
 
-def apply_mrope(
-    x: torch.Tensor,
+def compute_mrope_cos_sin(
     pos_coords: torch.Tensor,
+    head_dim: int,
     *,
     theta: float = 10000.0,
-) -> torch.Tensor:
-    """Apply multi-dimensional rotary position embeddings (M-RoPE) in FP32."""
-    _, _, _, head_dim = x.shape
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute M-RoPE (cos, sin) tables in FP32 so multiple ops and steps can share them."""
     half = head_dim // 2
     p_dims = pos_coords.shape[-1]
 
@@ -76,14 +75,29 @@ def apply_mrope(
     angles_parts: list[torch.Tensor] = []
     for n_pairs, axis_idx in zip(sections, axes):
         inv_freq = 1.0 / (
-            theta ** (torch.arange(0, n_pairs, device=x.device, dtype=torch.float32) / max(1, n_pairs))
+            theta ** (torch.arange(0, n_pairs, device=pos_coords.device, dtype=torch.float32) / max(1, n_pairs))
         )
         pos_axis = pos_coords[:, :, axis_idx].float()
         angles_parts.append(pos_axis.unsqueeze(-1) * inv_freq.view(1, 1, n_pairs))
 
     angles = torch.cat(angles_parts, dim=-1).unsqueeze(1)
-    cos = torch.cos(angles)
-    sin = torch.sin(angles)
+    return torch.cos(angles), torch.sin(angles)
+
+
+def apply_mrope(
+    x: torch.Tensor,
+    pos_coords: torch.Tensor,
+    *,
+    theta: float = 10000.0,
+    cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Apply multi-dimensional rotary position embeddings (M-RoPE) in FP32."""
+    _, _, _, head_dim = x.shape
+    half = head_dim // 2
+    if cos_sin is None:
+        cos, sin = compute_mrope_cos_sin(pos_coords, head_dim, theta=theta)
+    else:
+        cos, sin = cos_sin
 
     x_f = x.float()
     x1 = x_f[..., :half]
@@ -124,10 +138,17 @@ def _invert_unit_lower_triangular(strict_lower: torch.Tensor) -> torch.Tensor:
     return t_blocks.squeeze(-3)
 
 
-def _safe_causal_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """Call causal SDPA with automatic math fallback when a GPU build lacks flash_attn libraries."""
+def _safe_sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    attn_mask: torch.Tensor | None = None,
+    is_causal: bool = False,
+) -> torch.Tensor:
+    """Call SDPA with automatic math fallback when a GPU build lacks flash_attn libraries."""
     try:
-        return F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=is_causal)
     except RuntimeError as exc:
         if "flash_attn" not in str(exc).lower() or not q.is_cuda:
             raise
@@ -135,7 +156,152 @@ def _safe_causal_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torc
             torch.backends.cuda.enable_flash_sdp(False)
             torch.backends.cuda.enable_mem_efficient_sdp(False)
             torch.backends.cuda.enable_math_sdp(True)
-        return F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=is_causal)
+
+
+def _safe_causal_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Call causal SDPA with automatic math fallback when a GPU build lacks flash_attn libraries."""
+    return _safe_sdpa(q, k, v, is_causal=True)
+
+
+def _recurrent_delta_step(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    log_alpha: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    doc_ids: torch.Tensor | None,
+    prev_doc_id: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    bsz, _, seq_len, _ = q.shape
+    s_cur = state
+    outs: list[torch.Tensor] = []
+    last_doc = prev_doc_id
+    for t in range(seq_len):
+        q_t = q[:, :, t, :]
+        k_t = k[:, :, t, :]
+        v_t = v[:, :, t, :]
+        alpha_t = torch.exp(log_alpha[:, :, t]).unsqueeze(-1).unsqueeze(-1)
+        if doc_ids is not None:
+            cur_doc = doc_ids[:, t]
+            if last_doc is not None:
+                same = (cur_doc == last_doc).to(alpha_t.dtype).view(bsz, 1, 1, 1)
+                alpha_t = alpha_t * same
+            last_doc = cur_doc
+        beta_t = beta[:, :, t].unsqueeze(-1)
+        s_dec = s_cur * alpha_t
+        v_pred = torch.einsum("bhkd,bhk->bhd", s_dec, k_t)
+        u_t = beta_t * (v_t - v_pred)
+        s_cur = s_dec + torch.einsum("bhk,bhd->bhkd", k_t, u_t)
+        outs.append(torch.einsum("bhkd,bhk->bhd", s_cur, q_t))
+    return torch.stack(outs, dim=2), s_cur
+
+
+def _chunkwise_delta_recurrence(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    log_alpha: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    chunk_size: int,
+    doc_ids: torch.Tensor | None,
+    prev_doc_id: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    bsz, n_h, seq_len, d_h = q.shape
+    c_len = int(chunk_size)
+    pad_len = (c_len - (seq_len % c_len)) % c_len
+    if pad_len > 0:
+        q = F.pad(q, (0, 0, 0, pad_len))
+        k = F.pad(k, (0, 0, 0, pad_len))
+        v = F.pad(v, (0, 0, 0, pad_len))
+        log_alpha = F.pad(log_alpha, (0, pad_len), value=0.0)
+        beta = F.pad(beta, (0, pad_len), value=0.0)
+        if doc_ids is not None:
+            doc_ids = torch.cat([doc_ids, doc_ids[:, -1:].expand(bsz, pad_len)], dim=1)
+
+    total_len = seq_len + pad_len
+    n_chunks = total_len // c_len
+    q_c = q.view(bsz, n_h, n_chunks, c_len, d_h)
+    k_c = k.view(bsz, n_h, n_chunks, c_len, d_h)
+    v_c = v.view(bsz, n_h, n_chunks, c_len, d_h)
+    la_c = log_alpha.view(bsz, n_h, n_chunks, c_len)
+    beta_c = beta.view(bsz, n_h, n_chunks, c_len)
+
+    g_cum = torch.cumsum(la_c, dim=-1)
+    decay_diff = g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)
+    tril_strict = torch.tril(torch.ones((c_len, c_len), device=q.device, dtype=torch.bool), diagonal=-1)
+    tril_incl = torch.tril(torch.ones((c_len, c_len), device=q.device, dtype=torch.bool), diagonal=0)
+
+    if doc_ids is not None:
+        doc_c = doc_ids.view(bsz, n_chunks, c_len)
+        same_pair = (doc_c.unsqueeze(-1) == doc_c.unsqueeze(-2)).unsqueeze(1)
+        strict_mask = tril_strict & same_pair
+        incl_mask = tril_incl & same_pair
+        first_doc = doc_c[:, :, 0:1]
+        same_first = (doc_c == first_doc).unsqueeze(1).to(q.dtype)
+        prev_chunk_last = torch.empty((bsz, n_chunks), device=q.device, dtype=doc_ids.dtype)
+        prev_chunk_last[:, 0] = prev_doc_id if prev_doc_id is not None else doc_c[:, 0, 0]
+        if n_chunks > 1:
+            prev_chunk_last[:, 1:] = doc_c[:, :-1, -1]
+        carry_in = (doc_c[:, :, 0] == prev_chunk_last).to(q.dtype).view(bsz, 1, n_chunks, 1, 1)
+        same_last = (doc_c == doc_c[:, :, -1:]).unsqueeze(1).to(q.dtype)
+    else:
+        strict_mask = tril_strict
+        incl_mask = tril_incl
+        same_first = None
+        carry_in = None
+        same_last = None
+
+    decay_strict = torch.exp(decay_diff.masked_fill(~strict_mask, 0.0)) * strict_mask.to(q.dtype)
+    decay_incl = torch.exp(decay_diff.masked_fill(~incl_mask, 0.0)) * incl_mask.to(q.dtype)
+
+    kk_t = torch.matmul(k_c, k_c.transpose(-1, -2))
+    strict_lower = (beta_c.unsqueeze(-1) * decay_strict) * kk_t
+    t_mat = _invert_unit_lower_triangular(strict_lower)
+
+    g_from_start = torch.exp(g_cum)
+    if same_first is not None:
+        g_from_start = g_from_start * same_first
+
+    w_basis = torch.matmul(t_mat, (beta_c * g_from_start).unsqueeze(-1) * k_c)
+    u_local = torch.matmul(t_mat, beta_c.unsqueeze(-1) * v_c)
+
+    qk_t = torch.matmul(q_c, k_c.transpose(-1, -2)) * decay_incl
+    q_scaled = q_c * g_from_start.unsqueeze(-1)
+    g_to_end = torch.exp(g_cum[..., -1:] - g_cum)
+    if same_last is not None:
+        g_to_end = g_to_end * same_last
+    k_end_scale_t = (g_to_end.unsqueeze(-1) * k_c).transpose(-1, -2)
+    chunk_decay = torch.exp(g_cum[..., -1])
+    if same_first is not None:
+        chunk_decay = chunk_decay * same_first[..., -1]
+    chunk_decay = chunk_decay.unsqueeze(-1).unsqueeze(-1)
+
+    u_chunks = u_local.unbind(dim=2)
+    w_chunks = w_basis.unbind(dim=2)
+    q_chunks = q_scaled.unbind(dim=2)
+    qk_chunks = qk_t.unbind(dim=2)
+    cd_chunks = chunk_decay.unbind(dim=2)
+    kt_chunks = k_end_scale_t.unbind(dim=2)
+    ci_chunks = carry_in.unbind(dim=2) if carry_in is not None else None
+
+    s_cur = state
+    out_chunks: list[torch.Tensor] = []
+    for idx in range(n_chunks):
+        s_in = s_cur * ci_chunks[idx] if ci_chunks is not None else s_cur
+        u_eff = u_chunks[idx] - torch.matmul(w_chunks[idx], s_in)
+
+        o_inter = torch.matmul(q_chunks[idx], s_in)
+        o_intra = torch.matmul(qk_chunks[idx], u_eff)
+        out_chunks.append(o_inter + o_intra)
+
+        s_dec = s_in * cd_chunks[idx]
+        s_cur = s_dec + torch.matmul(kt_chunks[idx], u_eff)
+
+    out = torch.cat(out_chunks, dim=2)[:, :, :seq_len, :]
+    return out, s_cur
 
 
 class LatentAttnOp(nn.Module):
@@ -181,44 +347,69 @@ class LatentAttnOp(nn.Module):
         kv_doc_ids: torch.Tensor | None = None,
         ablate_transitions: bool = False,
         token_gate: torch.Tensor | None = None,
+        has_doc_split: bool | None = None,
+        kv_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         bsz, t_q, _ = x_norm.shape
         t_kv = z_all.shape[1]
         past_len = t_kv - t_q
+        # Windowed tiling is identical to standard causal attention whenever every key fits in window.
+        use_window = bool(self.window and t_kv > self.window)
 
         # Sparse-query fast path: only compute Q/SDPA/O for tokens that actually routed to this op
-        if token_gate is not None and t_q > 1 and not self.window and not self.decay:
+        if token_gate is not None and t_q > 1 and not use_window and not self.decay:
             active_mask = token_gate > 0
             per_b_counts = active_mask.long().sum(dim=1)
             max_act = int(per_b_counts.max().item())
-            if 0 < max_act <= (t_q // 2):
+            if max_act == 0 and not self.training:
+                dx_zero = torch.zeros((bsz, t_q, self.d_model), device=x_norm.device, dtype=x_norm.dtype)
+                dr_zero = torch.zeros((bsz, t_q, self.d_routing), device=x_norm.device, dtype=x_norm.dtype)
+                return dx_zero, dr_zero
+            if max_act <= (t_q // 2):
+                eff_act = max(1, max_act)
                 device = x_norm.device
                 positions = torch.arange(t_q, device=device).expand(bsz, -1)
-                chosen = positions.masked_fill(~active_mask, t_q).topk(max_act, largest=False).values
+                chosen = positions.masked_fill(~active_mask, t_q).topk(eff_act, largest=False).values
                 valid_q = chosen < t_q
                 idx_pad = chosen.clamp_max(t_q - 1)
 
-                idx_x = idx_pad.unsqueeze(-1).expand(bsz, max_act, self.d_model)
-                idx_p = idx_pad.unsqueeze(-1).expand(bsz, max_act, q_pos_coords.shape[-1])
+                idx_x = idx_pad.unsqueeze(-1).expand(bsz, eff_act, self.d_model)
                 x_sub = torch.gather(x_norm, dim=1, index=idx_x)
-                q_pos_sub = torch.gather(q_pos_coords, dim=1, index=idx_p)
 
-                q = self.q_proj(x_sub).view(bsz, max_act, self.n_heads, self.head_dim).transpose(1, 2)
+                q = self.q_proj(x_sub).view(bsz, eff_act, self.n_heads, self.head_dim).transpose(1, 2)
                 k = self.k_up(z_all).view(bsz, t_kv, self.n_heads, self.head_dim).transpose(1, 2)
                 v = self.v_up(z_all).view(bsz, t_kv, self.n_heads, self.head_dim).transpose(1, 2)
 
-                q = apply_mrope(self.q_norm(q), q_pos_sub, theta=self.rope_theta)
-                k = apply_mrope(self.k_norm(k), kv_pos_coords, theta=self.rope_theta)
+                if kv_cos_sin is not None:
+                    cos_kv, sin_kv = kv_cos_sin
+                    q_abs_idx = (past_len + idx_pad).unsqueeze(1).unsqueeze(-1).expand(bsz, 1, eff_act, cos_kv.shape[-1])
+                    q_cs = (torch.gather(cos_kv, dim=2, index=q_abs_idx), torch.gather(sin_kv, dim=2, index=q_abs_idx))
+                    q = apply_mrope(self.q_norm(q), q_pos_coords, theta=self.rope_theta, cos_sin=q_cs)
+                    k = apply_mrope(self.k_norm(k), kv_pos_coords, theta=self.rope_theta, cos_sin=kv_cos_sin)
+                else:
+                    idx_p = idx_pad.unsqueeze(-1).expand(bsz, eff_act, q_pos_coords.shape[-1])
+                    q_pos_sub = torch.gather(q_pos_coords, dim=1, index=idx_p)
+                    q = apply_mrope(self.q_norm(q), q_pos_sub, theta=self.rope_theta)
+                    k = apply_mrope(self.k_norm(k), kv_pos_coords, theta=self.rope_theta)
 
-                q_abs = (past_len + idx_pad).unsqueeze(2)  # (B, max_act, 1)
+                q_abs = (past_len + idx_pad).unsqueeze(2)  # (B, eff_act, 1)
                 k_abs = torch.arange(0, t_kv, device=device).view(1, 1, t_kv)
-                mask = (k_abs <= q_abs).unsqueeze(1)  # (B, 1, max_act, t_kv)
-                if q_doc_ids is not None and kv_doc_ids is not None and bool((kv_doc_ids != kv_doc_ids[:, :1]).any()):
+                mask = (k_abs <= q_abs).unsqueeze(1)  # (B, 1, eff_act, t_kv)
+                if has_doc_split is None:
+                    doc_split = (
+                        q_doc_ids is not None
+                        and kv_doc_ids is not None
+                        and bool((kv_doc_ids != kv_doc_ids[:, :1]).any())
+                    )
+                else:
+                    doc_split = bool(has_doc_split) and q_doc_ids is not None and kv_doc_ids is not None
+                if doc_split:
+                    assert q_doc_ids is not None and kv_doc_ids is not None
                     q_doc_sub = torch.gather(q_doc_ids, dim=1, index=idx_pad)
                     mask = mask & (q_doc_sub.unsqueeze(2) == kv_doc_ids.unsqueeze(1)).unsqueeze(1)
 
-                attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False)
-                merged = attn_out.transpose(1, 2).contiguous().view(bsz, max_act, self.d_model)
+                attn_out = _safe_sdpa(q, k, v, attn_mask=mask, is_causal=False)
+                merged = attn_out.transpose(1, 2).contiguous().view(bsz, eff_act, self.d_model)
                 dx_sub = self.o_proj(merged)
                 g_sub = torch.gather(token_gate, dim=1, index=idx_pad).to(dx_sub.dtype) * valid_q.to(dx_sub.dtype)
                 dx_sub = dx_sub * g_sub.unsqueeze(-1)
@@ -230,30 +421,44 @@ class LatentAttnOp(nn.Module):
                 else:
                     dr_sub = self.transition_proj(dx_sub)
                     dr_full = torch.zeros((bsz, t_q, self.d_routing), device=device, dtype=dr_sub.dtype)
-                    dr_full.scatter_add_(1, idx_pad.unsqueeze(-1).expand(bsz, max_act, self.d_routing), dr_sub)
+                    dr_full.scatter_add_(1, idx_pad.unsqueeze(-1).expand(bsz, eff_act, self.d_routing), dr_sub)
                 return dx_full, dr_full
 
         q = self.q_proj(x_norm).view(bsz, t_q, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_up(z_all).view(bsz, t_kv, self.n_heads, self.head_dim).transpose(1, 2)
         v = self.v_up(z_all).view(bsz, t_kv, self.n_heads, self.head_dim).transpose(1, 2)
 
-        q = apply_mrope(self.q_norm(q), q_pos_coords, theta=self.rope_theta)
-        k = apply_mrope(self.k_norm(k), kv_pos_coords, theta=self.rope_theta)
+        if kv_cos_sin is not None:
+            q_cs = (kv_cos_sin[0][:, :, past_len:], kv_cos_sin[1][:, :, past_len:])
+            q = apply_mrope(self.q_norm(q), q_pos_coords, theta=self.rope_theta, cos_sin=q_cs)
+            k = apply_mrope(self.k_norm(k), kv_pos_coords, theta=self.rope_theta, cos_sin=kv_cos_sin)
+        else:
+            q = apply_mrope(self.q_norm(q), q_pos_coords, theta=self.rope_theta)
+            k = apply_mrope(self.k_norm(k), kv_pos_coords, theta=self.rope_theta)
 
-        has_doc_split = (
-            not self.window and q_doc_ids is not None
-            and kv_doc_ids is not None
-            and bool((kv_doc_ids != kv_doc_ids[:, :1]).any())
-        )
-        if self.window:
+        if has_doc_split is None:
+            doc_split = (
+                not use_window
+                and q_doc_ids is not None
+                and kv_doc_ids is not None
+                and bool((kv_doc_ids != kv_doc_ids[:, :1]).any())
+            )
+        else:
+            doc_split = (
+                not use_window
+                and bool(has_doc_split)
+                and q_doc_ids is not None
+                and kv_doc_ids is not None
+            )
+        if use_window:
             attn_out = self._windowed(q, k, v, q_doc_ids, kv_doc_ids)
-        elif not has_doc_split and past_len == 0 and not self.decay:
+        elif not doc_split and past_len == 0 and not self.decay:
             attn_out = _safe_causal_sdpa(q, k, v)
         else:
             q_idx = torch.arange(past_len, past_len + t_q, device=x_norm.device).unsqueeze(1)
             k_idx = torch.arange(0, t_kv, device=x_norm.device).unsqueeze(0)
             causal = (k_idx <= q_idx).unsqueeze(0).unsqueeze(0)
-            if has_doc_split:
+            if doc_split:
                 assert q_doc_ids is not None and kv_doc_ids is not None
                 same_doc = (q_doc_ids.unsqueeze(2) == kv_doc_ids.unsqueeze(1)).unsqueeze(1)
                 mask = causal & same_doc
@@ -264,7 +469,7 @@ class LatentAttnOp(nn.Module):
                 slopes = torch.linspace(0., 2.5, self.n_heads, device=q.device)
                 prior = -(q_idx - k_idx).clamp_min(0).float().log1p() * slopes[:, None, None]
                 mask = prior[None].expand(bsz, -1, -1, -1).masked_fill(~mask, -torch.inf)
-            attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False)
+            attn_out = _safe_sdpa(q, k, v, attn_mask=mask, is_causal=False)
 
         merged = attn_out.transpose(1, 2).contiguous().view(bsz, t_q, self.d_model)
         dx = self.o_proj(merged)
@@ -322,8 +527,8 @@ class LatentAttnOp(nn.Module):
                 return torch.cat((local_values, pooled[:, None].expand(-1, groups, -1, -1, -1)), 3)
             keys = append(keys, k)
             vals = append(vals, v)
-        out = F.scaled_dot_product_attention(q.flatten(0, 1), keys.flatten(0, 1), vals.flatten(0, 1),
-                                             attn_mask=mask.flatten(0, 1)[:, None])
+        out = _safe_sdpa(q.flatten(0, 1), keys.flatten(0, 1), vals.flatten(0, 1),
+                         attn_mask=mask.flatten(0, 1)[:, None], is_causal=False)
         return out.view(b, groups, h, tile, d).transpose(1, 2).reshape(b, h, -1, d)[:, :, :length]
 
 
@@ -382,6 +587,7 @@ class DeltaRecurrentOp(nn.Module):
         conv_state: torch.Tensor | None,
         doc_ids: torch.Tensor | None,
         prev_doc_id: torch.Tensor | None,
+        has_boundary: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.qkv_conv is None:
             return qkv, None
@@ -396,12 +602,13 @@ class DeltaRecurrentOp(nn.Module):
         w = self.qkv_conv.weight.to(u.dtype)
         b = self.qkv_conv.bias.to(u.dtype) if self.qkv_conv.bias is not None else None
 
-        has_boundary = False
-        if doc_ids is not None:
-            if seq_len > 1 and bool((doc_ids[:, 1:] != doc_ids[:, :-1]).any()):
-                has_boundary = True
-            if prev_doc_id is not None and bool((doc_ids[:, 0] != prev_doc_id).any()):
-                has_boundary = True
+        if has_boundary is None:
+            has_boundary = False
+            if doc_ids is not None:
+                if seq_len > 1 and bool((doc_ids[:, 1:] != doc_ids[:, :-1]).any()):
+                    has_boundary = True
+                if prev_doc_id is not None and bool((doc_ids[:, 0] != prev_doc_id).any()):
+                    has_boundary = True
 
         if not has_boundary:
             conv_out = F.conv1d(u_cat, w, b, groups=channels)
@@ -439,28 +646,7 @@ class DeltaRecurrentOp(nn.Module):
         doc_ids: torch.Tensor | None,
         prev_doc_id: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        bsz, _, seq_len, _ = q.shape
-        s_cur = state
-        outs: list[torch.Tensor] = []
-        last_doc = prev_doc_id
-        for t in range(seq_len):
-            q_t = q[:, :, t, :]
-            k_t = k[:, :, t, :]
-            v_t = v[:, :, t, :]
-            alpha_t = torch.exp(log_alpha[:, :, t]).unsqueeze(-1).unsqueeze(-1)
-            if doc_ids is not None:
-                cur_doc = doc_ids[:, t]
-                if last_doc is not None:
-                    same = (cur_doc == last_doc).to(alpha_t.dtype).view(bsz, 1, 1, 1)
-                    alpha_t = alpha_t * same
-                last_doc = cur_doc
-            beta_t = beta[:, :, t].unsqueeze(-1)
-            s_dec = s_cur * alpha_t
-            v_pred = torch.einsum("bhkd,bhk->bhd", s_dec, k_t)
-            u_t = beta_t * (v_t - v_pred)
-            s_cur = s_dec + torch.einsum("bhk,bhd->bhkd", k_t, u_t)
-            outs.append(torch.einsum("bhkd,bhk->bhd", s_cur, q_t))
-        return torch.stack(outs, dim=2), s_cur
+        return _recurrent_delta_step(q, k, v, log_alpha, beta, state, doc_ids, prev_doc_id)
 
     def _chunkwise_forward(
         self,
@@ -473,89 +659,7 @@ class DeltaRecurrentOp(nn.Module):
         doc_ids: torch.Tensor | None,
         prev_doc_id: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        bsz, n_h, seq_len, d_h = q.shape
-        c_len = self.chunk_size
-        pad_len = (c_len - (seq_len % c_len)) % c_len
-        if pad_len > 0:
-            q = F.pad(q, (0, 0, 0, pad_len))
-            k = F.pad(k, (0, 0, 0, pad_len))
-            v = F.pad(v, (0, 0, 0, pad_len))
-            log_alpha = F.pad(log_alpha, (0, pad_len), value=0.0)
-            beta = F.pad(beta, (0, pad_len), value=0.0)
-            if doc_ids is not None:
-                doc_ids = torch.cat([doc_ids, doc_ids[:, -1:].expand(bsz, pad_len)], dim=1)
-
-        total_len = seq_len + pad_len
-        n_chunks = total_len // c_len
-        q_c = q.view(bsz, n_h, n_chunks, c_len, d_h)
-        k_c = k.view(bsz, n_h, n_chunks, c_len, d_h)
-        v_c = v.view(bsz, n_h, n_chunks, c_len, d_h)
-        la_c = log_alpha.view(bsz, n_h, n_chunks, c_len)
-        beta_c = beta.view(bsz, n_h, n_chunks, c_len)
-
-        g_cum = torch.cumsum(la_c, dim=-1)
-        decay_diff = g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)
-        tril_strict = torch.tril(torch.ones((c_len, c_len), device=q.device, dtype=torch.bool), diagonal=-1)
-        tril_incl = torch.tril(torch.ones((c_len, c_len), device=q.device, dtype=torch.bool), diagonal=0)
-
-        if doc_ids is not None:
-            doc_c = doc_ids.view(bsz, n_chunks, c_len)
-            same_pair = (doc_c.unsqueeze(-1) == doc_c.unsqueeze(-2)).unsqueeze(1)
-            strict_mask = tril_strict & same_pair
-            incl_mask = tril_incl & same_pair
-            first_doc = doc_c[:, :, 0:1]
-            same_first = (doc_c == first_doc).unsqueeze(1).to(q.dtype)
-            prev_chunk_last = torch.empty((bsz, n_chunks), device=q.device, dtype=doc_ids.dtype)
-            prev_chunk_last[:, 0] = prev_doc_id if prev_doc_id is not None else doc_c[:, 0, 0]
-            if n_chunks > 1:
-                prev_chunk_last[:, 1:] = doc_c[:, :-1, -1]
-            carry_in = (doc_c[:, :, 0] == prev_chunk_last).to(q.dtype).view(bsz, 1, n_chunks, 1, 1)
-            same_last = (doc_c == doc_c[:, :, -1:]).unsqueeze(1).to(q.dtype)
-        else:
-            strict_mask = tril_strict
-            incl_mask = tril_incl
-            same_first = None
-            carry_in = None
-            same_last = None
-
-        decay_strict = torch.exp(decay_diff.masked_fill(~strict_mask, 0.0)) * strict_mask.to(q.dtype)
-        decay_incl = torch.exp(decay_diff.masked_fill(~incl_mask, 0.0)) * incl_mask.to(q.dtype)
-
-        kk_t = torch.matmul(k_c, k_c.transpose(-1, -2))
-        strict_lower = (beta_c.unsqueeze(-1) * decay_strict) * kk_t
-        t_mat = _invert_unit_lower_triangular(strict_lower)
-
-        g_from_start = torch.exp(g_cum)
-        if same_first is not None:
-            g_from_start = g_from_start * same_first
-
-        w_basis = torch.matmul(t_mat, (beta_c * g_from_start).unsqueeze(-1) * k_c)
-        u_local = torch.matmul(t_mat, beta_c.unsqueeze(-1) * v_c)
-
-        qk_t = torch.matmul(q_c, k_c.transpose(-1, -2)) * decay_incl
-        g_to_end = torch.exp(g_cum[..., -1:] - g_cum)
-        if same_last is not None:
-            g_to_end = g_to_end * same_last
-        k_end_scale = g_to_end.unsqueeze(-1) * k_c
-        chunk_decay = torch.exp(g_cum[..., -1])
-        if same_first is not None:
-            chunk_decay = chunk_decay * same_first[..., -1]
-
-        s_cur = state
-        out_chunks: list[torch.Tensor] = []
-        for idx in range(n_chunks):
-            s_in = s_cur * carry_in[:, :, idx] if carry_in is not None else s_cur
-            u_eff = u_local[:, :, idx] - torch.matmul(w_basis[:, :, idx], s_in)
-
-            o_inter = torch.matmul(q_c[:, :, idx] * g_from_start[:, :, idx].unsqueeze(-1), s_in)
-            o_intra = torch.matmul(qk_t[:, :, idx], u_eff)
-            out_chunks.append(o_inter + o_intra)
-
-            s_dec = s_in * chunk_decay[:, :, idx].unsqueeze(-1).unsqueeze(-1)
-            s_cur = s_dec + torch.matmul(k_end_scale[:, :, idx].transpose(-1, -2), u_eff)
-
-        out = torch.cat(out_chunks, dim=2)[:, :, :seq_len, :]
-        return out, s_cur
+        return _chunkwise_delta_recurrence(q, k, v, log_alpha, beta, state, self.chunk_size, doc_ids, prev_doc_id)
 
     def forward(
         self,
@@ -565,14 +669,25 @@ class DeltaRecurrentOp(nn.Module):
         doc_ids: torch.Tensor | None = None,
         cache_entry: dict[str, Any] | None = None,
         ablate_transitions: bool = False,
+        has_doc_boundary: bool | None = None,
+        need_cache: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
         bsz, seq_len, _ = x_norm.shape
         conv_state = cache_entry.get("conv_state") if cache_entry is not None else None
         prev_state = cache_entry.get("state") if cache_entry is not None else None
         prev_doc_id = cache_entry.get("last_doc_id") if cache_entry is not None else None
 
+        if has_doc_boundary is None and doc_ids is not None:
+            has_doc_boundary = (seq_len > 1 and bool((doc_ids[:, 1:] != doc_ids[:, :-1]).any())) or (
+                prev_doc_id is not None and bool((doc_ids[:, 0] != prev_doc_id).any())
+            )
+        eff_doc_ids = doc_ids if (doc_ids is not None and has_doc_boundary) else None
+
         qkv_raw = self.qkv_proj(x_norm)
-        qkv_conv, new_conv_state = self._apply_short_conv(qkv_raw, conv_state, doc_ids, prev_doc_id)
+        gate_raw_in = self.decay_write_proj(x_norm)
+        qkv_conv, new_conv_state = self._apply_short_conv(
+            qkv_raw, conv_state, eff_doc_ids, prev_doc_id, has_boundary=bool(has_doc_boundary)
+        )
         q_raw, k_raw, v_raw = torch.split(qkv_conv, self.inner_dim, dim=-1)
 
         with autocast_disabled(x_norm.device):
@@ -590,7 +705,7 @@ class DeltaRecurrentOp(nn.Module):
             )
             v = F.silu(v_raw.float()).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
 
-            gate_raw = self.decay_write_proj(x_norm).float()
+            gate_raw = gate_raw_in.float()
             alpha_logit, beta_logit = torch.split(gate_raw, self.n_heads, dim=-1)
             log_alpha = F.logsigmoid(alpha_logit).transpose(1, 2)
             beta = torch.sigmoid(beta_logit).transpose(1, 2) * token_gate.float().unsqueeze(1)
@@ -605,9 +720,9 @@ class DeltaRecurrentOp(nn.Module):
                 s0 = prev_state.to(device=x_norm.device, dtype=torch.float32)
 
             if seq_len < self.chunk_size or seq_len == 1:
-                o_f, s_end = self._recurrent_step(q, k, v, log_alpha, beta, s0, doc_ids, prev_doc_id)
+                o_f, s_end = self._recurrent_step(q, k, v, log_alpha, beta, s0, eff_doc_ids, prev_doc_id)
             else:
-                o_f, s_end = self._chunkwise_forward(q, k, v, log_alpha, beta, s0, doc_ids, prev_doc_id)
+                o_f, s_end = self._chunkwise_forward(q, k, v, log_alpha, beta, s0, eff_doc_ids, prev_doc_id)
 
             inv_rms = torch.rsqrt(o_f.pow(2).mean(dim=-1, keepdim=True) + self.norm_eps)
             o_norm = (o_f * inv_rms * self.o_norm_weight.float().view(1, 1, 1, self.head_dim)).to(x_norm.dtype)
@@ -620,11 +735,14 @@ class DeltaRecurrentOp(nn.Module):
         else:
             dr = self.transition_proj(dx)
 
-        new_cache = {
-            "state": s_end.detach(),
-            "conv_state": new_conv_state,
-            "last_doc_id": doc_ids[:, -1].detach() if doc_ids is not None else None,
-        }
+        if need_cache:
+            new_cache: dict[str, Any] = {
+                "state": s_end.detach(),
+                "conv_state": new_conv_state,
+                "last_doc_id": doc_ids[:, -1].detach() if doc_ids is not None else None,
+            }
+        else:
+            new_cache = {}
         return dx, dr, new_cache
 
 
@@ -696,7 +814,7 @@ class SequenceOpPool(nn.Module):
         mask = None
         if docs is not None and kv_docs is not None:
             mask = (docs[:, :, None] == kv_docs[:, None]).tril(diagonal=length-t)[:, None]
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None)
+        out = _safe_sdpa(q, k, v, attn_mask=mask, is_causal=mask is None)
         out = out.reshape(b, n, heads, t, width).permute(1, 0, 3, 2, 4).reshape(n, b*t, d)
         o = torch.stack([op.o_proj.weight for op in ops])
         dx = torch.bmm(out, o.transpose(1, 2))
@@ -707,6 +825,137 @@ class SequenceOpPool(nn.Module):
             e = torch.stack([op.transition_proj.weight for op in ops])
             dr = torch.bmm(dx, e.transpose(1, 2)).to(x.dtype).sum(0).view(b, t, -1)
         return dx.to(x.dtype).sum(0).view(b, t, d), dr
+
+    def _delta_group(
+        self,
+        x_norm: torch.Tensor,
+        doc_ids: torch.Tensor | None,
+        delta_gates: torch.Tensor,
+        ablate_transitions: bool,
+        has_doc_boundary: bool,
+        need_cache: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, list[dict[str, Any] | None]]:
+        """Fuse all DeltaRecurrentOps into single batched projections, conv, and WY chunk scan."""
+        ops = self.delta_ops
+        n_d = len(ops)
+        first = ops[0]
+        bsz, seq_len, _ = x_norm.shape
+        n_h = first.n_heads
+        d_h = first.head_dim
+        inner = first.inner_dim
+        c_per_op = 3 * inner
+        c_tot = n_d * c_per_op
+        k_conv = first.conv_kernel
+
+        qkv_w = torch.cat([op.qkv_proj.weight for op in ops], dim=0)
+        qkv_raw = F.linear(x_norm, qkv_w)
+
+        new_conv_all: torch.Tensor | None = None
+        if k_conv > 1:
+            u = qkv_raw.transpose(1, 2)
+            pad = torch.zeros((bsz, c_tot, k_conv - 1), device=u.device, dtype=u.dtype)
+            u_cat = torch.cat([pad, u], dim=-1)
+            w_conv = torch.cat([op.qkv_conv.weight for op in ops], dim=0).to(u.dtype)  # type: ignore[union-attr]
+            b_conv = torch.cat([op.qkv_conv.bias for op in ops], dim=0).to(u.dtype)  # type: ignore[union-attr]
+            if not has_doc_boundary or doc_ids is None:
+                conv_out = F.conv1d(u_cat, w_conv, b_conv, groups=c_tot)
+                if need_cache:
+                    new_conv_all = u_cat[:, :, -(k_conv - 1) :].detach()
+            else:
+                hist_doc = doc_ids[:, :1].expand(bsz, k_conv - 1)
+                doc_cat = torch.cat([hist_doc, doc_ids], dim=1)
+                conv_out = u * w_conv[:, 0, k_conv - 1].view(1, c_tot, 1)
+                for d in range(1, k_conv):
+                    tap = u_cat[:, :, (k_conv - 1 - d) : (k_conv - 1 - d) + seq_len]
+                    tap_doc = doc_cat[:, (k_conv - 1 - d) : (k_conv - 1 - d) + seq_len]
+                    same = (tap_doc == doc_ids).to(u.dtype).unsqueeze(1)
+                    w_d = w_conv[:, 0, k_conv - 1 - d].view(1, c_tot, 1)
+                    conv_out = conv_out + tap * same * w_d
+                conv_out = conv_out + b_conv.view(1, c_tot, 1)
+                if need_cache:
+                    tail_same = (doc_cat[:, -(k_conv - 1) :] == doc_ids[:, -1:]).to(u.dtype).unsqueeze(1)
+                    new_conv_all = (u_cat[:, :, -(k_conv - 1) :] * tail_same).detach()
+            qkv_conv = conv_out.transpose(1, 2)
+        else:
+            qkv_conv = qkv_raw
+
+        q_raw, k_raw, v_raw = qkv_conv.view(bsz, seq_len, n_d, 3, inner).unbind(dim=3)
+        tot_h = n_d * n_h
+        eff_doc_ids = doc_ids if (doc_ids is not None and has_doc_boundary) else None
+
+        dw_w = torch.cat([op.decay_write_proj.weight for op in ops], dim=0)
+        dw_b = torch.cat([op.decay_write_proj.bias for op in ops], dim=0)
+        gate_raw_in = F.linear(x_norm, dw_w, dw_b)
+
+        with autocast_disabled(x_norm.device):
+            q = F.normalize(
+                F.silu(q_raw.float()).reshape(bsz, seq_len, tot_h, d_h).transpose(1, 2),
+                p=2.0,
+                dim=-1,
+                eps=1e-6,
+            )
+            k = F.normalize(
+                F.silu(k_raw.float()).reshape(bsz, seq_len, tot_h, d_h).transpose(1, 2),
+                p=2.0,
+                dim=-1,
+                eps=1e-6,
+            )
+            v = F.silu(v_raw.float()).reshape(bsz, seq_len, tot_h, d_h).transpose(1, 2)
+
+            gate_raw = gate_raw_in.float().view(bsz, seq_len, n_d, 2, n_h)
+            alpha_logit = gate_raw[:, :, :, 0, :].reshape(bsz, seq_len, tot_h)
+            beta_logit = gate_raw[:, :, :, 1, :].reshape(bsz, seq_len, tot_h)
+            log_alpha = F.logsigmoid(alpha_logit).transpose(1, 2)
+            g_exp = delta_gates.float().unsqueeze(-1).expand(bsz, seq_len, n_d, n_h).reshape(bsz, seq_len, tot_h)
+            beta = torch.sigmoid(beta_logit).transpose(1, 2) * g_exp.transpose(1, 2)
+
+            s0 = torch.zeros((bsz, tot_h, d_h, d_h), device=x_norm.device, dtype=torch.float32)
+            if seq_len < first.chunk_size or seq_len == 1:
+                o_f, s_end = _recurrent_delta_step(q, k, v, log_alpha, beta, s0, eff_doc_ids, None)
+            else:
+                o_f, s_end = _chunkwise_delta_recurrence(
+                    q, k, v, log_alpha, beta, s0, first.chunk_size, eff_doc_ids, None
+                )
+
+            inv_rms = torch.rsqrt(o_f.pow(2).mean(dim=-1, keepdim=True) + first.norm_eps)
+            o_w_norm = torch.stack([op.o_norm_weight.float() for op in ops], dim=0).view(1, n_d, 1, 1, d_h)
+            o_norm = (
+                o_f.view(bsz, n_d, n_h, seq_len, d_h)
+                * inv_rms.view(bsz, n_d, n_h, seq_len, 1)
+                * o_w_norm
+            ).to(x_norm.dtype)
+
+        g_w = torch.cat([op.g_proj.weight for op in ops], dim=0)
+        out_gate = torch.sigmoid(F.linear(x_norm, g_w)).view(bsz, seq_len, n_d, n_h, d_h).permute(0, 2, 3, 1, 4)
+        merged = (o_norm * out_gate).permute(1, 0, 3, 2, 4).reshape(n_d, bsz * seq_len, inner)
+
+        o_w = torch.stack([op.o_proj.weight for op in ops], dim=0).to(merged.dtype)
+        dx_all = torch.bmm(merged, o_w.transpose(1, 2))
+        g_scale = delta_gates.reshape(bsz * seq_len, n_d).transpose(0, 1).to(dx_all.dtype).unsqueeze(-1)
+        dx_weighted = dx_all * g_scale
+        dx_sum = dx_weighted.sum(dim=0).view(bsz, seq_len, self.d_model).to(x_norm.dtype)
+
+        if ablate_transitions:
+            dr_sum = x_norm.new_zeros((bsz, seq_len, self.d_routing))
+        else:
+            t_w = torch.stack([op.transition_proj.weight for op in ops], dim=0).to(dx_weighted.dtype)
+            dr_sum = torch.bmm(dx_weighted, t_w.transpose(1, 2)).sum(dim=0).view(bsz, seq_len, self.d_routing).to(x_norm.dtype)
+
+        if need_cache:
+            last_doc = doc_ids[:, -1].detach() if doc_ids is not None else None
+            s_parts = s_end.detach().view(bsz, n_d, n_h, d_h, d_h).unbind(dim=1)
+            c_parts = (
+                new_conv_all.view(bsz, n_d, c_per_op, k_conv - 1).unbind(dim=1)
+                if new_conv_all is not None
+                else [None] * n_d
+            )
+            caches: list[dict[str, Any] | None] = [
+                {"state": s_parts[j], "conv_state": c_parts[j], "last_doc_id": last_doc}
+                for j in range(n_d)
+            ]
+        else:
+            caches = [None] * n_d
+        return dx_sum, dr_sum, caches
 
     def forward_step(
         self,
@@ -720,6 +969,8 @@ class SequenceOpPool(nn.Module):
         ablate_transitions: bool = False,
         update_balance: bool = False,
         fixed_top_idx: torch.Tensor | None = None,
+        has_doc_boundary: bool | None = None,
+        need_cache: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any], torch.Tensor]:
         bsz, seq_len, _ = x.shape
         x_norm = self.in_norm(x)
@@ -737,6 +988,10 @@ class SequenceOpPool(nn.Module):
             z_all = z_cur
             kv_pos = pos_coords
             kv_doc = doc_ids
+
+        has_prior_cache = bool(step_cache)
+        if has_doc_boundary is None and not has_prior_cache:
+            has_doc_boundary = bool(doc_ids is not None and seq_len > 1 and (doc_ids[:, 1:] != doc_ids[:, :-1]).any())
 
         keys_unit = F.normalize(self.op_keys.float(), p=2.0, dim=-1, eps=1e-6)
         raw_cos = torch.matmul(routing_state.float(), keys_unit.transpose(0, 1))
@@ -768,12 +1023,18 @@ class SequenceOpPool(nn.Module):
 
         # BF16 and FP16 SDPA can round differently when changing the query
         # grouping. A one-ULP change can change discrete choices downstream.
-        grouped = (self.config.fast_dispatch and self.n_attn > 1 and step_cache is None
+        eff_window = bool(self.config.attention_window and z_all.size(1) > self.config.attention_window)
+        grouped = (self.config.fast_dispatch and self.n_attn > 1 and not has_prior_cache
                    and (not x.is_cuda or self.top_k == self.n_total)
-                   and not self.config.attention_decay and not self.config.attention_window and x.dtype == z_cur.dtype == torch.float32)
+                   and not self.config.attention_decay and not eff_window and x.dtype == z_cur.dtype == torch.float32)
         if grouped:
             dx_total, dr_total = self._attention_group(
                 x_norm, z_all, pos_coords, kv_pos, doc_ids, kv_doc, dense_gates, ablate_transitions)
+        kv_cs = (
+            compute_mrope_cos_sin(kv_pos, self.attn_ops[0].head_dim, theta=self.attn_ops[0].rope_theta)
+            if (not grouped and self.n_attn > 0)
+            else None
+        )
         for idx, op in enumerate(() if grouped else self.attn_ops):
             gate_c = dense_gates[:, :, idx]
             if not self.config.fast_dispatch and not bool((gate_c > 0).any()):
@@ -787,42 +1048,61 @@ class SequenceOpPool(nn.Module):
                 kv_doc_ids=kv_doc,
                 ablate_transitions=ablate_transitions,
                 token_gate=gate_c,
+                has_doc_split=has_doc_boundary if not has_prior_cache else None,
+                kv_cos_sin=kv_cs,
             )
             dx_total = dx_total + dx_c.to(dx_total.dtype)
             dr_total = dr_total + dr_c.to(dr_total.dtype)
 
-        prev_delta_caches: list[dict[str, Any] | None] = (
-            step_cache.get("delta_caches", [None] * self.n_delta)
-            if step_cache is not None
-            else [None] * self.n_delta
-        )
-        new_delta_caches: list[dict[str, Any] | None] = []
-        for j, op in enumerate(self.delta_ops):
-            gate_c = dense_gates[:, :, self.n_attn + j]
-            has_any = self.config.fast_dispatch or bool((gate_c > 0).any())
-            if not has_any and step_cache is None and prev_delta_caches[j] is None:
-                new_delta_caches.append(None)
-                continue
-            dx_c, dr_c, new_dcache = op(
+        if self.config.fast_dispatch and self.n_delta > 1 and not has_prior_cache:
+            dx_d, dr_d, new_delta_caches = self._delta_group(
                 x_norm,
-                gate_c,
-                doc_ids=doc_ids,
-                cache_entry=prev_delta_caches[j],
-                ablate_transitions=ablate_transitions,
+                doc_ids,
+                dense_gates[:, :, self.n_attn :],
+                ablate_transitions,
+                bool(has_doc_boundary),
+                need_cache,
             )
-            new_delta_caches.append(new_dcache)
-            if has_any:
-                g = gate_c.to(dx_c.dtype).unsqueeze(-1)
-                dx_total = dx_total + g * dx_c
-                dr_total = dr_total + g * dr_c
+            dx_total = dx_total + dx_d.to(dx_total.dtype)
+            dr_total = dr_total + dr_d.to(dr_total.dtype)
+        else:
+            prev_delta_caches: list[dict[str, Any] | None] = (
+                step_cache.get("delta_caches", [None] * self.n_delta)
+                if step_cache is not None
+                else [None] * self.n_delta
+            )
+            new_delta_caches = []
+            for j, op in enumerate(self.delta_ops):
+                gate_c = dense_gates[:, :, self.n_attn + j]
+                has_any = self.config.fast_dispatch or bool((gate_c > 0).any())
+                if not has_any and not need_cache and not has_prior_cache and prev_delta_caches[j] is None:
+                    new_delta_caches.append(None)
+                    continue
+                dx_c, dr_c, new_dcache = op(
+                    x_norm,
+                    gate_c,
+                    doc_ids=doc_ids,
+                    cache_entry=prev_delta_caches[j],
+                    ablate_transitions=ablate_transitions,
+                    has_doc_boundary=has_doc_boundary if not has_prior_cache else None,
+                    need_cache=need_cache,
+                )
+                new_delta_caches.append(new_dcache if need_cache else None)
+                if has_any:
+                    g = gate_c.to(dx_c.dtype).unsqueeze(-1)
+                    dx_total = dx_total + g * dx_c
+                    dr_total = dr_total + g * dr_c
 
         next_damping = self.revisit_decay * op_damping.float() + dense_gates.detach()
-        new_step_cache = {
-            "shared_latent_kv": z_all.detach(),
-            "pos_coords": kv_pos.detach(),
-            "doc_ids": kv_doc.detach() if kv_doc is not None else None,
-            "delta_caches": new_delta_caches,
-        }
+        if need_cache:
+            new_step_cache: dict[str, Any] = {
+                "shared_latent_kv": z_all.detach(),
+                "pos_coords": kv_pos.detach(),
+                "doc_ids": kv_doc.detach() if kv_doc is not None else None,
+                "delta_caches": new_delta_caches,
+            }
+        else:
+            new_step_cache = {}
         return dx_total, dr_total, next_damping, new_step_cache, top_idx
 
     @torch.no_grad()
