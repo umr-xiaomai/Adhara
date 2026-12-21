@@ -12,16 +12,26 @@ from .config import BOS_ID
 
 
 class TokenShards:
-    """Little-endian int32 token files in order. Only the current shard is mapped."""
+    """Little-endian packed int32 (.bin) or uint16 (.u16.bin) token files in order.
 
-    def __init__(self, paths):
+    Only the current shard is mapped.
+    """
+
+    def __init__(self, paths, *, dtype: str | None = None):
         if sys.byteorder != "little":
             raise ValueError("packed shards require a little-endian host")
         self.paths = tuple(Path(p) for p in paths)
+        if not self.paths:
+            raise ValueError("expected nonempty token shard paths")
+        resolved = ("uint16" if all(p.name.endswith(".u16.bin") for p in self.paths) else "int32") if dtype is None else str(dtype).lower()
+        if resolved not in ("int32", "uint16"):
+            raise ValueError(f"unsupported shard dtype={dtype!r}; expected 'int32' or 'uint16'")
+        self.dtype = resolved
+        self._item_bytes = 2 if resolved == "uint16" else 4
         sizes = [p.stat().st_size for p in self.paths]
-        if not sizes or any(n <= 0 or n % 4 for n in sizes):
-            raise ValueError("expected nonempty int32 token files")
-        self.sizes = [n // 4 for n in sizes]
+        if any(n <= 0 or n % self._item_bytes for n in sizes):
+            raise ValueError(f"expected nonempty {resolved} token files")
+        self.sizes = [n // self._item_bytes for n in sizes]
         self.shard = self.offset = self.epoch = 0
         self._view = None
         self._signature = None
@@ -38,6 +48,7 @@ class TokenShards:
     def _read(self, n):
         out = torch.empty(n, dtype=torch.long)
         start = 0
+        buf_dtype = torch.int16 if self.dtype == "uint16" else torch.int32
         while start < n:
             window = 1 << 20
             position = self.offset % window
@@ -45,10 +56,18 @@ class TokenShards:
                 base = self.offset - position
                 mapped = min(window, self.sizes[self.shard] - base)
                 with self.paths[self.shard].open("rb") as source:
-                    mapping = mmap.mmap(source.fileno(), length=mapped*4, access=mmap.ACCESS_COPY, offset=base*4)
-                self._view = (base // window, torch.frombuffer(mapping, dtype=torch.int32))
+                    mapping = mmap.mmap(
+                        source.fileno(),
+                        length=mapped * self._item_bytes,
+                        access=mmap.ACCESS_COPY,
+                        offset=base * self._item_bytes,
+                    )
+                self._view = (base // window, torch.frombuffer(mapping, dtype=buf_dtype))
             take = min(n - start, len(self._view[1]) - position)
-            out[start:start + take].copy_(self._view[1][position:position + take])
+            chunk = self._view[1][position:position + take]
+            if self.dtype == "uint16":
+                chunk = chunk.to(torch.int32).bitwise_and(0xFFFF)
+            out[start:start + take].copy_(chunk)
             start += take
             self._advance(take)
         return out

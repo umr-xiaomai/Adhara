@@ -76,6 +76,33 @@ def test_parquet_shards(tmp_path):
     assert x.flatten().tolist() == [1, *tok.encode("abc"), 2, 1, *tok.encode("xyz"), 2] * 2
 
 
+def test_uint16_token_shards_high_ids_and_resume(tmp_path):
+    import numpy as np
+    paths = [tmp_path / f"shard_{n}.u16.bin" for n in range(2)]
+    a_vals = np.array([1, 264, 32767, 32768, 50000, 65535, 2], dtype="<u2")
+    b_vals = np.array([1, 40000, 60000, 2, 1, 999, 2], dtype="<u2")
+    a_vals.tofile(paths[0])
+    b_vals.tofile(paths[1])
+    r0, r1 = TokenShards(paths), TokenShards(paths)
+    assert r0.dtype == "uint16"
+    assert r0.sizes == [7, 7]
+    for step in range(4):
+        x1, y1 = r0.batch(1, 4, "cpu", 0, 2)
+        u1, v1 = r1.batch(1, 4, "cpu", 1, 2)
+        assert r0.state_dict() == r1.state_dict()
+        if step == 0:
+            assert x1.flatten().tolist() == [1, 264, 32767, 32768]
+            assert y1.flatten().tolist() == [264, 32767, 32768, 50000]
+            assert u1.flatten().tolist() == [50000, 65535, 2, 1]
+            assert v1.flatten().tolist() == [65535, 2, -100, 40000]
+        r0_reloaded = TokenShards(paths)
+        r0_reloaded.load_state_dict(r0.state_dict())
+        r0 = r0_reloaded
+        r1_reloaded = TokenShards(paths)
+        r1_reloaded.load_state_dict(r1.state_dict())
+        r1 = r1_reloaded
+
+
 def check_resume(paths, folder):
     config = ExpansionTrainConfig(steps=5, batch_size=2, seq_len=8, device="cpu", dtype="fp32",
                                   grad_accum=2, expansion_steps=(2,), expansion_split_count=2,
