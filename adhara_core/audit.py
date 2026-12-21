@@ -65,6 +65,10 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
 
     units = paths("unit_tensor").sort(dim=1).values
     unique = 1 + (units[:, 1:] != units[:, :-1]).sum(dim=1)
+    members = paths("member_tensor").sort(dim=1).values
+    executed = 1 + (members[:, 1:] != members[:, :-1]).sum(dim=1)
+    probes = trace.get("local_probes")
+    local = float(probes.sum()) / (input_ids.numel() * trace["steps"]) if probes is not None else 0.
     ops = paths("seq_op_tensor")
     seq = model.sequence_ops
     shared = [model.routing_init, model.residual_core, model.unit_in_norm,
@@ -78,7 +82,7 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
              else model.d_model + model.lm_head.weight.numel())
     cfg = model.config
     unit_size = (3 * cfg.d_model + cfg.d_routing) * cfg.unit_rank + cfg.d_routing
-    counts = base + unique * unit_size
+    counts = base + executed * (unit_size - cfg.d_routing) + unique * cfg.d_routing
     extra_scores = 0
     if cfg.span_top_k:
         emitted = paths("span_unit_tensor").sort(1).values
@@ -100,12 +104,16 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
         "mean_active_params": counts.double().mean().item(),
         "peak_active_params": int(counts.max().item()),
         "mean_unique_units": unique.double().mean().item(),
+        "mean_parent_groups": unique.double().mean().item(),
+        "mean_executed_members": executed.double().mean().item(),
+        "local_dots_per_token_per_step": local,
+        "local_dot_flops_per_token_per_step": 2 * local * cfg.d_routing,
         "peak_unique_units": int(unique.max().item()),
         "mean_including_all_keys": including_keys.double().mean().item(),
         "peak_including_all_keys": int(including_keys.max().item()),
         "int8_directions_per_step": indexed,
-        "routing_scores_per_token_per_step": scored + extra_scores,
-        "routing_dot_flops_per_token_per_step": 2 * (scored * model.d_routing + extra_scores * cfg.span_dim),
+        "routing_scores_per_token_per_step": scored + extra_scores + local,
+        "routing_dot_flops_per_token_per_step": 2 * ((scored + local) * model.d_routing + extra_scores * cfg.span_dim),
         "aligned_vocab_dot_flops_per_token": (
             2 * model.vocab_size * model.d_model * (2 * trace["steps"] - 1) if model.aligned is not None else 0
         ),

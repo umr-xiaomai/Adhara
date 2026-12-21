@@ -83,6 +83,8 @@ class SRGConfig:
     page_size: int = 512
     init_pages: int = 3
     max_pages: int = 11
+    max_bifurcation_children: int = 0
+    max_bifurcation_depth: int = 1
     writable_slots: int = 128
     top_k_units: int = 32
     top_k_writable: int = 2
@@ -122,6 +124,8 @@ class SRGConfig:
     preset_name: str = "verify_0.1b"
 
     def __post_init__(self) -> None:
+        if self.max_bifurcation_children < 0 or self.max_bifurcation_depth < 1:
+            raise ValueError("invalid local split capacity or depth")
         if self.attention_window and self.attention_decay:
             raise ValueError("attention decay requires full attention")
         if min(self.attention_window, self.summary_block) < 0 or (self.summary_block and not self.attention_window):

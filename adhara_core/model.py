@@ -314,8 +314,9 @@ class AdharaSRG(nn.Module):
         slot_overrides: dict[int, dict[str, torch.Tensor]] | None,
         fixed_op_ids: torch.Tensor | None = None,
         fixed_unit_ids: torch.Tensor | None = None,
+        fixed_members: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any],
-               torch.Tensor, torch.Tensor, torch.Tensor]:
+               torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         scale = 1.0 / math.sqrt(max(1.0, float(n_steps_active)))
 
         dx_seq, dr_seq, next_op_damp, new_step_cache, op_ids = self.sequence_ops.forward_step(
@@ -335,6 +336,7 @@ class AdharaSRG(nn.Module):
         if self.contextual is not None:
             routing_state = self.contextual.fuse(routing_state, source, dr_seq)
         x_for_pool = self.unit_in_norm(source)
+        execution = []
         dx_pool, dr_pool, next_unit_damp, unit_ids, _ = self.unit_pool.forward_step(
             x_for_pool,
             routing_state,
@@ -343,6 +345,7 @@ class AdharaSRG(nn.Module):
             update_stats=update_stats,
             slot_overrides=slot_overrides,
             fixed_top_idx=fixed_unit_ids,
+            fixed_members=fixed_members, member_trace=execution,
         )
 
         # Scale steady residual core consistently with active routing depth for clean step extrapolation
@@ -370,7 +373,7 @@ class AdharaSRG(nn.Module):
         alpha_r = float(self.config.routing_momentum)
         r_raw = alpha_r * routing_state.float() + dr_seq.float() + dr_pool.float()
         r_next = dr_pool if self.aligned is not None else F.normalize(r_raw, dim=-1, eps=1e-6).to(x.dtype)
-        return x_next, r_next, next_op_damp, next_unit_damp, new_step_cache, op_ids, unit_ids, routing_state
+        return x_next, r_next, next_op_damp, next_unit_damp, new_step_cache, op_ids, unit_ids, routing_state, *execution[0]
 
     @torch.no_grad()
     def _flush_pending_ckpt_stats(self) -> None:
@@ -471,6 +474,7 @@ class AdharaSRG(nn.Module):
 
         trace_ops: list[torch.Tensor] = []
         trace_units: list[torch.Tensor] = []
+        trace_members, trace_probes = [], []
         trace_routes: list[torch.Tensor] = []
         steps_executed = 0
 
@@ -495,7 +499,7 @@ class AdharaSRG(nn.Module):
                 # Bind flag & exact discrete route cache per segment so backward replay
                 # never trips CheckpointError under non-deterministic GPU/HIP atomic index_add_.
                 seen = [False]
-                saved_routes: list[tuple[torch.Tensor, torch.Tensor]] = []
+                saved_routes = []
 
                 def _seg_fn(
                     x_in: torch.Tensor,
@@ -506,14 +510,14 @@ class AdharaSRG(nn.Module):
                     _start: int = start_s,
                     _end: int = end_s,
                     _seen: list[bool] = seen,
-                    _routes: list[tuple[torch.Tensor, torch.Tensor]] = saved_routes,
+                    _routes=saved_routes,
                 ) -> tuple[torch.Tensor, ...]:
                     xc, rc, od, ud = x_in, r_in, od_in, ud_in
                     is_initial_pass = not _seen[0]
                     _seen[0] = True
                     for offset, step in enumerate(range(_start, _end)):
-                        f_op, f_unit = (None, None) if is_initial_pass else _routes[offset]
-                        xc, rc_next, od, ud, _, op_ids, unit_ids, dispatch = self._run_step(
+                        f_op, f_unit, f_member = (None, None, None) if is_initial_pass else _routes[offset]
+                        xc, rc_next, od, ud, _, op_ids, unit_ids, dispatch, members, _ = self._run_step(
                             xc,
                             rc,
                             od,
@@ -527,9 +531,10 @@ class AdharaSRG(nn.Module):
                             slot_overrides=None,
                             fixed_op_ids=f_op,
                             fixed_unit_ids=f_unit,
+                            fixed_members=f_member,
                         )
                         if is_initial_pass:
-                            _routes.append((op_ids.detach(), unit_ids.detach()))
+                            _routes.append((op_ids.detach(), unit_ids.detach(), members.detach()))
                             if do_stats:
                                 self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))
                         rc, accum = advance(rc_next, accum, step)
@@ -543,16 +548,16 @@ class AdharaSRG(nn.Module):
             for s in range(n_steps):
                 s_cache = prev_steps_cache[s] if prev_steps_cache[s] is not None else ({} if use_cache else None)
                 if use_ckpt:
-                    step_route: list[tuple[torch.Tensor, torch.Tensor]] = []
+                    step_route = []
 
                     def _one_step(
                         x_in: torch.Tensor,
                         r_in: torch.Tensor,
                         od_in: torch.Tensor,
                         ud_in: torch.Tensor,
-                        _sr: list[tuple[torch.Tensor, torch.Tensor]] = step_route,
+                        _sr=step_route,
                     ) -> tuple[torch.Tensor, ...]:
-                        f_op, f_unit = _sr[0] if _sr else (None, None)
+                        f_op, f_unit, f_member = _sr[0] if _sr else (None, None, None)
                         res = self._run_step(
                             x_in,
                             r_in,
@@ -567,16 +572,17 @@ class AdharaSRG(nn.Module):
                             slot_overrides=None,
                             fixed_op_ids=f_op,
                             fixed_unit_ids=f_unit,
+                            fixed_members=f_member,
                         )
                         if not _sr:
-                            _sr.append((res[5].detach(), res[6].detach()))
+                            _sr.append((res[5].detach(), res[6].detach(), res[8].detach()))
                         return res
 
-                    x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch = grad_checkpoint(
+                    x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch, members, probes = grad_checkpoint(
                         _one_step, x, routing_state, op_damping, unit_damping, use_reentrant=False
                     )
                 else:
-                    x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch = self._run_step(
+                    x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch, members, probes = self._run_step(
                         x,
                         routing_state,
                         op_damping,
@@ -618,6 +624,9 @@ class AdharaSRG(nn.Module):
                 if record_trace:
                     trace_ops.append(op_ids.detach().cpu())
                     trace_units.append(unit_ids.detach().cpu())
+                    trace_members.append(members.detach().cpu())
+                    if probes is not None:
+                        trace_probes.append(probes.cpu())
 
                 if adaptive_halt and not self.training and not use_cache and steps_executed >= max(2, n_steps // 2):
                     h_prob = torch.sigmoid(self.halt_head(torch.cat([x, routing_state], dim=-1)).squeeze(-1))
@@ -676,6 +685,9 @@ class AdharaSRG(nn.Module):
                 out["depth_weights"] = weights
         if record_trace:
             out["trace"] = self._summarize_trace(trace_ops, trace_units)
+            out["trace"]["member_tensor"] = torch.stack(trace_members)
+            if trace_probes:
+                out["trace"]["local_probes"] = torch.stack(trace_probes)
             if span_trace:
                 out["trace"]["span_unit_tensor"] = torch.stack(span_trace).cpu()
             if trace_routes:
@@ -999,6 +1011,8 @@ class AdharaSRG(nn.Module):
             "sequence_ops_params": seq_total,
             "residual_and_aux_params": res_params + aux_params,
             "unit_pool_params": pool_rep["pool_total_params"],
+            "bifurcation_children": pool_rep["bifurcation_children"],
+            "child_parameters": pool_rep["child_parameters"],
             "active_unique_params": active_unique,
             "active_unique_params_kind": "configured_upper_bound",
             "active_compute_params_kind": "nominal_estimate",
@@ -1017,7 +1031,8 @@ class AdharaSRG(nn.Module):
         self.config.save(target / "config.json")
         tokenizer.save(target / "tokenizer.json")
         payload = {
-            "format": "adhara_srg_v3",
+            "format": "adhara_srg_v4" if len(self.unit_pool.bifurcation_children) else "adhara_srg_v3",
+            "num_children": len(self.unit_pool.bifurcation_children),
             "online_write_trained": self.online_write_trained,
             "num_pages": self.unit_pool.num_pages,
             "int8_frozen_pages": [p.is_int8_frozen for p in self.unit_pool.pages],
@@ -1038,7 +1053,7 @@ class AdharaSRG(nn.Module):
         cfg = SRGConfig.load(src / "config.json")
         tok = ByteBPETokenizer.load(src / "tokenizer.json")
         payload = torch.load(src / "model.pt", map_location="cpu", weights_only=True)
-        if payload.get("format") != "adhara_srg_v3":
+        if payload.get("format") not in ("adhara_srg_v3", "adhara_srg_v4"):
             raise ValueError(f"unsupported checkpoint format: {payload.get('format')!r}")
 
         target_pages = int(payload["num_pages"])
@@ -1063,6 +1078,11 @@ class AdharaSRG(nn.Module):
             if is_frozen:
                 page.freeze_page_int8()
 
+        if payload["format"] == "adhara_srg_v4":
+            model.unit_pool.prepare_children(int(payload["num_children"]))
+        elif payload.get("num_children", 0):
+            raise ValueError("v3 checkpoints cannot contain local members")
         model.load_state_dict(payload["state_dict"], strict=True)
+        model.unit_pool.bifurcation_children.validate(model.unit_pool)
         model.to(device)
         return model, tok

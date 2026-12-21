@@ -26,6 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import SRGConfig
+from .bifurcation import BifurcationChildren, reference_dispatch
 
 
 class SpanRows(nn.Module):
@@ -331,7 +332,55 @@ class PagedUnitPool(nn.Module):
                     break
 
         self.pages = nn.ModuleList(pages)
+        self.bifurcation_children = BifurcationChildren(config, pages[0].k_in)
         self._span_index = {}
+
+    def split_bifurcation(self, source_member_id, direction, threshold):
+        """Return the negative ID of a new local member. Root IDs are nonnegative."""
+        self.bifurcation_children = self.bifurcation_children.append(
+            self, int(source_member_id), direction, float(threshold))
+        return -len(self.bifurcation_children)
+
+    @torch.no_grad()
+    def revert_bifurcation_children(self, start=0):
+        """Disable a suffix without modifying the source weights or earlier cuts."""
+        bank = self.bifurcation_children
+        if not 0 <= start <= len(bank):
+            raise ValueError("invalid rollback offset")
+        bank.active_mask[start:] = False
+
+    @torch.no_grad()
+    def shuffle_bifurcation_directions(self, seed=0, start=0):
+        bank = self.bifurcation_children
+        if not 0 <= start <= len(bank):
+            raise ValueError("invalid shuffle offset")
+        gen = torch.Generator().manual_seed(seed)
+        groups = {}
+        for i in range(start, len(bank)):
+            if bank.active_mask[i]:
+                groups.setdefault(int(bank.root_group_id[i]), []).append(i)
+        for root, rows in groups.items():
+            if len(rows) > 1:
+                order = [rows[i] for i in torch.randperm(len(rows), generator=gen).tolist()]
+                bank.direction[order] = bank.direction[order[1:]+order[:1]]
+                continue
+            # A single plane has no sibling. Permute coordinates in this group.
+            i, = rows
+            p, j = divmod(root, self.page_size)
+            key = self.pages[p].k_in[j]
+            vec = bank.direction[i]
+            order = torch.randperm(self.d_routing, generator=gen)
+            try:
+                shuffled = bank.tangent(vec[order], key)
+            except ValueError:
+                shuffled = -vec
+            vec.copy_(-vec if torch.allclose(vec, shuffled) else shuffled)
+
+    def prepare_children(self, count):
+        if len(self.bifurcation_children) != count:
+            self.bifurcation_children = BifurcationChildren(
+                self.config, self.pages[0].k_in, count).train(self.training)
+        self.bifurcation_children._table = None
 
     @property
     def num_pages(self) -> int:
@@ -556,6 +605,22 @@ class PagedUnitPool(nn.Module):
                 self.pages[p_b].paired_global_id[l_b] = -1
         return pairs
 
+    def _selected_weights(self, gid, dtype):
+        """Gather sorted, distinct hits without concatenating the full base."""
+        bank = self.bifurcation_children
+        sources = [*self.pages, bank] if len(bank) else self.pages
+        if len(sources) == 1:
+            return sources[0].fetch_weights(gid, dtype)
+        boundaries = torch.arange(1, len(sources), device=gid.device) * self.page_size
+        ends = torch.searchsorted(gid, boundaries).tolist() + [len(gid)]
+        pieces = []
+        start = 0
+        for index, end in enumerate(ends):
+            if end > start:
+                pieces.append(sources[index].fetch_weights(gid[start:end]-index*self.page_size, dtype))
+                start = end
+        return pieces[0] if len(pieces) == 1 else tuple(torch.cat(part) for part in zip(*pieces))
+
     def _grouped_dispatch(self, x, ids, gates, ablate):
         """One global sort and fused cross-page grouped BMM dispatch.
 
@@ -564,8 +629,11 @@ class PagedUnitPool(nn.Module):
         """
         n, k = ids.shape
         flat = ids.flatten()
+        bank = self.bifurcation_children
+        if len(bank):
+            flat = torch.where(flat < 0, self.total_slots - 1 - flat, flat)
         order = flat.argsort()
-        counts = flat.new_zeros(self.total_slots).scatter_add_(0, flat, torch.ones_like(flat))
+        counts = flat.new_zeros(self.total_slots + len(bank)).scatter_add_(0, flat, torch.ones_like(flat))
         starts = counts.cumsum(0) - counts
         cuts = [0, 32, 96, 192, 384, n] if n * k >= 65536 and n > 384 else [0, 32, max(n, 33)]
         bounds = counts.new_tensor(cuts)
@@ -575,24 +643,30 @@ class PagedUnitPool(nn.Module):
             matmul_dtype = torch.get_autocast_dtype("cuda")
         compact = x.to(matmul_dtype)
 
-        if all(not p.is_int8_frozen for p in self.pages):
+        local = self.config.max_bifurcation_children > 0
+        if local or all(not p.is_int8_frozen for p in self.pages):
             masks = (counts[None, :] > bounds[:-1, None]) & (counts[None, :] <= bounds[1:, None])
             sizes = torch.stack((masks.sum(1), (counts[None, :] * masks).amax(1)), -1).tolist()
             ranking = counts.argsort(descending=True)
-            if self.num_pages == 1:
-                p0 = self.pages[0]
-                u_all, g_all, v_all, e_all = p0.U, p0.G, p0.V, p0.E
-            else:
-                u_all = torch.cat([p.U for p in self.pages], dim=0)
-                g_all = torch.cat([p.G for p in self.pages], dim=0)
-                v_all = torch.cat([p.V for p in self.pages], dim=0)
-                e_all = torch.cat([p.E for p in self.pages], dim=0)
+            if not local:
+                u_all, g_all, v_all, e_all = (
+                    getattr(self.pages[0], name) if self.num_pages == 1 else
+                    torch.cat([getattr(p, name) for p in self.pages]) for name in bank.names)
             start = 0
             for count, width in reversed(sizes):
                 if not width:
                     continue
                 gid = ranking[start : start + count]
                 start += count
+                if local:
+                    gid = gid.sort().values
+                    u, g, v, e = self._selected_weights(gid, matmul_dtype)
+                else:
+                    u = u_all.index_select(0, gid).to(matmul_dtype)
+                    g = g_all.index_select(0, gid).to(matmul_dtype)
+                    v = v_all.index_select(0, gid).to(matmul_dtype)
+                    if not ablate:
+                        e = e_all.index_select(0, gid).to(matmul_dtype)
                 pos = torch.arange(width, device=x.device)
                 valid = pos < counts[gid, None]
                 at = (starts[gid, None] + pos).clamp_max(flat.numel() - 1)
@@ -600,18 +674,14 @@ class PagedUnitPool(nn.Module):
                 tokens = slots // k
                 scale = gates.flatten()[slots] * valid
                 inputs = compact.index_select(0, tokens.flatten()).view(-1, width, self.d_model)
-                u = u_all.index_select(0, gid).to(matmul_dtype)
-                g = g_all.index_select(0, gid).to(matmul_dtype)
                 ug = torch.cat((u, g), dim=1)
                 ag = torch.bmm(inputs, ug.transpose(1, 2))
                 a1, a2 = ag.chunk(2, dim=-1)
                 h = F.normalize(F.silu(a2) * a1, dim=-1, eps=1e-6) * scale[..., None]
-                v = v_all.index_select(0, gid).to(matmul_dtype)
                 if ablate:
                     values = torch.bmm(h, v.transpose(1, 2))
                     dx.index_add_(0, tokens.flatten(), values.flatten(0, 1).to(x.dtype))
                 else:
-                    e = e_all.index_select(0, gid).to(matmul_dtype)
                     ve = torch.cat((v, e), dim=1)
                     out_ve = torch.bmm(h, ve.transpose(1, 2))
                     values, change = out_ve.split((self.d_model, self.d_routing), dim=-1)
@@ -661,6 +731,8 @@ class PagedUnitPool(nn.Module):
         update_stats: bool = False,
         slot_overrides: dict[int, dict[str, torch.Tensor]] | None = None,
         fixed_top_idx: torch.Tensor | None = None,
+        fixed_members: torch.Tensor | None = None,
+        member_trace: list | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Execute one routing step across the unified paged unit pool."""
         bsz, seq_len, _ = x_norm.shape
@@ -701,7 +773,7 @@ class PagedUnitPool(nn.Module):
                     cos_pairs = (all_keys * all_keys.index_select(0, pair_idx)).sum(dim=-1)
                     active_pair = has_pair & (cos_pairs > self.pair_cos_threshold)
                     diverged = has_pair & (~active_pair)
-                    if bool(diverged.any()) and not grad_on:
+                    if bool(diverged.any()) and not grad_on and (self.training or not self.config.max_bifurcation_children):
                         for p_idx, pg in enumerate(self.pages):
                             lo = p_idx * self.page_size
                             hi = lo + self.page_size
@@ -760,8 +832,23 @@ class PagedUnitPool(nn.Module):
         top_idx_flat = top_idx.reshape(n_tok, top_idx.shape[-1])
         gates_flat = norm_gates.reshape(n_tok, top_idx.shape[-1]).to(dtype)
 
+        bank = self.bifurcation_children
+        members, probes = top_idx, None
+        if len(bank):
+            if fixed_members is not None:
+                members = fixed_members
+            else:
+                members, probes = bank.select(top_idx, routing_state, total_slots, self.config.max_bifurcation_depth)
+        if member_trace is not None:
+            member_trace.append((members, probes))
+        if self.config.max_bifurcation_children and (not self.config.fast_dispatch or slot_overrides is not None):
+            dx, dr = reference_dispatch(
+                self, x_flat, members.reshape_as(top_idx_flat), gates_flat, ablate_transitions, slot_overrides, seq_len)
+            if update_stats:
+                self._update_balance_and_variance_axes(routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active)
+            return dx.view(bsz, seq_len, -1), dr.view(bsz, seq_len, -1), next_damping, top_idx, norm_gates
         if self.config.fast_dispatch and slot_overrides is None:
-            dx, dr = self._grouped_dispatch(x_flat, top_idx_flat, gates_flat, ablate_transitions)
+            dx, dr = self._grouped_dispatch(x_flat, members.reshape_as(top_idx_flat), gates_flat, ablate_transitions)
             if update_stats:
                 self._update_balance_and_variance_axes(routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active)
             return (dx.view(bsz, seq_len, -1), dr.view(bsz, seq_len, -1), next_damping, top_idx, norm_gates)
@@ -1450,6 +1537,8 @@ class PagedUnitPool(nn.Module):
         protected: set[int] | None = None, limit: int | None = None,
     ) -> int:
         """Recycle long-unused locked units to reclaim page slots."""
+        if self.config.max_bifurcation_children:
+            return 0
         total_active = self.active_unit_count()
         keep_min_active = max(keep_min_active, self.top_k)
         recycled = 0
@@ -1475,7 +1564,9 @@ class PagedUnitPool(nn.Module):
 
     def parameter_report(self) -> dict[str, int]:
         per_unit = (3 * self.unit_rank * self.d_model) + (self.d_routing * self.unit_rank) + self.d_routing
-        total_pool = sum(p.logical_param_count() for p in self.pages)
+        bank = self.bifurcation_children
+        child_params = sum(p.numel() for p in bank.parameters())
+        total_pool = sum(p.logical_param_count() for p in self.pages) + child_params
         active_units = self.active_unit_count()
         active_per_step = min(self.top_k, max(1, active_units)) * per_unit
         if self.config.span_top_k:
@@ -1483,8 +1574,11 @@ class PagedUnitPool(nn.Module):
             active_per_step += self.span_probe_count * self.config.span_dim
         active_all_steps = active_per_step * self.n_steps
         frozen_pages = sum(1 for p in self.pages if p.is_int8_frozen)
-        storage_bytes = sum(p.storage_bytes() for p in self.pages)
+        storage_bytes = sum(p.storage_bytes() for p in self.pages) + sum(
+            t.numel()*t.element_size() for t in bank.state_dict().values())
         return {
+            "bifurcation_children": len(bank),
+            "child_parameters": child_params,
             "num_pages": self.num_pages,
             "total_slots": self.total_slots,
             "active_units": active_units,

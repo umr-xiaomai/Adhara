@@ -19,6 +19,8 @@ import torch.nn.functional as F
 from .config import AI_ID, BOS_ID, EOS_ID, PAD_ID
 from .model import AdharaSRG
 from .unit_pool import UnitPage
+from .skill_location import SkillData, SkillOptions, SkillPlan, locate_skill
+from .skill_training import SkillReport, evolve
 
 Pairs = list[tuple[list[int], list[int]]]
 
@@ -286,6 +288,7 @@ class OfflineUpdater:
     def _capture_full_snapshot(model: AdharaSRG) -> dict[str, Any]:
         return {
             "num_pages": model.unit_pool.num_pages,
+            "num_children": len(model.unit_pool.bifurcation_children),
             "int8_frozen_pages": [p.is_int8_frozen for p in model.unit_pool.pages],
             "state_dict": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
         }
@@ -317,7 +320,9 @@ class OfflineUpdater:
                 page.unfreeze_page(dtype=dtype)
         # load_state_dict copies into resident tensors without a second full
         # device-side copy of the snapshot during an out-of-memory rollback.
+        model.unit_pool.prepare_children(snap.get("num_children", 0))
         model.load_state_dict(snap["state_dict"], strict=True)
+        model.unit_pool.bifurcation_children.validate(model.unit_pool)
 
     @torch.no_grad()
     def _locate_active_units_and_divergence(
@@ -628,6 +633,60 @@ class OfflineUpdater:
         finally:
             for hook in hooks:
                 hook.remove()
+
+    def locate_skill(self, model: AdharaSRG, data: SkillData, options=SkillOptions()) -> SkillPlan:
+        """Return a training-only plan shared by parameter-matched controls."""
+        mode = model.training
+        pending, model._pending_ckpt_stats = model._pending_ckpt_stats, []
+        try:
+            return locate_skill(model.eval(), data, options, self.lr)
+        finally:
+            model.train(mode)
+            model._pending_ckpt_stats = pending
+
+    def evolve_skill(self, model: AdharaSRG, data: SkillData, tokenizer, *,
+                     base: AdharaSRG, skill_snapshot: AdharaSRG | None = None,
+                     options=SkillOptions(), strategy="auto", plan=None, adapter=None,
+                     freeze_e=False, match=False, guard_device="cpu") -> SkillReport:
+        """Run an offline update on an isolated candidate. Commit only after cold guards."""
+        if model is base or model is skill_snapshot:
+            raise ValueError("the candidate must be separate from its references")
+        data.validate()
+        if not data.positives or not data.locate or self.steps <= 0:
+            return SkillReport(False, "no_verified_training_signal", {
+                "requested": options.count, "actual": 0, "strategy": strategy, "trainable": 0})
+        flags = {p: (p.requires_grad, p.grad) for p in model.parameters()}
+        modes = {m: m.training for m in model.modules()}
+        snap = self._capture_full_snapshot(model)
+        pending, model._pending_ckpt_stats = model._pending_ckpt_stats, []
+        old_bank = model.unit_pool.bifurcation_children
+        accepted = False
+        try:
+            model.eval()
+            plan = plan or locate_skill(model, data, options, self.lr)
+            result = evolve(self, model, data, tokenizer, base, skill_snapshot, options,
+                            strategy, plan, adapter, freeze_e, match, guard_device)
+            # Retry only on a Training-side recheck, never on Release Guard feedback.
+            if strategy == "auto" and plan.chosen and result.reason == "reuse_training_check_failed":
+                self._restore_full_snapshot(model, snap)
+                reuse = result.metrics
+                result = evolve(self, model, data, tokenizer, base, skill_snapshot, options,
+                                "local", plan, adapter, freeze_e, match, guard_device)
+                result.metrics["reuse_trial"] = reuse
+            accepted = result.accepted
+            return result
+        finally:
+            if not accepted:
+                model.unit_pool.bifurcation_children = old_bank
+                self._restore_full_snapshot(model, snap)
+            for p in model.parameters():
+                required, previous = flags.get(p, (True, None))
+                p.requires_grad_(required)
+                p.grad = previous
+            model._pending_ckpt_stats = pending
+            model.train(modes[model])
+            for module, mode in modes.items():
+                module.training = mode
 
     def update(
         self,

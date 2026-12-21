@@ -18,6 +18,8 @@ from .config import (
     SRGConfig,
 )
 from .updater import OfflineUpdater, UpdateReport
+from .skill_location import SkillData, SkillOptions, SkillPlan
+from .skill_training import SkillReport
 from .model import AdharaSRG, OnlineSlotWriteHead
 from .sequence_ops import DeltaRecurrentOp, LatentAttnOp, SequenceOpPool
 from .tokenizer import ByteBPETokenizer
@@ -55,6 +57,10 @@ __all__ = [
     "ExpansionTrainReport",
     "LatentAttnOp",
     "OfflineUpdater",
+    "SkillData",
+    "SkillOptions",
+    "SkillPlan",
+    "SkillReport",
     "OnlineSlotWriteHead",
     "PagedUnitPool",
     "SRGConfig",

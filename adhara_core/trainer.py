@@ -246,7 +246,7 @@ def train_with_expansion(
 
     start = 0
     if state:
-        probe_x, probe_y = restore_progress(state, optimizer, scaler, rng, device)
+        probe_x, probe_y = restore_progress(state, optimizer, scaler, rng, device, model)
         start, loss_history, expansion_events = state["step"], state["losses"], state["events"]
         del state
     else:
@@ -683,6 +683,7 @@ def save_training_checkpoint(
             "step": int(step),
             "config": model.config.to_dict(),
             "num_pages": model.unit_pool.num_pages,
+            "num_children": len(model.unit_pool.bifurcation_children),
             "int8_frozen_pages": [p.is_int8_frozen for p in model.unit_pool.pages],
             "model_state": model.state_dict(),
             "optimizer_state": optimizer.state_dict(),
