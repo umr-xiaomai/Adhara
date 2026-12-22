@@ -12,7 +12,7 @@ from typing import Any, Sequence
 import torch
 import torch.nn.functional as F
 
-from .config import BOS_ID, EOS_ID, PAD_ID
+from .config import AI_ID, BOS_ID, EOS_ID, MEM_ID, PAD_ID, SEP_ID, SYS_ID, USER_ID
 from .corpus import iter_corpus_samples
 from .device_utils import (
     autocast_context,
@@ -25,7 +25,18 @@ from .device_utils import (
 )
 from .model import AdharaSRG
 from .streaming import TokenShards
-from .training_state import layout, load_training, restore_progress, save_training, sync_routing, wrap
+from .training_state import (
+    PARALLELISM_MODES,
+    clip_grad_norm,
+    is_fsdp,
+    layout,
+    load_training,
+    restore_progress,
+    save_training,
+    sync_routing,
+    unwrap_fsdp_model,
+    wrap,
+)
 from .tokenizer import ByteBPETokenizer
 
 
@@ -56,6 +67,51 @@ class ExpansionTrainConfig:
     resume_from: str | None = None
     stop_after: int | None = None
     tokenizer_digest: str = ""
+    lr_schedule: str = "cosine"
+    decay_steps: int = 0
+    parallelism: str = "ddp"
+    resume_weights_only: bool = False
+    halt_loss_weight: float = 0.0
+
+
+@dataclass
+class SFTTrainConfig:
+    steps: int = 200
+    batch_size: int = 4
+    seq_len: int = 256
+    grad_accum: int = 1
+    lr: float = 2e-5
+    min_lr: float = 2e-6
+    warmup_steps: int = 20
+    weight_decay: float = 0.01
+    grad_clip: float = 1.0
+    seed: int = 42
+    device: str = "auto"
+    dtype: str = "auto"
+    gradient_checkpointing: bool = False
+    randomized_steps: bool = False
+    min_train_steps: int | None = None
+    max_train_steps: int | None = None
+    log_every: int = 20
+    lr_schedule: str = "cosine"
+    decay_steps: int = 0
+    parallelism: str = "ddp"
+    supervise_thinking: bool = True
+    think_loss_weight: float = 1.0
+    fallback_unmarked_prose: bool = False
+    halt_loss_weight: float = 0.0
+
+
+@dataclass
+class SFTTrainReport:
+    final_loss: float
+    steps_run: int = 0
+    loss_history: list[float] = field(default_factory=list)
+    supervised_tokens: int = 0
+    total_tokens: int = 0
+    supervised_token_ratio: float = 0.0
+    final_halt_loss: float | None = None
+    final_params: dict[str, int | str] = field(default_factory=dict)
 
 
 @dataclass
@@ -89,7 +145,87 @@ def _cosine_lr(step: int, total_steps: int, max_lr: float, min_lr: float, warmup
     return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
 
 
-def _build_param_groups(model: AdharaSRG, weight_decay: float) -> list[dict[str, Any]]:
+def _wsd_lr(
+    step: int,
+    total_steps: int,
+    max_lr: float,
+    min_lr: float,
+    warmup: int,
+    decay_steps: int,
+) -> float:
+    if warmup > 0 and step < warmup:
+        return max_lr * float(step + 1) / float(warmup)
+    if decay_steps <= 0 or step < total_steps - decay_steps:
+        return max_lr
+    decay_start = max(warmup, total_steps - decay_steps)
+    denom = max(1, total_steps - decay_start)
+    progress = min(1.0, max(0.0, float(step - decay_start) / float(denom)))
+    return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def _scheduled_lr(
+    step: int,
+    total_steps: int,
+    max_lr: float,
+    min_lr: float,
+    warmup: int,
+    schedule: str,
+    decay_steps: int,
+) -> float:
+    if schedule == "wsd":
+        return _wsd_lr(step, total_steps, max_lr, min_lr, warmup, decay_steps)
+    return _cosine_lr(step, total_steps, max_lr, min_lr, warmup)
+
+
+def mask_assistant_targets(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    *,
+    supervise_thinking: bool = True,
+    think_weight: float = 1.0,
+    fallback_unmarked_prose: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mask targets to assistant replies and optional <MEM> thinking spans.
+
+    Transition tokens <MEM> and <AI> are also supervised so autonomous thinking selection is trained.
+    """
+    if think_weight < 0.0 or not math.isfinite(think_weight):
+        raise ValueError("think_weight must be finite and nonnegative")
+    seq = torch.cat([x[:, :1], y], dim=1)
+    is_start_think = seq == MEM_ID
+    is_start_reply = seq == AI_ID
+    is_reset_here = (seq == BOS_ID) | (seq == USER_ID) | (seq == SYS_ID) | (seq == PAD_ID) | (seq == -100)
+    is_reset_after = (seq == EOS_ID) | (seq == SEP_ID)
+    reset_from_prev_end = F.pad(is_reset_after[:, :-1], (1, 0), value=False)
+    is_event = is_start_think | is_start_reply | is_reset_here | reset_from_prev_end
+    is_event[:, 0] = True
+
+    event_state = torch.zeros_like(seq)
+    event_state = torch.where(is_start_think, torch.ones_like(seq), event_state)
+    event_state = torch.where(is_start_reply, torch.full_like(seq, 2), event_state)
+
+    idx = torch.arange(seq.shape[1], device=seq.device).unsqueeze(0).expand_as(seq)
+    last_idx = torch.where(is_event, idx, torch.full_like(idx, -1)).cummax(dim=1).values
+    y_state = event_state.gather(1, last_idx)[:, 1:]
+
+    valid_tok = (y != -100) & (y != PAD_ID)
+    reply_mask = (y_state == 2) & valid_tok
+    weights = torch.zeros(y.shape, device=y.device, dtype=torch.float32)
+    weights = torch.where(reply_mask, torch.ones_like(weights), weights)
+    if supervise_thinking and think_weight > 0.0:
+        think_mask = (y_state == 1) & valid_tok
+        weights = torch.where(think_mask, torch.full_like(weights, float(think_weight)), weights)
+
+    if fallback_unmarked_prose:
+        has_chat = ((seq == USER_ID) | (seq == AI_ID) | (seq == MEM_ID) | (seq == SYS_ID)).any(dim=1, keepdim=True)
+        prose_mask = (~has_chat) & valid_tok & (y != BOS_ID)
+        weights = torch.where(prose_mask, torch.ones_like(weights), weights)
+
+    masked_y = torch.where(weights > 0, y, torch.full_like(y, -100))
+    return masked_y, weights
+
+
+def _build_param_groups(model: torch.nn.Module, weight_decay: float) -> list[dict[str, Any]]:
     decay: list[torch.nn.Parameter] = []
     no_decay: list[torch.nn.Parameter] = []
     for name, p in model.named_parameters():
@@ -207,10 +343,21 @@ def train_with_expansion(
     amp_dtype = resolve_autocast_dtype(train_cfg.dtype, device)
     use_scaler = amp_dtype == torch.float16
     rank, world = layout()
-    if world > 1 and device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+    if world > 1 and device.type in ("cuda", "npu") and device.index is None:
+        if device.type == "cuda":
+            device = torch.device("cuda", torch.cuda.current_device())
+        elif hasattr(torch, "npu"):
+            device = torch.device("npu", torch.npu.current_device())
     if min(train_cfg.steps, train_cfg.batch_size, train_cfg.seq_len, train_cfg.grad_accum) < 1:
         raise ValueError("positive steps and batch dimensions required")
+    if train_cfg.lr_schedule not in ("cosine", "wsd"):
+        raise ValueError(f"unknown lr_schedule {train_cfg.lr_schedule!r}; expected 'cosine' or 'wsd'")
+    if train_cfg.decay_steps < 0:
+        raise ValueError("decay_steps must be nonnegative")
+    if train_cfg.parallelism not in PARALLELISM_MODES:
+        raise ValueError(f"unknown parallelism {train_cfg.parallelism!r}; expected one of {PARALLELISM_MODES}")
+    if train_cfg.halt_loss_weight < 0.0 or not math.isfinite(train_cfg.halt_loss_weight):
+        raise ValueError("halt_loss_weight must be finite and nonnegative")
     if train_cfg.checkpoint_every < 0 or (train_cfg.checkpoint_every and not train_cfg.checkpoint_path):
         raise ValueError("invalid checkpoint interval or missing path")
     if train_cfg.stop_after is not None and not 0 < train_cfg.stop_after <= train_cfg.steps:
@@ -227,9 +374,10 @@ def train_with_expansion(
     initial_params = model.parameter_report()
     state = load_training(train_cfg, model, token_stream) if train_cfg.resume_from else None
     sync_routing(model, complete=True)
-    network = wrap(model, device)
+    network = wrap(model, device, parallelism=train_cfg.parallelism)
+    opt_root = network if is_fsdp(network) else model
     optimizer = make_adamw_optimizer(
-        _build_param_groups(model, train_cfg.weight_decay),
+        _build_param_groups(opt_root, train_cfg.weight_decay),
         device=device,
         lr=train_cfg.lr,
     )
@@ -246,7 +394,7 @@ def train_with_expansion(
 
     start = 0
     if state:
-        probe_x, probe_y = restore_progress(state, optimizer, scaler, rng, device, model)
+        probe_x, probe_y = restore_progress(state, optimizer, scaler, rng, device, model, network=network)
         start, loss_history, expansion_events = state["step"], state["losses"], state["events"]
         del state
     else:
@@ -260,7 +408,15 @@ def train_with_expansion(
     if end < start:
         raise ValueError("stop_after precedes restored step")
     for step in range(start + 1, end + 1):
-        lr = _cosine_lr(step - 1, train_cfg.steps, train_cfg.lr, train_cfg.min_lr, train_cfg.warmup_steps)
+        lr = _scheduled_lr(
+            step - 1,
+            train_cfg.steps,
+            train_cfg.lr,
+            train_cfg.min_lr,
+            train_cfg.warmup_steps,
+            train_cfg.lr_schedule,
+            train_cfg.decay_steps,
+        )
         for group in optimizer.param_groups:
             group["lr"] = lr
 
@@ -279,7 +435,14 @@ def train_with_expansion(
             defer = world > 1 and micro + 1 < train_cfg.grad_accum
             with network.no_sync() if defer else nullcontext():
                 with autocast_context(device, amp_dtype):
-                    out = network(x, targets=y, steps_override=steps_ov, update_stats=True, use_cache=False)
+                    out = network(
+                        x,
+                        targets=y,
+                        steps_override=steps_ov,
+                        update_stats=True,
+                        use_cache=False,
+                        halt_loss_weight=train_cfg.halt_loss_weight,
+                    )
                     loss = out["loss"] / train_cfg.grad_accum
                 scaler.scale(loss).backward()
             model._flush_pending_ckpt_stats()
@@ -287,9 +450,10 @@ def train_with_expansion(
             step_loss += loss.detach().double()
 
         scaler.unscale_(optimizer)
-        trainable = [p for p in model.parameters() if p.requires_grad]
-        clear_spurious_npu_overflow(device, trainable)
-        torch.nn.utils.clip_grad_norm_(trainable, train_cfg.grad_clip)
+        if device.type == "npu":
+            trainable = [p for p in (network if is_fsdp(network) else model).parameters() if p.requires_grad]
+            clear_spurious_npu_overflow(device, trainable)
+        clip_grad_norm(network, model, train_cfg.grad_clip)
         scaler.step(optimizer)
         scaler.update()
 
@@ -303,12 +467,16 @@ def train_with_expansion(
             print(f"step={step} lr={lr:.8f} loss={step_loss:.6f}", flush=True)
 
         if step in exp_set and model.unit_pool.num_pages < model.config.max_pages:
+            was_fsdp = is_fsdp(network)
+            if was_fsdp:
+                unwrap_fsdp_model(network, model, device)
+                del optimizer
+            del network
             model.eval()
             with torch.no_grad():
                 pre_loss = float(model(probe_x, targets=probe_y, update_stats=False)["ce_loss"].item())
                 pre_rep = model.parameter_report()
 
-                del network
                 grow_info = model.unit_pool.grow_page(n_split=train_cfg.expansion_split_count)
 
                 frozen_page_idx: int | None = None
@@ -327,14 +495,21 @@ def train_with_expansion(
                 post_rep = model.parameter_report()
 
             model.train()
-            network = wrap(model, device)
-            optimizer = sync_optimizer_after_expansion(
-                optimizer,
-                model,
-                device=device,
-                lr=lr,
-                weight_decay=train_cfg.weight_decay,
-            )
+            network = wrap(model, device, parallelism=train_cfg.parallelism)
+            if was_fsdp:
+                optimizer = make_adamw_optimizer(
+                    _build_param_groups(network, train_cfg.weight_decay),
+                    device=device,
+                    lr=lr,
+                )
+            else:
+                optimizer = sync_optimizer_after_expansion(
+                    optimizer,
+                    model,
+                    device=device,
+                    lr=lr,
+                    weight_decay=train_cfg.weight_decay,
+                )
             expansion_events.append(
                 {
                     "step": step,
@@ -353,7 +528,12 @@ def train_with_expansion(
         if train_cfg.checkpoint_path and (step == end or (
                 train_cfg.checkpoint_every and step % train_cfg.checkpoint_every == 0)):
             save_training(train_cfg, model, optimizer, scaler, rng, token_stream, step,
-                          loss_history, expansion_events, (probe_x, probe_y))
+                          loss_history, expansion_events, (probe_x, probe_y), network=network)
+
+    if is_fsdp(network):
+        unwrap_fsdp_model(network, model, device)
+        del optimizer
+    del network
 
     return ExpansionTrainReport(
         final_loss=loss_history[-1] if loss_history else 0.0,
@@ -361,6 +541,166 @@ def train_with_expansion(
         loss_history=loss_history,
         expansion_events=expansion_events,
         initial_params=initial_params,
+        final_params=model.parameter_report(),
+    )
+
+
+def train_sft(
+    model: AdharaSRG,
+    token_stream: torch.Tensor | TokenShards,
+    sft_cfg: SFTTrainConfig,
+) -> SFTTrainReport:
+    """Supervised fine-tuning on assistant replies and optional <MEM> thinking spans."""
+    device = resolve_device(sft_cfg.device)
+    amp_dtype = resolve_autocast_dtype(sft_cfg.dtype, device)
+    use_scaler = amp_dtype == torch.float16
+    rank, world = layout()
+    if world > 1 and device.type in ("cuda", "npu") and device.index is None:
+        if device.type == "cuda":
+            device = torch.device("cuda", torch.cuda.current_device())
+        elif hasattr(torch, "npu"):
+            device = torch.device("npu", torch.npu.current_device())
+    if min(sft_cfg.steps, sft_cfg.batch_size, sft_cfg.seq_len, sft_cfg.grad_accum) < 1:
+        raise ValueError("positive steps and batch dimensions required")
+    if sft_cfg.lr_schedule not in ("cosine", "wsd"):
+        raise ValueError(f"unknown lr_schedule {sft_cfg.lr_schedule!r}; expected 'cosine' or 'wsd'")
+    if sft_cfg.decay_steps < 0:
+        raise ValueError("decay_steps must be nonnegative")
+    if sft_cfg.parallelism not in PARALLELISM_MODES:
+        raise ValueError(f"unknown parallelism {sft_cfg.parallelism!r}; expected one of {PARALLELISM_MODES}")
+    if sft_cfg.think_loss_weight < 0.0 or not math.isfinite(sft_cfg.think_loss_weight):
+        raise ValueError("think_loss_weight must be finite and nonnegative")
+    if sft_cfg.halt_loss_weight < 0.0 or not math.isfinite(sft_cfg.halt_loss_weight):
+        raise ValueError("halt_loss_weight must be finite and nonnegative")
+
+    rng = random.Random(sft_cfg.seed + rank)
+    random.seed(sft_cfg.seed + rank)
+    torch.manual_seed(sft_cfg.seed)
+    seed_accelerator(sft_cfg.seed, device)
+
+    model.to(device)
+    model.gradient_checkpointing = bool(sft_cfg.gradient_checkpointing)
+    model.train()
+
+    sync_routing(model, complete=True)
+    network = wrap(model, device, parallelism=sft_cfg.parallelism)
+    opt_root = network if is_fsdp(network) else model
+    optimizer = make_adamw_optimizer(
+        _build_param_groups(opt_root, sft_cfg.weight_decay),
+        device=device,
+        lr=sft_cfg.lr,
+    )
+    scaler = make_grad_scaler(device, enabled=use_scaler)
+
+    def batch(size):
+        if isinstance(token_stream, TokenShards):
+            return token_stream.batch(size, sft_cfg.seq_len, device, rank, world)
+        return sample_packed_batch(token_stream, size, sft_cfg.seq_len, rng, device)
+
+    loss_history: list[float] = []
+    total_supervised = 0
+    total_tokens = 0
+    final_halt_loss: float | None = None
+
+    for step in range(1, sft_cfg.steps + 1):
+        lr = _scheduled_lr(
+            step - 1,
+            sft_cfg.steps,
+            sft_cfg.lr,
+            sft_cfg.min_lr,
+            sft_cfg.warmup_steps,
+            sft_cfg.lr_schedule,
+            sft_cfg.decay_steps,
+        )
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+
+        optimizer.zero_grad(set_to_none=True)
+        step_loss = torch.zeros((), device=device, dtype=torch.float64)
+        step_sup = 0
+        steps_ov: int | None = None
+        if sft_cfg.randomized_steps:
+            lo_s = max(2, sft_cfg.min_train_steps or (model.config.n_steps - 2))
+            hi_s = min(model.config.max_steps, sft_cfg.max_train_steps or (model.config.n_steps + 2))
+            if hi_s >= lo_s:
+                steps_ov = random.Random(sft_cfg.seed + step).randint(lo_s, hi_s)
+
+        for micro in range(sft_cfg.grad_accum):
+            x, y = batch(sft_cfg.batch_size)
+            masked_y, weights = mask_assistant_targets(
+                x,
+                y,
+                supervise_thinking=sft_cfg.supervise_thinking,
+                think_weight=sft_cfg.think_loss_weight,
+                fallback_unmarked_prose=sft_cfg.fallback_unmarked_prose,
+            )
+            sup_count = int((weights > 0).sum().item())
+            total_tokens += int(y.numel())
+            step_sup += sup_count
+            defer = world > 1 and micro + 1 < sft_cfg.grad_accum
+            with network.no_sync() if defer else nullcontext():
+                with autocast_context(device, amp_dtype):
+                    out = network(
+                        x,
+                        targets=masked_y,
+                        target_weights=weights,
+                        steps_override=steps_ov,
+                        update_stats=True,
+                        use_cache=False,
+                        halt_loss_weight=sft_cfg.halt_loss_weight,
+                    )
+                    loss = out["loss"] / sft_cfg.grad_accum
+                scaler.scale(loss).backward()
+            model._flush_pending_ckpt_stats()
+            sync_routing(model)
+            step_loss += loss.detach().double()
+            if out.get("halt_loss") is not None:
+                final_halt_loss = float(out["halt_loss"].detach().item())
+
+        total_supervised += step_sup
+
+        scaler.unscale_(optimizer)
+        if device.type == "npu":
+            trainable = [p for p in (network if is_fsdp(network) else model).parameters() if p.requires_grad]
+            clear_spurious_npu_overflow(device, trainable)
+        clip_grad_norm(network, model, sft_cfg.grad_clip)
+        scaler.step(optimizer)
+        scaler.update()
+
+        if world > 1:
+            torch.distributed.all_reduce(step_loss)
+        step_val = float(step_loss / world)
+        if not math.isfinite(step_val):
+            raise FloatingPointError(f"nonfinite SFT loss at step {step}")
+        loss_history.append(step_val)
+        if rank == 0 and sft_cfg.log_every and step % sft_cfg.log_every == 0:
+            print(f"sft step={step} lr={lr:.8f} loss={step_val:.6f}", flush=True)
+
+    if world > 1:
+        counts = torch.tensor([total_supervised, total_tokens], device=device, dtype=torch.long)
+        torch.distributed.all_reduce(counts)
+        total_supervised, total_tokens = int(counts[0].item()), int(counts[1].item())
+
+    if total_supervised == 0:
+        if is_fsdp(network):
+            unwrap_fsdp_model(network, model, device)
+            del optimizer
+        del network
+        raise ValueError("SFT stream contained zero supervised assistant or thinking tokens")
+
+    if is_fsdp(network):
+        unwrap_fsdp_model(network, model, device)
+        del optimizer
+    del network
+
+    return SFTTrainReport(
+        final_loss=loss_history[-1] if loss_history else 0.0,
+        steps_run=len(loss_history),
+        loss_history=loss_history,
+        supervised_tokens=total_supervised,
+        total_tokens=total_tokens,
+        supervised_token_ratio=total_supervised / float(max(1, total_tokens)),
+        final_halt_loss=final_halt_loss,
         final_params=model.parameter_report(),
     )
 

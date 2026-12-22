@@ -138,6 +138,9 @@ def _invert_unit_lower_triangular(strict_lower: torch.Tensor) -> torch.Tensor:
     return t_blocks.squeeze(-3)
 
 
+_PROBED_SDPA_KEYS: set[tuple[int, torch.dtype]] = set()
+
+
 def _safe_sdpa(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -150,13 +153,32 @@ def _safe_sdpa(
     try:
         return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=is_causal)
     except RuntimeError as exc:
-        if "flash_attn" not in str(exc).lower() or not q.is_cuda:
+        msg = str(exc).lower()
+        if ("flash_attn" not in msg and "flash_attention" not in msg) or not q.is_cuda:
             raise
         if hasattr(torch.backends, "cuda"):
             torch.backends.cuda.enable_flash_sdp(False)
             torch.backends.cuda.enable_mem_efficient_sdp(False)
             torch.backends.cuda.enable_math_sdp(True)
         return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=is_causal)
+
+
+def ensure_sdpa_backend(device: torch.device, dtype: torch.dtype) -> None:
+    """Probe causal SDPA outside gradient checkpointing to prevent mid-frame fallback errors."""
+    if device.type != "cuda" or dtype not in (torch.float16, torch.bfloat16):
+        return
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (int(idx), dtype)
+    if key in _PROBED_SDPA_KEYS:
+        return
+    _PROBED_SDPA_KEYS.add(key)
+    if torch.is_inference_mode_enabled():
+        q = torch.zeros((1, 1, 8, 32), device=device, dtype=dtype)
+        _safe_sdpa(q, q, q, is_causal=True)
+    else:
+        with torch.enable_grad():
+            q = torch.zeros((1, 1, 8, 32), device=device, dtype=dtype, requires_grad=True)
+            _safe_sdpa(q, q, q, is_causal=True)
 
 
 def _safe_causal_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:

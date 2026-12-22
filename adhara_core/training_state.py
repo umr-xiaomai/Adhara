@@ -9,11 +9,20 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from torch.distributed.fsdp import (
+    FullOptimStateDictConfig,
+    FullStateDictConfig,
+    FullyShardedDataParallel as FSDP,
+    ShardingStrategy,
+    StateDictType,
+)
 from torch.nn.parallel import DistributedDataParallel
 
 from .streaming import TokenShards
 from .config import SRGConfig
 from .updater import OfflineUpdater
+
+PARALLELISM_MODES = ("ddp", "fsdp_zero2", "fsdp_zero3")
 
 
 def layout():
@@ -22,15 +31,72 @@ def layout():
     return 0, 1
 
 
-def wrap(model, device):
+def is_fsdp(network) -> bool:
+    return isinstance(network, FSDP)
+
+
+def wrap(model, device, parallelism: str = "ddp"):
+    if parallelism not in PARALLELISM_MODES:
+        raise ValueError(f"unknown parallelism {parallelism!r}; expected one of {PARALLELISM_MODES}")
     if layout()[1] == 1:
         return model
-    # Both the active subgraph and the trainable page set can change.
-    ids = [device.index] if device.type == "cuda" else None
-    kwargs = {"forward_sync_buffers": False} if "forward_sync_buffers" in inspect.signature(
-        DistributedDataParallel).parameters else {"broadcast_buffers": False}
-    return DistributedDataParallel(model, device_ids=ids, **kwargs,
-                                   find_unused_parameters=True, gradient_as_bucket_view=True)
+    if parallelism == "ddp":
+        # Both the active subgraph and the trainable page set can change.
+        ids = [device.index] if device.type in ("cuda", "npu") and device.index is not None else None
+        kwargs = {"forward_sync_buffers": False} if "forward_sync_buffers" in inspect.signature(
+            DistributedDataParallel).parameters else {"broadcast_buffers": False}
+        return DistributedDataParallel(model, device_ids=ids, **kwargs,
+                                       find_unused_parameters=True, gradient_as_bucket_view=True)
+    if device.type not in ("cuda", "npu"):
+        raise ValueError("FSDP parallelism requires a CUDA or NPU accelerator")
+    strategy = (
+        ShardingStrategy.SHARD_GRAD_OP if parallelism == "fsdp_zero2" else ShardingStrategy.FULL_SHARD
+    )
+    device_id = device
+    return FSDP(model, sharding_strategy=strategy, device_id=device_id, use_orig_params=True)
+
+
+def clip_grad_norm(network, model, max_norm: float) -> torch.Tensor:
+    if is_fsdp(network):
+        return network.clip_grad_norm_(max_norm)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    return torch.nn.utils.clip_grad_norm_(trainable, max_norm)
+
+
+def full_state_dict(network, model, *, rank0_only: bool = True) -> dict[str, torch.Tensor]:
+    if not is_fsdp(network):
+        return model.state_dict()
+    cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=rank0_only)
+    with FSDP.state_dict_type(network, StateDictType.FULL_STATE_DICT, cfg):
+        return network.state_dict()
+
+
+def unwrap_fsdp_model(network, model, device):
+    """Gather full unsharded weights back onto ``model`` after dropping FSDP."""
+    if not is_fsdp(network):
+        return model
+    from .model import AdharaSRG
+
+    full_sd = full_state_dict(network, model, rank0_only=False)
+    meta = dict(
+        num_pages=model.unit_pool.num_pages,
+        num_children=len(model.unit_pool.bifurcation_children),
+        int8_frozen_pages=[p.is_int8_frozen for p in model.unit_pool.pages],
+        state_dict=full_sd,
+        writer=model.online_write_trained,
+    )
+    cfg = model.config
+    grad_ckpt = model.gradient_checkpointing
+    was_training = model.training
+    fresh = AdharaSRG(cfg)
+    OfflineUpdater._restore_full_snapshot(fresh, meta)
+    fresh.online_write_trained = meta["writer"]
+    fresh.gradient_checkpointing = grad_ckpt
+    fresh.to(device)
+    fresh.train(was_training)
+    model.__dict__.clear()
+    model.__dict__.update(fresh.__dict__)
+    return model
 
 
 @torch.no_grad()
@@ -96,7 +162,7 @@ def rebuild_after_bifurcation(model, optimizer, splits):
 
 
 def _settings(config):
-    skip = {"resume_from", "checkpoint_path", "checkpoint_every", "stop_after", "log_every", "device"}
+    skip = {"resume_from", "resume_weights_only", "checkpoint_path", "checkpoint_every", "stop_after", "log_every", "device"}
     settings = {k: v for k, v in asdict(config).items() if k not in skip}
     settings["deterministic"] = torch.are_deterministic_algorithms_enabled()
     return settings
@@ -111,26 +177,41 @@ def _cursor(stream):
     return dict(tensor=h.hexdigest(), dtype=str(stream.dtype))
 
 
-def save_training(config, model, optimizer, scaler, rng, stream, step, losses, events, probe):
+def save_training(config, model, optimizer, scaler, rng, stream, step, losses, events, probe, network=None):
     rank, world = layout()
     device = model.tok_emb.weight.device
+    npu_state = torch.npu.get_rng_state(device) if device.type == "npu" and hasattr(torch, "npu") else None
     local = dict(cpu=torch.get_rng_state(), python=random.getstate(), sampler=rng.getstate(),
                  cuda=torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                 npu=npu_state,
                  cursor=_cursor(stream), probe=tuple(p.cpu() for p in probe))
     ranks = [None] * world
     if world > 1:
         dist.all_gather_object(ranks, local)
     else:
         ranks[0] = local
+    fsdp_mode = bool(network is not None and is_fsdp(network))
+    if fsdp_mode:
+        model_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        optim_cfg = FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        with FSDP.state_dict_type(network, StateDictType.FULL_STATE_DICT, model_cfg, optim_cfg):
+            state_dict = network.state_dict()
+            optim_state = FSDP.optim_state_dict(network, optimizer)
+        opt_names = []
+    else:
+        state_dict = model.state_dict()
+        optim_state = optimizer.state_dict()
+        opt_names = _optimizer_names(model, optimizer)
     if rank == 0:
         path = Path(config.checkpoint_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = dict(format="srg_training_v1", config=model.config.to_dict(), settings=_settings(config),
-                       num_pages=model.unit_pool.num_pages, state_dict=model.state_dict(),
+                       num_pages=model.unit_pool.num_pages, state_dict=state_dict,
                        num_children=len(model.unit_pool.bifurcation_children),
-                       optimizer_names=_optimizer_names(model, optimizer),
+                       optimizer_names=opt_names,
+                       fsdp=fsdp_mode,
                        int8_frozen_pages=[p.is_int8_frozen for p in model.unit_pool.pages],
-                       writer=model.online_write_trained, optimizer=optimizer.state_dict(),
+                       writer=model.online_write_trained, optimizer=optim_state,
                        scaler=scaler.state_dict(), step=step, ranks=ranks, losses=losses, events=events)
         with tempfile.TemporaryDirectory(dir=path.parent) as folder:
             target = Path(folder) / "state.pt"
@@ -145,7 +226,33 @@ def save_training(config, model, optimizer, scaler, rng, stream, step, losses, e
 
 def load_training(config, model, stream):
     rank, world = layout()
-    state = torch.load(config.resume_from, map_location="cpu", weights_only=True)
+    src = Path(config.resume_from)
+    if getattr(config, "resume_weights_only", False):
+        if src.is_dir():
+            cfg = SRGConfig.load(src / "config.json")
+            payload = torch.load(src / "model.pt", map_location="cpu", weights_only=True)
+            if payload.get("format") not in ("adhara_srg_v3", "adhara_srg_v4"):
+                raise ValueError(f"unsupported checkpoint format: {payload.get('format')!r}")
+            state = dict(
+                config=cfg.to_dict(),
+                num_pages=payload["num_pages"],
+                num_children=payload.get("num_children", 0),
+                int8_frozen_pages=payload.get("int8_frozen_pages", [False] * int(payload["num_pages"])),
+                state_dict=payload["state_dict"],
+                writer=payload.get("online_write_trained") is True,
+            )
+        else:
+            state = torch.load(src, map_location="cpu", weights_only=True)
+            if state.get("format") != "srg_training_v1":
+                raise ValueError(f"unsupported training state format: {state.get('format')!r}")
+        if SRGConfig.from_dict(state["config"]).to_dict() != model.config.to_dict():
+            raise ValueError("incompatible model config for portable resume")
+        OfflineUpdater._restore_full_snapshot(model, state)
+        model.online_write_trained = bool(state.get("writer", False))
+        if isinstance(stream, TokenShards) and state.get("ranks"):
+            stream.load_state_dict(state["ranks"][0]["cursor"])
+        return None
+    state = torch.load(src, map_location="cpu", weights_only=True)
     if (state.get("format") != "srg_training_v1" or state["settings"] != _settings(config)
             or SRGConfig.from_dict(state["config"]).to_dict() != model.config.to_dict() or len(state["ranks"]) != world):
         raise ValueError("incompatible training schedule, model or world size")
@@ -164,17 +271,26 @@ def _optimizer_names(model, optimizer):
     return [[names[param] for param in group["params"]] for group in optimizer.param_groups]
 
 
-def restore_progress(state, optimizer, scaler, rng, device, model=None):
+def restore_progress(state, optimizer, scaler, rng, device, model=None, network=None):
     local = state["ranks"][layout()[0]]
-    if model is not None and "optimizer_names" in state:
-        params = dict(model.named_parameters())
-        for group, names in zip(optimizer.param_groups, state["optimizer_names"], strict=True):
-            group["params"] = [params[name] for name in names]
-    optimizer.load_state_dict(state["optimizer"])
+    if network is not None and is_fsdp(network) and state.get("fsdp"):
+        model_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        optim_cfg = FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        with FSDP.state_dict_type(network, StateDictType.FULL_STATE_DICT, model_cfg, optim_cfg):
+            sharded_opt = FSDP.optim_state_dict_to_load(network, optimizer, state["optimizer"])
+            optimizer.load_state_dict(sharded_opt)
+    else:
+        if model is not None and "optimizer_names" in state and state["optimizer_names"]:
+            params = dict(model.named_parameters())
+            for group, names in zip(optimizer.param_groups, state["optimizer_names"], strict=True):
+                group["params"] = [params[name] for name in names]
+        optimizer.load_state_dict(state["optimizer"])
     scaler.load_state_dict(state["scaler"])
     rng.setstate(local["sampler"])
     random.setstate(local["python"])
     torch.set_rng_state(local["cpu"])
     if local["cuda"] is not None:
         torch.cuda.set_rng_state(local["cuda"], device)
+    if local.get("npu") is not None and hasattr(torch, "npu"):
+        torch.npu.set_rng_state(local["npu"], device)
     return tuple(p.to(device) for p in local["probe"])

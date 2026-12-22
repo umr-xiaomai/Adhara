@@ -28,8 +28,12 @@ from .trainer import (
     EpisodicMetaSample,
     ExpansionTrainConfig,
     ExpansionTrainReport,
+    SFTTrainConfig,
+    SFTTrainReport,
+    mask_assistant_targets,
     sync_optimizer_after_expansion,
     train_episodic_correction_meta,
+    train_sft,
     train_with_expansion,
 )
 from .unit_pool import PagedUnitPool, UnitPage
@@ -57,6 +61,8 @@ __all__ = [
     "ExpansionTrainReport",
     "LatentAttnOp",
     "OfflineUpdater",
+    "SFTTrainConfig",
+    "SFTTrainReport",
     "SkillData",
     "SkillOptions",
     "SkillPlan",
@@ -70,9 +76,11 @@ __all__ = [
     "UpdateReport",
     "anatomy_report",
     "cold_subprocess_eval",
+    "mask_assistant_targets",
     "measured_active_params",
     "topology_report",
     "train_episodic_correction_meta",
+    "train_sft",
     "train_with_expansion",
     "transition_ablation_report",
 ]

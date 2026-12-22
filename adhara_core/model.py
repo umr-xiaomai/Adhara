@@ -24,7 +24,7 @@ from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from .config import AI_ID, BOS_ID, EOS_ID, MEM_ID, PAD_ID, SRGConfig
 from .contextual import SpanTransition, unit
-from .sequence_ops import RMSNorm, SequenceOpPool, build_text_pos_coords
+from .sequence_ops import RMSNorm, SequenceOpPool, build_text_pos_coords, ensure_sdpa_backend
 from .tokenizer import ByteBPETokenizer
 from .unit_pool import PagedUnitPool, UnitPage
 
@@ -241,6 +241,7 @@ class AdharaSRG(nn.Module):
         self.gradient_checkpointing: bool = False
         self.online_write_trained = False
         self._pending_ckpt_stats: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self._pending_ckpt_keys: torch.Tensor | None = None
 
         self.tok_emb = nn.Embedding(self.vocab_size, self.d_model)
         nn.init.normal_(self.tok_emb.weight, std=0.02)
@@ -317,6 +318,7 @@ class AdharaSRG(nn.Module):
         fixed_members: torch.Tensor | None = None,
         has_doc_boundary: bool | None = None,
         need_cache: bool = True,
+        key_cache: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any],
                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         scale = 1.0 / math.sqrt(max(1.0, float(n_steps_active)))
@@ -350,6 +352,7 @@ class AdharaSRG(nn.Module):
             slot_overrides=slot_overrides,
             fixed_top_idx=fixed_unit_ids,
             fixed_members=fixed_members, member_trace=execution,
+            key_cache=key_cache,
         )
 
         # Scale steady residual core consistently with active routing depth for clean step extrapolation
@@ -382,8 +385,13 @@ class AdharaSRG(nn.Module):
     @torch.no_grad()
     def _flush_pending_ckpt_stats(self) -> None:
         if not self._pending_ckpt_stats:
+            self._pending_ckpt_keys = None
             return
-        all_keys = torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.unit_pool.pages], dim=0)
+        all_keys = self._pending_ckpt_keys
+        if all_keys is None:
+            all_keys = torch.cat(
+                [F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.unit_pool.pages], dim=0
+            )
         n_active = self.unit_pool.active_unit_count()
         for r_det, op_ids, unit_ids in self._pending_ckpt_stats:
             indices = op_ids.reshape(-1)
@@ -393,6 +401,7 @@ class AdharaSRG(nn.Module):
             self.sequence_ops.apply_balance_update(op_rate)
             self.unit_pool._update_balance_and_variance_axes(r_det, unit_ids, all_keys, n_active)
         self._pending_ckpt_stats.clear()
+        self._pending_ckpt_keys = None
 
     def forward(
         self,
@@ -411,6 +420,8 @@ class AdharaSRG(nn.Module):
         update_stats: bool | None = None,
         slot_overrides: dict[int, dict[str, torch.Tensor]] | None = None,
         return_hidden: bool = False,
+        target_weights: torch.Tensor | None = None,
+        halt_loss_weight: float = 0.0,
     ) -> dict[str, Any]:
         """Forward pass through the layerless Self-Routing Graph."""
         if self._pending_ckpt_stats and not torch.is_inference_mode_enabled():
@@ -495,6 +506,13 @@ class AdharaSRG(nn.Module):
             and not record_trace
             and slot_overrides is None
         )
+        if use_ckpt and device.type == "cuda":
+            probe_dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else x.dtype
+            ensure_sdpa_backend(device, probe_dtype)
+
+        train_halt = bool(self.training and targets is not None and halt_loss_weight > 0.0 and n_steps >= 3)
+        min_halt_step = max(2, n_steps // 2)
+        halt_states: list[tuple[torch.Tensor, torch.Tensor]] = []
 
         ctx = self.contextual
         spans, energies, addresses, histories = [], [], [], []
@@ -526,6 +544,9 @@ class AdharaSRG(nn.Module):
                     _seen[0] = True
                     for offset, step in enumerate(range(_start, _end)):
                         f_op, f_unit, f_member = (None, None, None) if is_initial_pass else _routes[offset]
+                        step_keys: list[torch.Tensor] | None = (
+                            [] if (is_initial_pass and do_stats and self._pending_ckpt_keys is None) else None
+                        )
                         xc, rc_next, od, ud, _, op_ids, unit_ids, dispatch, members, _ = self._run_step(
                             xc,
                             rc,
@@ -543,12 +564,17 @@ class AdharaSRG(nn.Module):
                             fixed_members=f_member,
                             has_doc_boundary=has_doc_boundary,
                             need_cache=False,
+                            key_cache=step_keys,
                         )
+                        if step_keys:
+                            self._pending_ckpt_keys = step_keys[0]
                         if is_initial_pass:
                             _routes.append((op_ids.detach(), unit_ids.detach(), members.detach()))
                             if do_stats:
                                 self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))
                         rc, accum = advance(rc_next, accum, step)
+                        if is_initial_pass and train_halt and (step + 1) >= min_halt_step and (step + 1) < n_steps:
+                            halt_states.append((xc.detach(), rc.detach()))
                     return xc, rc, od, ud, accum
 
                 x, routing_state, op_damping, unit_damping, readout = grad_checkpoint(
@@ -569,6 +595,9 @@ class AdharaSRG(nn.Module):
                         _sr=step_route,
                     ) -> tuple[torch.Tensor, ...]:
                         f_op, f_unit, f_member = _sr[0] if _sr else (None, None, None)
+                        step_keys: list[torch.Tensor] | None = (
+                            [] if (not _sr and do_stats and self._pending_ckpt_keys is None) else None
+                        )
                         res = self._run_step(
                             x_in,
                             r_in,
@@ -586,7 +615,10 @@ class AdharaSRG(nn.Module):
                             fixed_members=f_member,
                             has_doc_boundary=has_doc_boundary,
                             need_cache=False,
+                            key_cache=step_keys,
                         )
+                        if step_keys:
+                            self._pending_ckpt_keys = step_keys[0]
                         if not _sr:
                             _sr.append((res[5].detach(), res[6].detach(), res[8].detach()))
                         return res
@@ -634,6 +666,8 @@ class AdharaSRG(nn.Module):
                     if s + 1 < n_steps:
                         routing_state = ctx.advance(routing_state, feedback)
                 steps_executed = s + 1
+                if train_halt and steps_executed >= min_halt_step and steps_executed < n_steps:
+                    halt_states.append((x.detach(), routing_state.detach()))
                 if use_cache:
                     next_steps_cache.append(new_sc)
                 if record_trace:
@@ -661,22 +695,61 @@ class AdharaSRG(nn.Module):
         loss: torch.Tensor | None = None
         ce_loss: torch.Tensor | None = None
         z_loss: torch.Tensor | None = None
+        halt_loss: torch.Tensor | None = None
         if targets is not None:
             flat_logits = logits.reshape(-1, self.vocab_size).float()
             flat_targets = targets.reshape(-1)
-            ce_loss = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100)
-            loss = ce_loss
-            if self.config.z_loss_weight > 0.0:
-                valid_mask = flat_targets != -100
-                lse = torch.logsumexp(flat_logits, dim=-1)
-                z_loss = (lse.square() * valid_mask).sum() / valid_mask.sum().clamp_min(1)
-                loss = loss + float(self.config.z_loss_weight) * z_loss
+            if target_weights is None:
+                ce_loss = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100)
+                loss = ce_loss
+                if self.config.z_loss_weight > 0.0:
+                    valid_mask = flat_targets != -100
+                    lse = torch.logsumexp(flat_logits, dim=-1)
+                    z_loss = (lse.square() * valid_mask).sum() / valid_mask.sum().clamp_min(1)
+                    loss = loss + float(self.config.z_loss_weight) * z_loss
+                halt_mask = (flat_targets != -100).float()
+            else:
+                per_tok = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100, reduction="none")
+                w_flat = target_weights.reshape(-1).to(dtype=flat_logits.dtype) * (flat_targets != -100).to(
+                    dtype=flat_logits.dtype
+                )
+                ce_loss = (per_tok * w_flat).sum() / w_flat.sum().clamp_min(1.0)
+                loss = ce_loss
+                if self.config.z_loss_weight > 0.0:
+                    valid_mask = w_flat > 0
+                    lse = torch.logsumexp(flat_logits, dim=-1)
+                    z_loss = (lse.square() * valid_mask).sum() / valid_mask.sum().clamp_min(1)
+                    loss = loss + float(self.config.z_loss_weight) * z_loss
+                halt_mask = (w_flat > 0).float()
+
+            if train_halt and halt_states:
+                with torch.no_grad():
+                    final_ce = F.cross_entropy(
+                        logits.detach().reshape(-1, self.vocab_size).float(),
+                        flat_targets,
+                        ignore_index=-100,
+                        reduction="none",
+                    )
+                halt_losses: list[torch.Tensor] = []
+                for x_s, r_s in halt_states:
+                    with torch.no_grad():
+                        s_logits = self._compute_logits(x_s).reshape(-1, self.vocab_size).float()
+                        s_pred = s_logits.argmax(dim=-1)
+                        s_ce = F.cross_entropy(s_logits, flat_targets, ignore_index=-100, reduction="none")
+                        s_target = ((s_pred == flat_targets) & (s_ce <= final_ce + 0.1)).float()
+                        del s_logits
+                    h_logit = self.halt_head(torch.cat([x_s, r_s], dim=-1)).reshape(-1).float()
+                    per_tok_halt = F.binary_cross_entropy_with_logits(h_logit, s_target, reduction="none")
+                    halt_losses.append((per_tok_halt * halt_mask).sum() / halt_mask.sum().clamp_min(1.0))
+                halt_loss = torch.stack(halt_losses).mean()
+                loss = loss + float(halt_loss_weight) * halt_loss
 
         out: dict[str, Any] = {
             "logits": logits,
             "loss": loss,
             "ce_loss": ce_loss,
             "z_loss": z_loss,
+            "halt_loss": halt_loss,
             "steps_executed": steps_executed,
         }
         if use_cache:
@@ -865,6 +938,7 @@ class AdharaSRG(nn.Module):
         stop_tokens: tuple[int, ...] = (EOS_ID,),
         steps_override: int | None = None,
         use_cache: bool = True,
+        adaptive_halt: bool = False,
         session_state: dict | None = None,
     ) -> list[int]:
         """Autoregressive decoding using only current prompt and model parameters (zero history)."""
@@ -898,6 +972,7 @@ class AdharaSRG(nn.Module):
                 steps_override=steps_override,
                 kv_cache=kv_cache if use_cache else None,
                 use_cache=use_cache,
+                adaptive_halt=adaptive_halt,
                 update_stats=False,
             )
             logits = out["logits"][:, -1, :].float()

@@ -6,6 +6,30 @@ Adhara-SRG 是用 PyTorch 从零训练的自回归语言模型。每个 Token �
 
 默认只用本轮输入和模型权重生成回答。可选的会话状态只跨轮保留固定大小的递归矩阵。启用写入后，模型先回答，再根据本轮用户输入修改可写槽。服务支持确认纠错、闲置更新和自动保存。普通聊天产生的候选不会自动充当训练答案。
 
+## 双轨定位：原生 Adhara-SRG 与开源嫁接 Adhara-EM
+
+本仓库同时维护两条**职责严格隔离**的技术路线：
+
+- **原生路线 `Adhara-SRG`（`adhara_core/`，命名 `Adhara-<数字>`）**：从零训练的纯 PyTorch 无固定层自路由架构，严格保持零外部 LLM、分词器与数据库依赖。
+- **妥协嫁接路线 `Adhara-EM`（`adhara_em/`，命名 `Adhara-EM-<模型参数>`）**：在算力受限时，不占用原生 `Adhara-<数字>` 编号，直接将 Adhara 的持续学习皮层（零初始化跨层共享 `SharedPagedMemoryBank`、仅看用户输入的 `EMOnlineWriteHead`、零初始化专家残差局部分流 `ResidualBifurcationAdapter`）挂载到**冻结的开源 MoE 基座**上（默认 **`Qwen/Qwen4-35B-A3B` → `Adhara-EM-35B-A3B`**；内存 ≤48 GB 可选兜底 `--preset 35b_a3b_q36` 即 `Qwen/Qwen3.6-35B-A3B`）。
+
+| 对比项 | 原生 `Adhara-SRG` (`adhara_core/`) | 开源嫁接 `Adhara-EM` (`adhara_em/`) |
+|---|---|---|
+| 命名规则 | `Adhara-<数字>` | `Adhara-EM-<模型参数>` |
+| 基座来源 | 从零自研预训练 | 冻结开源 MoE（仅在 `load_hf_base()` 内惰性导入 `transformers`） |
+| **EM 多了什么** | — | 用约 1% 算力直接获得强双语/代码/推理底座与长上下文；第 0 步 **0.00% PPL 退化**；单用户独立可携带小脑文件 `brain.pt`（约 100–300 MB，天然物理防污染） |
+| **EM 少了什么** | — | 失去无固定层自路由图（退回固定 `L` 层堆叠）、失去逐 Token 动态深度与 `halt_head` 自适应早停、不再拥有从零训练的独立权重与词表 |
+
+```bash
+# 原生 SRG 官方 SFT（支持 <MEM> 思考掩码、WSD 学习率、可选 FSDP 与 halt_head 训练）
+python scripts/train_srg.py --stage sft --model-dir work/base --corpus sft.jsonl --out-dir work/sft --lr-schedule wsd --halt-loss-weight 0.2
+
+# Adhara-EM-35B-A3B（单卡 L40S 48GB 推荐配合 ≥64 GB 主机内存存放 Qwen4 N-gram 表）
+python scripts/train_adhara_em.py --preset 35b_a3b --mode audit
+python scripts/train_adhara_em.py --preset 35b_a3b --mode write-head --episodes episodes.jsonl --brain-out work/em_brain
+python scripts/train_adhara_em.py --preset 35b_a3b --mode skill-evolve --brain-in work/em_brain --skills skills.jsonl --anchors anchors.jsonl --brain-out work/em_brain_v2
+```
+
 ## 安装和运行
 
 先为目标设备安装 PyTorch，使用 Python 3.11 或更高版本。

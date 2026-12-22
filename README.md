@@ -6,6 +6,30 @@ Adhara-SRG is a PyTorch language model with recurrent routing, writable paramete
 
 By default, generation uses the current prompt and model weights. Optional bounded sessions carry recurrent matrices across turns. A permitted online write uses only the user input and commits after generation. The service supports explicit corrections, idle updates and atomic saving. Unconfirmed chat signals never become supervised answers.
 
+## Two tracks: Native Adhara-SRG vs Pragmatic Adhara-EM
+
+This repository hosts two clearly separated tracks:
+
+- **Native `Adhara-SRG` (`adhara_core/`, named `Adhara-<number>`)**: Pure PyTorch layerless self-routing architecture trained from scratch with zero external LLM, tokenizer, or database libraries.
+- **Pragmatic `Adhara-EM` (`adhara_em/`, named `Adhara-EM-<params>`)**: Low-compute compromise that grafts Adhara's continual-learning cortex (zero-initialized cross-layer `SharedPagedMemoryBank`, user-only `EMOnlineWriteHead`, and zero-initialized `ResidualBifurcationAdapter` expert branches) onto a frozen open-source MoE backbone (default: `Qwen/Qwen4-35B-A3B` → `Adhara-EM-35B-A3B`; fallback for ≤48 GB RAM hosts: `Qwen/Qwen3.6-35B-A3B`).
+
+| Dimension | Native `Adhara-SRG` (`adhara_core/`) | Pragmatic `Adhara-EM` (`adhara_em/`) |
+|---|---|---|
+| Naming | `Adhara-<number>` | `Adhara-EM-<params>` |
+| Pretrained base | None (trained from scratch) | Frozen open-source MoE (lazy `transformers` import) |
+| What EM gains | — | Strong bilingual/code/reasoning & long context at ~1% compute; exact `0.00%` step-0 PPL degradation; portable ~100–300 MB per-user `brain.pt` |
+| What EM loses | — | Layerless self-routing graph (fixed `L`-layer stack), per-token dynamic depth / `halt_head` early exit, scratch-owned weights/tokenizer |
+
+```bash
+# Native SRG SFT (with <MEM> thinking masking, WSD LR, optional FSDP / halt training)
+python scripts/train_srg.py --stage sft --model-dir work/base --corpus sft.jsonl --out-dir work/sft --lr-schedule wsd --halt-loss-weight 0.2
+
+# Adhara-EM-35B-A3B (single 48 GB GPU + >=64 GB RAM recommended for Qwen4 N-gram table)
+python scripts/train_adhara_em.py --preset 35b_a3b --mode audit
+python scripts/train_adhara_em.py --preset 35b_a3b --mode write-head --episodes episodes.jsonl --brain-out work/em_brain
+python scripts/train_adhara_em.py --preset 35b_a3b --mode skill-evolve --brain-in work/em_brain --skills skills.jsonl --anchors anchors.jsonl --brain-out work/em_brain_v2
+```
+
 ## Run locally
 
 Install PyTorch for your device first. Use Python 3.11 or newer.

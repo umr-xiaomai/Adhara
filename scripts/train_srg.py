@@ -23,14 +23,16 @@ from adhara_core.config import BOS_ID, EOS_ID, SRGConfig
 from adhara_core.corpus import iter_corpus_samples
 from adhara_core.model import AdharaSRG
 from adhara_core.streaming import TokenShards
-from adhara_core.device_utils import resolve_device
+from adhara_core.device_utils import configure_accelerator, distributed_backend, resolve_device
 from adhara_core.tokenizer import ByteBPETokenizer
 from adhara_core.trainer import (
     ExpansionTrainConfig,
     EpisodicMetaSample,
+    SFTTrainConfig,
     pack_token_stream,
     token_boundaries,
     train_episodic_correction_meta,
+    train_sft,
     train_with_expansion,
 )
 
@@ -108,11 +110,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--checkpoint-segment", type=int)
     parser.add_argument("--diverse", action="store_true", help="Increase penalties for repeating a unit")
     parser.add_argument("--corpus", type=str, nargs="+", help="Corpus files or directories")
-    parser.add_argument("--stage", choices=("all", "pretrain", "meta"), default="all")
-    parser.add_argument("--model-dir", type=Path, help="Pretrained input checkpoint for --stage meta")
+    parser.add_argument("--stage", choices=("all", "pretrain", "sft", "meta"), default="all")
+    parser.add_argument("--model-dir", type=Path, help="Pretrained input checkpoint for --stage sft or meta")
     parser.add_argument("--meta-file", type=Path, help="JSONL training episodes with teach/query/answer")
     parser.add_argument("--meta-steps", type=int, default=8)
     parser.add_argument("--meta-lr", type=float, default=1e-4)
+    parser.add_argument("--lr-schedule", choices=("cosine", "wsd"), default="cosine")
+    parser.add_argument("--decay-steps", type=int, default=0)
+    parser.add_argument("--min-lr", type=float, default=None)
+    parser.add_argument("--warmup-steps", type=int, default=None)
+    parser.add_argument("--parallelism", choices=("ddp", "fsdp_zero2", "fsdp_zero3"), default="ddp")
+    parser.add_argument("--resume-weights-only", action="store_true")
+    parser.add_argument("--halt-loss-weight", type=float, default=0.0)
+    parser.add_argument("--think-loss-weight", type=float, default=1.0)
+    parser.add_argument("--no-supervise-thinking", action="store_true")
+    parser.add_argument("--fallback-unmarked-prose", action="store_true")
     parser.add_argument("--contextual-routing", action="store_true")
     parser.add_argument("--span-top-k", type=int, default=0, help="Positive selects paged span transitions")
     parser.add_argument("--span-interaction", type=float, default=0.0)
@@ -148,39 +160,105 @@ def main(argv: list[str] | None = None) -> int:
     world = int(os.environ.get("WORLD_SIZE", "1"))
     if world > 1 and args.stage == "meta":
         parser.error("run the separate meta stage in a single process")
-    if args.shards and (not args.tokenizer or args.corpus or args.stage == "meta"):
+    if args.shards and args.stage == "sft" and (args.tokenizer or args.corpus):
+        parser.error("--stage sft inherits tokenizer from --model-dir and cannot mix --shards with --corpus")
+    if args.shards and args.stage != "sft" and (not args.tokenizer or args.corpus or args.stage == "meta"):
         parser.error("use --shards with --tokenizer for pretraining")
     if args.shards and args.stage == "all" and not args.meta_file:
         parser.error("use --stage pretrain or supply explicit --meta-file with packed shards")
-    if args.stage == "meta" and (args.resume or args.training_state or args.save_every):
+    if args.stage in ("meta", "sft") and (args.resume or args.training_state or args.save_every):
         parser.error("training state is for pretraining only")
     if args.stop_after is not None and (not args.training_state or args.stage != "pretrain"):
         parser.error("use --training-state and --stage pretrain for a planned interruption")
-    if args.stage == "meta":
+    if args.stage in ("meta", "sft"):
         if args.span_top_k or args.contextual_routing or args.span_interaction or args.gated_context or args.write_context_gate or args.competitive_read:
-            parser.error("meta training inherits routing and writer architecture from --model-dir")
+            parser.error("meta and sft training inherit routing and writer architecture from --model-dir")
+    if args.stage == "meta":
         if not args.model_dir or not (args.corpus or args.meta_file):
             parser.error("--stage meta requires --model-dir and either --meta-file or --corpus")
+    elif args.stage == "sft":
+        if not args.model_dir or not (args.corpus or args.shards):
+            parser.error("--stage sft requires --model-dir and either --corpus or --shards")
     elif not (args.corpus or args.shards) or args.model_dir:
         parser.error("pretraining requires --corpus and starts without --model-dir")
-    if args.stage != "pretrain" and args.meta_steps < 1:
+    if args.stage in ("all", "meta") and args.meta_steps < 1:
         parser.error("use --stage pretrain to skip meta-training")
     if min(args.batch_size, args.grad_accum, args.seq_len, args.steps) < 1 or args.max_samples < 0 or args.meta_seq_len < 8:
         parser.error("invalid training dimensions")
     if world > 1:
         device = resolve_device(args.device, int(os.environ["LOCAL_RANK"]))
-        if device.type == "cuda":
+        if device.type in ("cuda", "npu"):
             if device.index != int(os.environ["LOCAL_RANK"]):
-                parser.error("use --device cuda so each process uses its own GPU")
-            torch.cuda.set_device(device)
+                parser.error(f"use --device {device.type} so each process uses its own accelerator")
+            configure_accelerator(device)
         args.device = str(device)
-        torch.distributed.init_process_group("nccl" if device.type == "cuda" else "gloo")
+        torch.distributed.init_process_group(distributed_backend(device))
     torch.manual_seed(args.seed)
     summary = {"stage": args.stage, "seed": args.seed,
                "deterministic": torch.are_deterministic_algorithms_enabled()}
     if args.stage == "meta":
         model, tokenizer = AdharaSRG.load_checkpoint(args.model_dir)
         cfg = model.config
+    elif args.stage == "sft":
+        model, tokenizer = AdharaSRG.load_checkpoint(args.model_dir)
+        cfg = model.config
+        max_s = args.max_samples or None
+        stream = (TokenShards(args.shards) if args.shards else
+                  pack_token_stream(None, tokenizer, corpus_paths=args.corpus, max_samples=max_s))
+        sft_cfg = SFTTrainConfig(
+            steps=args.steps,
+            batch_size=args.batch_size,
+            seq_len=args.seq_len,
+            grad_accum=args.grad_accum,
+            lr=args.lr,
+            min_lr=args.lr * 0.1 if args.min_lr is None else args.min_lr,
+            warmup_steps=20 if args.warmup_steps is None else args.warmup_steps,
+            device=args.device,
+            dtype=args.dtype,
+            gradient_checkpointing=args.grad_ckpt,
+            randomized_steps=args.randomized_steps,
+            seed=args.seed,
+            lr_schedule=args.lr_schedule,
+            decay_steps=args.decay_steps,
+            parallelism=args.parallelism,
+            supervise_thinking=not args.no_supervise_thinking,
+            think_loss_weight=args.think_loss_weight,
+            fallback_unmarked_prose=args.fallback_unmarked_prose,
+            halt_loss_weight=args.halt_loss_weight,
+        )
+        device = resolve_device(args.device)
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        if world > 1:
+            torch.distributed.barrier()
+        start = time.monotonic()
+        report = train_sft(model, stream, sft_cfg)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+            summary["peak_cuda_bytes"] = torch.cuda.max_memory_allocated(device)
+        if world > 1:
+            if device.type == "cuda":
+                peak = torch.tensor(summary["peak_cuda_bytes"], dtype=torch.long, device=device)
+                torch.distributed.all_reduce(peak, op=torch.distributed.ReduceOp.MAX)
+                summary["peak_cuda_bytes"] = int(peak)
+            torch.distributed.barrier()
+            rank = torch.distributed.get_rank()
+            torch.distributed.destroy_process_group()
+            if rank:
+                return 0
+        elapsed = time.monotonic() - start
+        summary.update(
+            seconds=elapsed,
+            world_size=world,
+            losses=report.loss_history,
+            steps_run=report.steps_run,
+            final_loss=report.final_loss,
+            supervised_tokens=report.supervised_tokens,
+            total_tokens=report.total_tokens,
+            supervised_token_ratio=report.supervised_token_ratio,
+            final_halt_loss=report.final_halt_loss,
+        )
+        del stream
     else:
         if args.span_top_k:
             args.contextual_routing = True
@@ -219,13 +297,21 @@ def main(argv: list[str] | None = None) -> int:
         model = AdharaSRG(cfg)
         train_cfg = ExpansionTrainConfig(
             steps=args.steps, batch_size=args.batch_size, seq_len=args.seq_len, grad_accum=args.grad_accum,
-            lr=args.lr, device=args.device, dtype=args.dtype, gradient_checkpointing=args.grad_ckpt,
+            lr=args.lr,
+            min_lr=args.lr * 0.1 if args.min_lr is None else args.min_lr,
+            warmup_steps=20 if args.warmup_steps is None else args.warmup_steps,
+            device=args.device, dtype=args.dtype, gradient_checkpointing=args.grad_ckpt,
             expansion_steps=_parse_int_tuple(args.expansion_steps),
             freeze_oldest_after_pages=args.freeze_after or None,
             randomized_steps=args.randomized_steps, seed=args.seed,
             resume_from=args.resume, checkpoint_path=args.training_state,
             checkpoint_every=args.save_every, stop_after=args.stop_after,
             tokenizer_digest=hashlib.sha256(json.dumps(tokenizer.to_dict(), sort_keys=True).encode()).hexdigest(),
+            lr_schedule=args.lr_schedule,
+            decay_steps=args.decay_steps,
+            parallelism=args.parallelism,
+            resume_weights_only=args.resume_weights_only,
+            halt_loss_weight=args.halt_loss_weight,
         )
         device = resolve_device(args.device)
         if device.type == "cuda":
@@ -255,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
                        expansion_events=report.expansion_events)
         del stream
 
-    if args.stage != "pretrain":
+    if args.stage in ("all", "meta"):
         if args.align_writer and not cfg.span_top_k:
             parser.error("--align-writer needs paged span routing")
         samples = _episodes(args, tokenizer, min(args.meta_seq_len, cfg.max_seq_len))

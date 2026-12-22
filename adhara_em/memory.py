@@ -1,0 +1,193 @@
+"""Cross-layer shared paged memory bank and user-only write head for Adhara-EM."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .config import EMConfig
+
+
+class SharedPagedMemoryBank(nn.Module):
+    """Zero-initialized global memory pool shared across selected decoder tap layers."""
+
+    def __init__(self, cfg: EMConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.d_model = cfg.hidden_size
+        self.n_slots = cfg.memory_slots
+        self.n_writable = cfg.writable_slots
+        self.top_k = cfg.memory_top_k
+        self.key_dim = cfg.memory_key_dim
+        self.value_rank = cfg.memory_value_rank
+
+        self.q_proj = nn.Linear(self.d_model, self.key_dim, bias=False)
+        nn.init.normal_(self.q_proj.weight, std=0.02)
+        self.keys = nn.Parameter(F.normalize(torch.randn(self.n_slots, self.key_dim), dim=-1))
+        self.values_down = nn.Parameter(torch.zeros(self.n_slots, self.value_rank))
+        self.value_up = nn.Linear(self.value_rank, self.d_model, bias=False)
+        nn.init.normal_(self.value_up.weight, std=0.02)
+        # Strictly zero-initialized so step-0 grafted output equals the untouched base model.
+        self.layer_scales = nn.Parameter(torch.zeros(len(cfg.tap_layers), dtype=torch.float32))
+
+        writable = torch.zeros(self.n_slots, dtype=torch.bool)
+        writable[: self.n_writable] = True
+        active = writable.clone()
+        occupied = torch.zeros(self.n_slots, dtype=torch.bool)
+        self.register_buffer("writable_mask", writable)
+        self.register_buffer("active_mask", active)
+        self.register_buffer("slot_occupied", occupied)
+
+    def read(self, h: torch.Tensor, tap_idx: int) -> torch.Tensor:
+        scale = self.layer_scales[tap_idx]
+        if not self.training and float(scale.detach().abs().item()) == 0.0:
+            return torch.zeros_like(h)
+        orig_shape = h.shape
+        flat = h.reshape(-1, self.d_model)
+        q = F.normalize(self.q_proj(flat.to(self.q_proj.weight.dtype)).float(), dim=-1, eps=1e-6)
+        k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
+        scores = q @ k_norm.T
+        bonus = self.writable_mask.float() * 0.18
+        scores = (scores + bonus).masked_fill(~self.active_mask, -1e9)
+        k_eff = min(self.top_k, max(1, int(self.active_mask.sum().item())))
+        top_scores, top_idx = torch.topk(scores, k=k_eff, dim=-1)
+        weights = F.softmax(top_scores * 16.0, dim=-1)
+        vals = self.values_down.float().index_select(0, top_idx.reshape(-1)).view(-1, k_eff, self.value_rank)
+        pooled = (weights.unsqueeze(-1) * vals).sum(dim=1)
+        delta = self.value_up(pooled.to(self.value_up.weight.dtype)).float() * scale.float()
+        return delta.to(dtype=h.dtype).view(orig_shape)
+
+    @torch.no_grad()
+    def commit_candidate(self, candidate: dict[int, tuple[torch.Tensor, torch.Tensor]]) -> int:
+        written = 0
+        for slot_id, (key, val) in candidate.items():
+            sid = int(slot_id)
+            if not (0 <= sid < self.n_writable):
+                continue
+            self.keys[sid].copy_(F.normalize(key.float(), dim=-1, eps=1e-6).to(self.keys.dtype))
+            self.values_down[sid].copy_(val.to(device=self.values_down.device, dtype=self.values_down.dtype))
+            self.active_mask[sid] = True
+            self.slot_occupied[sid] = True
+            written += 1
+        return written
+
+    @torch.no_grad()
+    def clear_writable_slots(self) -> None:
+        self.values_down[: self.n_writable].zero_()
+        self.slot_occupied[: self.n_writable] = False
+
+    @torch.no_grad()
+    def consolidate_to_locked(self) -> int:
+        """Promote occupied writable slots into free locked slots and clear transient slots."""
+        occ_ids = torch.nonzero(self.slot_occupied[: self.n_writable], as_tuple=False).squeeze(-1).tolist()
+        if not occ_ids:
+            return 0
+        free_locked = torch.nonzero((~self.writable_mask) & (~self.slot_occupied), as_tuple=False).squeeze(-1).tolist()
+        moved = 0
+        for src_id, dst_id in zip(occ_ids, free_locked):
+            self.keys[dst_id].copy_(self.keys[src_id])
+            self.values_down[dst_id].copy_(self.values_down[src_id])
+            self.active_mask[dst_id] = True
+            self.slot_occupied[dst_id] = True
+            self.values_down[src_id].zero_()
+            self.slot_occupied[src_id] = False
+            moved += 1
+        return moved
+
+
+class EMOnlineWriteHead(nn.Module):
+    """End-conditioned multi-slot write head with explicit background sink slot (m=0)."""
+
+    def __init__(self, cfg: EMConfig) -> None:
+        super().__init__()
+        self.d_model = cfg.hidden_size
+        self.n_slots = cfg.write_slots
+        self.slot_dim = cfg.write_slot_dim
+        self.key_dim = cfg.memory_key_dim
+        self.value_rank = cfg.memory_value_rank
+
+        self.in_norm = nn.LayerNorm(self.d_model)
+        self.token_key = nn.Linear(self.d_model, self.slot_dim, bias=False)
+        self.end_cond = nn.Linear(self.d_model, self.slot_dim, bias=True)
+        self.slot_base = nn.Parameter(torch.randn(self.n_slots + 1, self.slot_dim) * 0.1)
+        self.slot_mod = nn.Parameter(torch.randn(self.n_slots + 1, self.slot_dim) * 0.1)
+
+        bottleneck = max(32, min(256, self.d_model // 4))
+        self.trunk = nn.Sequential(nn.Linear(self.d_model * 2 + 1, bottleneck), nn.SiLU())
+        self.key_proj = nn.Linear(bottleneck, self.key_dim, bias=False)
+        self.val_proj = nn.Linear(bottleneck, self.value_rank, bias=False)
+        self.beta_proj = nn.Linear(bottleneck, 1, bias=True)
+        nn.init.constant_(self.beta_proj.bias, -1.0)
+
+    def propose(self, h_seq: torch.Tensor, token_mask: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        bsz, seq_len, _ = h_seq.shape
+        h_n = self.in_norm(h_seq.to(self.in_norm.weight.dtype))
+        valid = (
+            torch.ones((bsz, seq_len), device=h_seq.device, dtype=torch.bool)
+            if token_mask is None
+            else token_mask.to(device=h_seq.device, dtype=torch.bool)
+        )
+        lengths = valid.long().sum(dim=1).clamp(min=1) - 1
+        end_idx = lengths.view(bsz, 1, 1).expand(bsz, 1, self.d_model)
+        h_end = torch.gather(h_n, dim=1, index=end_idx).squeeze(1)
+
+        a_t = self.token_key(h_n)
+        c_end = torch.tanh(self.end_cond(h_end))
+        q_m = self.slot_base.unsqueeze(0) + self.slot_mod.unsqueeze(0) * c_end.unsqueeze(1)
+        logits = torch.einsum("bmd,btd->bmt", q_m, a_t) / math.sqrt(float(self.slot_dim))
+        attn = F.softmax(logits, dim=1) * valid.unsqueeze(1).to(logits.dtype)
+
+        attn_fg = attn[:, 1:, :]
+        mass = attn_fg.sum(dim=-1)
+        valid_len = valid.float().sum(dim=-1, keepdim=True).clamp(min=1.0)
+        mass_ratio = (mass / valid_len).unsqueeze(-1)
+        slot_x = torch.einsum("bmt,btd->bmd", attn_fg, h_n) / (mass.unsqueeze(-1) + 1e-6)
+        h_end_exp = h_end.unsqueeze(1).expand(bsz, self.n_slots, self.d_model)
+        feats = self.trunk(torch.cat([slot_x, h_end_exp, mass_ratio.to(slot_x.dtype)], dim=-1))
+
+        slot_keys = F.normalize(self.key_proj(feats).float(), dim=-1, eps=1e-6)
+        slot_values = self.val_proj(feats).float()
+        slot_betas = torch.sigmoid(self.beta_proj(feats).squeeze(-1).float()) * torch.clamp(mass.float(), max=1.0)
+        bg_mass = attn[:, 0, :].sum(dim=-1).float() / valid_len.squeeze(-1)
+        return {
+            "slot_keys": slot_keys,
+            "slot_values": slot_values,
+            "slot_betas": slot_betas,
+            "background_mass": bg_mass,
+        }
+
+    @torch.no_grad()
+    def build_candidate(
+        self,
+        proposals: dict[str, torch.Tensor],
+        bank: SharedPagedMemoryBank,
+        *,
+        threshold: float,
+    ) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
+        keys = proposals["slot_keys"][0]
+        vals = proposals["slot_values"][0]
+        betas = proposals["slot_betas"][0]
+        occ_mask = bank.slot_occupied[: bank.n_writable].clone()
+        w_keys = F.normalize(bank.keys[: bank.n_writable].float(), dim=-1, eps=1e-6)
+        candidate: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        for m in range(keys.shape[0]):
+            if float(betas[m].item()) < threshold:
+                continue
+            k_m = keys[m].to(w_keys.device)
+            chosen: int | None = None
+            if bool(occ_mask.any().item()):
+                cos = (w_keys @ k_m).masked_fill(~occ_mask, -2.0)
+                best_idx = int(cos.argmax().item())
+                if float(cos[best_idx].item()) > 0.94:
+                    chosen = best_idx
+            if chosen is None:
+                free = torch.nonzero(~occ_mask, as_tuple=False).squeeze(-1)
+                chosen = int(free[0].item()) if free.numel() > 0 else int((w_keys @ k_m).argmin().item())
+            occ_mask[chosen] = True
+            w_keys[chosen].copy_(k_m)
+            candidate[chosen] = (keys[m].detach().clone(), vals[m].detach().clone())
+        return candidate

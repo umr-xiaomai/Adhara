@@ -796,6 +796,7 @@ class PagedUnitPool(nn.Module):
         fixed_top_idx: torch.Tensor | None = None,
         fixed_members: torch.Tensor | None = None,
         member_trace: list | None = None,
+        key_cache: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Execute one routing step across the unified paged unit pool."""
         bsz, seq_len, _ = x_norm.shape
@@ -803,6 +804,8 @@ class PagedUnitPool(nn.Module):
         dtype = x_norm.dtype
 
         all_keys, all_bias, all_active, all_pairs, all_writable = self._collect_routing_tensors()
+        if key_cache is not None and not key_cache:
+            key_cache.append(all_keys.detach())
         total_slots = all_keys.shape[0]
         if unit_damping.shape[-1] < total_slots:
             unit_damping = F.pad(unit_damping, (0, total_slots - unit_damping.shape[-1]), value=0.0)
