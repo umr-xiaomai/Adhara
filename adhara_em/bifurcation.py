@@ -52,6 +52,22 @@ class _ResidualBranch(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+def _execution_device(module: nn.Module, ref_param: nn.Parameter | None, fallback: torch.device) -> torch.device:
+    for child in module.modules():
+        hook = getattr(child, "_hf_hook", None)
+        for device_hook in getattr(hook, "hooks", (hook,)):
+            device = getattr(device_hook, "execution_device", None)
+            if device is not None:
+                device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+                if device.type != "meta":
+                    return device
+    if ref_param is None:
+        return fallback
+    if ref_param.device.type == "meta":
+        raise ValueError("cannot place a bifurcation branch on an unresolved meta device")
+    return ref_param.device
+
+
 class ResidualBifurcationAdapter(nn.Module):
     """Wrap one frozen MoE expert or MLP block with zero-init local residual children."""
 
@@ -73,8 +89,10 @@ class ResidualBifurcationAdapter(nn.Module):
         if self.num_children >= self.max_children:
             raise ValueError("max_children capacity reached on this expert")
         ref_param = next((p for p in self.base_expert.parameters() if p.is_floating_point()), None)
-        dev = ref_param.device if ref_param is not None else direction.device
-        dtype = ref_param.dtype if ref_param is not None else torch.float32
+        dev = _execution_device(self.base_expert, ref_param, direction.device)
+        dtype = torch.float32
+        if ref_param is not None and ref_param.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            dtype = ref_param.dtype
         d_norm = F.normalize(direction.reshape(1, self.hidden_size).float(), dim=-1, eps=1e-6).to(dev)
         t_val = torch.tensor([float(threshold)], device=dev, dtype=torch.float32)
         self.directions = torch.cat([self.directions.to(dev), d_norm], dim=0)
@@ -103,8 +121,7 @@ class ResidualBifurcationAdapter(nn.Module):
                 continue
             idx = torch.nonzero(mask, as_tuple=False).squeeze(-1)
             sub_x = flat_x.index_select(0, idx)
-            b_dtype = branch.gate_proj.weight.dtype
-            sub_delta = branch(sub_x.to(b_dtype)).to(delta_flat.dtype)
+            sub_delta = branch(sub_x.to(branch.gate_proj.weight)).to(delta_flat)
             delta_flat = delta_flat.index_add(0, idx, sub_delta)
         combined = base_out + delta_flat.view_as(base_out)
         return (combined, *raw_out[1:]) if is_tuple else combined

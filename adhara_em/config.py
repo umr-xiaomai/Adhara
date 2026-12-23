@@ -21,9 +21,9 @@ class EMConfig:
     writable_slots: int = 128
     memory_top_k: int = 4
     memory_key_dim: int = 256
-    memory_value_rank: int = 64
+    memory_value_rank: int = 256
     write_slots: int = 4
-    write_slot_dim: int = 64
+    write_slot_dim: int = 128
     write_gate_threshold: float = 0.5
     bifurcation_rank: int = 64
     max_bifurcation_children: int = 128
@@ -59,9 +59,9 @@ class EMConfig:
                 writable_slots=128,
                 memory_top_k=4,
                 memory_key_dim=256,
-                memory_value_rank=64,
+                memory_value_rank=256,
                 write_slots=4,
-                write_slot_dim=64,
+                write_slot_dim=128,
                 bifurcation_rank=64,
                 max_bifurcation_children=128,
                 load_in_4bit=True,
@@ -76,9 +76,9 @@ class EMConfig:
                 writable_slots=128,
                 memory_top_k=4,
                 memory_key_dim=256,
-                memory_value_rank=64,
+                memory_value_rank=256,
                 write_slots=4,
-                write_slot_dim=64,
+                write_slot_dim=128,
                 bifurcation_rank=64,
                 max_bifurcation_children=128,
                 load_in_4bit=True,

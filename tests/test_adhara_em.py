@@ -177,7 +177,108 @@ def test_em_differentiable_write_head_receives_grads_and_learns():
 
     assert pos_losses[-1] < pos_losses[0]
     assert neg_betas[-1] < neg_betas[0]
+    # Static background storage slots must never receive grads when training via slot_overrides.
+    assert graft.memory.values_down.grad is None
+    assert graft.memory.keys.grad is None
+    assert graft.memory.null_logit.grad is not None
+    assert graft.write_head.val_skip.weight.grad is not None
     graft.remove_hooks()
+
+
+def test_em_strict_occupied_mask_train_eval_parity_and_qwen4_hooks():
+    torch.manual_seed(41)
+    base = _TinyMoELM()
+    cfg = EMConfig.from_preset("tiny_test")
+    graft = AdharaEMGraft(base, cfg)
+    graft.memory.eval()
+    graft.write_head.eval()
+
+    # Poison all unoccupied slots with huge garbage; reading with only slot 0 occupied must ignore slots 1..15.
+    with torch.no_grad():
+        graft.memory.keys[1:].normal_(std=1.0)
+        graft.memory.values_down[1:].fill_(99.0)
+        graft.memory.slot_occupied[:] = False
+        k0 = F.normalize(torch.randn(1, 1, cfg.memory_key_dim), dim=-1)
+        v0 = torch.randn(1, 1, cfg.memory_value_rank) * 0.5
+        b0 = torch.ones(1, 1)
+        graft.memory.commit_candidate({0: (k0[0, 0], v0[0, 0])})
+
+    h = torch.randn(1, 5, cfg.hidden_size)
+    out_eval = graft.memory.read(h, 0)
+    out_train = graft.memory.read(h, 0, slot_overrides=(k0, v0, b0))
+    assert torch.allclose(out_eval, out_train, atol=1e-5)
+
+    # Zeroing unoccupied garbage produces exact bit-identical eval output (zero unoccupied leakage).
+    with torch.no_grad():
+        graft.memory.values_down[1:].zero_()
+    out_clean = graft.memory.read(h, 0)
+    assert torch.equal(out_eval, out_clean)
+
+    # Null sink suppresses orthogonal unrelated queries even when only 1 slot is occupied.
+    with torch.no_grad():
+        graft.memory.null_logit.fill_(4.0)
+        k_unit = torch.zeros(1, 1, cfg.memory_key_dim)
+        k_unit[0, 0, 0] = 1.0
+        graft.memory.commit_candidate({0: (k_unit[0, 0], torch.ones(cfg.memory_value_rank))})
+        q_orth = torch.zeros(1, 1, cfg.hidden_size)
+        graft.memory.q_proj.weight.zero_()
+        graft.memory.q_proj.weight[1, 0] = 1.0
+        q_orth[0, 0, 0] = 1.0
+        out_orth = graft.memory.read(q_orth, 0)
+        graft.memory.q_proj.weight.zero_()
+        graft.memory.q_proj.weight[0, 0] = 1.0
+        out_match = graft.memory.read(q_orth, 0)
+    assert float(out_orth.abs().max().item()) < 0.1 * float(out_match.abs().max().item())
+    graft.remove_hooks()
+
+    # Synthetic Qwen4 4-stream (4*hidden output, hidden .mlp input/output) + lm_head capture + bifurcation hook preservation
+    class _Qwen4Layer(nn.Module):
+        def __init__(self, hidden: int) -> None:
+            super().__init__()
+            self.pre = nn.Linear(hidden * 4, hidden, bias=False)
+            self.mlp = _TinyFusedMLP(hidden)
+            self.post = nn.Linear(hidden, hidden * 4, bias=False)
+
+        def forward(self, x4: torch.Tensor) -> torch.Tensor:
+            h_in = self.pre(x4)
+            mlp_out, _ = self.mlp(h_in)
+            return x4 + self.post(mlp_out)
+
+    class _Qwen4Inner(nn.Module):
+        def __init__(self, vocab: int, hidden: int) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(vocab, hidden * 4)
+            self.layers = nn.ModuleList([_Qwen4Layer(hidden) for _ in range(4)])
+            self.collapse = nn.Linear(hidden * 4, hidden, bias=False)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            x4 = self.emb(ids)
+            for layer in self.layers:
+                x4 = layer(x4)
+            return self.collapse(x4)
+
+    class _Qwen4Config:
+        model_type = "qwen4_moe"
+
+    class _Qwen4LM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = _Qwen4Config()
+            self.model = _Qwen4Inner(64, 32)
+            self.lm_head = nn.Linear(32, 64, bias=False)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(self.model(ids))
+
+    q4 = _Qwen4LM()
+    q4_graft = AdharaEMGraft(q4, EMConfig.from_preset("tiny_test", write_gate_threshold=0.0))
+    ids = torch.randint(0, 64, (1, 6))
+    assert q4_graft.verify_zero_step_identity(ids) == 0.0
+    obs = q4_graft.observe_user_turn(ids, allow_write=True, commit=True)
+    assert obs["committed"] > 0
+    q4_graft.attach_bifurcation("model.layers.3.mlp", torch.randn(32), threshold=0.0)
+    assert q4_graft(ids).shape == (1, 6, 64)
+    q4_graft.remove_hooks()
 
 
 def test_em_conflict_calibration_and_causal_audits():

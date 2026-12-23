@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,59 @@ def find_decoder_layers(base_model: nn.Module) -> nn.ModuleList:
     raise ValueError("could not locate decoder layer ModuleList on base_model")
 
 
+def _qwen4_fp8_device_map(
+    loader: Any,
+    model_config: Any,
+    tap_layers: tuple[int, ...],
+    max_gpu_gb: int,
+    max_cpu_gb: int,
+) -> dict[str, int | str] | None:
+    """Keep the CPU-capable n-gram lookup resident on the host."""
+    from transformers.integrations.accelerate import compute_module_sizes
+    from transformers.quantizers.auto import AutoHfQuantizer
+
+    with torch.device("meta"):
+        model = loader.from_config(deepcopy(model_config), trust_remote_code=False, dtype=torch.bfloat16)
+        quantizer = AutoHfQuantizer.from_config(model.config.quantization_config, pre_quantized=True)
+        quantizer.preprocess_model(model=model, dtype=torch.bfloat16, device_map="auto", checkpoint_files=None)
+    sizes, _ = compute_module_sizes(model, hf_quantizer=quantizer, only_modules=False)
+    ngram_tables = tuple(name for name, _ in model.named_modules() if name.endswith(".ngram_embedding"))
+    if not ngram_tables:
+        return None
+
+    placement: dict[str, int | str] = {}
+
+    def place(module: nn.Module, name: str) -> None:
+        if name in ngram_tables:
+            # Native Qwen4 moves lookup indices and selected rows; omitting the table
+            # keeps it on CPU without an Accelerate hook staging the entire table.
+            return
+        if name and not any(table.startswith(name + ".") for table in ngram_tables):
+            placement[name] = "cpu" if name.endswith(".visual") else 0
+            return
+        for tensor, _ in (*module.named_parameters(recurse=False), *module.named_buffers(recurse=False)):
+            placement[f"{name}.{tensor}" if name else tensor] = 0
+        for child, child_module in module.named_children():
+            place(child_module, f"{name}.{child}" if name else child)
+
+    place(model, "")
+    gib = 1024**3
+    gpu_budget = (max_gpu_gb - 2) * gib
+    gpu_bytes = sum(sizes[name] for name, device in placement.items() if device == 0)
+    layers = find_decoder_layers(model)
+    module_names = {id(module): name for name, module in model.named_modules()}
+    offload_order = [module_names[id(layer)] for idx, layer in enumerate(layers) if idx not in tap_layers]
+    for name in reversed(offload_order):
+        if gpu_bytes <= gpu_budget:
+            break
+        if placement.get(name) == 0:
+            placement[name] = "cpu"
+            gpu_bytes -= sizes[name]
+    if gpu_bytes > gpu_budget or sizes[""] - gpu_bytes > max_cpu_gb * gib:
+        raise ValueError("Qwen4 FP8 does not fit the given memory limits with its memory taps on GPU")
+    return placement
+
+
 def load_hf_base(
     cfg: EMConfig,
     *,
@@ -45,7 +100,7 @@ def load_hf_base(
 ) -> tuple[nn.Module, Any]:
     """Lazily import transformers and load a frozen HuggingFace MoE base model."""
     import transformers
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     kwargs: dict[str, Any] = {"device_map": device_map, "trust_remote_code": True}
     if cfg.load_in_4bit:
@@ -67,14 +122,21 @@ def load_hf_base(
                 "visual",
             ],
         )
-        if device_map == "auto" and torch.cuda.is_available():
-            kwargs["max_memory"] = {0: f"{int(max_gpu_gb)}GiB", "cpu": f"{int(max_cpu_gb)}GiB"}
     else:
         kwargs["torch_dtype"] = torch.bfloat16
+    if device_map == "auto" and torch.cuda.is_available():
+        kwargs["max_memory"] = {0: f"{int(max_gpu_gb)}GiB", "cpu": f"{int(max_cpu_gb)}GiB"}
+
+    qwen4_fp8_config = None
+    if not cfg.load_in_4bit and device_map == "auto" and torch.cuda.is_available():
+        model_config = AutoConfig.from_pretrained(cfg.base_model_id, trust_remote_code=True)
+        quantization = getattr(model_config, "quantization_config", {})
+        if model_config.model_type == "qwen4_moe" and quantization.get("quant_method") == "fp8":
+            qwen4_fp8_config = model_config
 
     tokenizer = AutoTokenizer.from_pretrained(cfg.base_model_id, trust_remote_code=True)
     model = None
-    last_exc: Exception | None = None
+    last_error: str | None = None
     loaders = [AutoModelForCausalLM]
     for cls_name in ("AutoModelForImageTextToText", "AutoModel"):
         cls = getattr(transformers, cls_name, None)
@@ -82,13 +144,21 @@ def load_hf_base(
             loaders.append(cls)
     for loader in loaders:
         try:
-            model = loader.from_pretrained(cfg.base_model_id, **kwargs)
+            loader_kwargs = dict(kwargs)
+            if qwen4_fp8_config is not None:
+                loader_kwargs["use_kernels"] = False
+                placement = _qwen4_fp8_device_map(loader, qwen4_fp8_config, cfg.tap_layers, max_gpu_gb, max_cpu_gb)
+                if placement is not None:
+                    loader_kwargs["device_map"] = placement
+            model = loader.from_pretrained(cfg.base_model_id, **loader_kwargs)
             break
         except ValueError as exc:
-            last_exc = exc
+            if qwen4_fp8_config is not None:
+                raise
+            last_error = str(exc)
             continue
     if model is None:
-        raise RuntimeError(f"failed to load {cfg.base_model_id!r}: {last_exc}")
+        raise RuntimeError(f"failed to load {cfg.base_model_id!r}: {last_error}")
 
     text_cfg = getattr(model.config, "text_config", model.config)
     hidden = getattr(text_cfg, "hidden_size", None)
@@ -106,6 +176,8 @@ def load_hf_base(
     for p in model.parameters():
         p.requires_grad_(False)
     model.eval()
+    if qwen4_fp8_config is not None:
+        torch.cuda.empty_cache()
     return model, tokenizer
 
 
@@ -150,6 +222,7 @@ class AdharaEMGraft(nn.Module):
         self.write_head = EMOnlineWriteHead(cfg)
         self.bifurcations: dict[str, ResidualBifurcationAdapter] = {}
         self._handles: list[Any] = []
+        self._mlp_hooks: dict[nn.Module, tuple[Any, Callable[..., Any]]] = {}
         self._enabled = True
         self._capture_hidden: torch.Tensor | None = None
         self._should_capture = False
@@ -159,33 +232,72 @@ class AdharaEMGraft(nn.Module):
         if max(cfg.tap_layers) >= len(layers):
             raise ValueError(f"tap_layers {cfg.tap_layers} exceed base_model layer count {len(layers)}")
 
+        model_config = getattr(base_model, "config", None)
+        text_config = getattr(model_config, "text_config", model_config)
+        is_qwen4 = (
+            getattr(model_config, "model_type", None) == "qwen4_moe"
+            or getattr(text_config, "model_type", None) == "qwen4_moe_text"
+        )
         last_tap = max(cfg.tap_layers)
         for tap_idx, layer_idx in enumerate(cfg.tap_layers):
             is_last = layer_idx == last_tap
 
-            def _hook(_mod: nn.Module, _inp: Any, out: Any, _t: int = tap_idx, _cap: bool = is_last) -> Any:
+            def _hook(_mod: nn.Module, args: tuple[Any, ...], out: Any, _t: int = tap_idx, _cap: bool = is_last) -> Any:
                 if not self._enabled and not self._should_capture:
                     return out
-                if isinstance(out, tuple):
-                    h = out[0]
-                    if self._should_capture and _cap:
-                        self._capture_hidden = h.detach()
-                    if not self._enabled:
-                        return out
-                    delta = self.memory.read(h, _t, slot_overrides=self._active_overrides)
-                    return (h + delta, *out[1:])
+                is_tuple = isinstance(out, tuple)
+                hidden = out[0] if is_tuple else out
+                query = args[0] if is_qwen4 else hidden
                 if self._should_capture and _cap:
-                    self._capture_hidden = out.detach()
+                    self._capture_hidden = query.detach()
                 if not self._enabled:
                     return out
-                return out + self.memory.read(out, _t, slot_overrides=self._active_overrides)
+                delta = self.memory.read(query, _t, slot_overrides=self._active_overrides)
+                result = hidden + delta
+                return (result, *out[1:]) if is_tuple else result
 
-            self._handles.append(layers[layer_idx].register_forward_hook(_hook))
+            layer = layers[layer_idx]
+            if is_qwen4:
+                self._mlp_hooks[layer.mlp] = (layer.mlp.register_forward_hook(_hook), _hook)
+            else:
+                self._handles.append(layer.register_forward_hook(_hook))
+
+        lm_head = getattr(base_model, "lm_head", None)
+        if is_qwen4 and isinstance(lm_head, nn.Module):
+            def _capture_lm_input(_module: nn.Module, args: tuple[Any, ...]) -> None:
+                if (
+                    self._should_capture
+                    and self._capture_hidden is not None
+                    and args
+                    and isinstance(args[0], torch.Tensor)
+                    and args[0].shape == self._capture_hidden.shape
+                    and args[0].shape[-1] == self.config.hidden_size
+                ):
+                    self._capture_hidden = args[0].detach()
+
+            self._handles.append(lm_head.register_forward_pre_hook(_capture_lm_input))
 
     def remove_hooks(self) -> None:
-        for h in self._handles:
-            h.remove()
+        for handle in self._handles:
+            handle.remove()
+        for handle, _ in self._mlp_hooks.values():
+            handle.remove()
         self._handles.clear()
+        self._mlp_hooks.clear()
+
+    def _replace_expert(
+        self,
+        parent: nn.Module,
+        attr: str,
+        target: nn.Module,
+        adapter: ResidualBifurcationAdapter,
+    ) -> None:
+        _set_child(parent, attr, adapter)
+        hook = self._mlp_hooks.pop(target, None)
+        if hook is not None:
+            handle, callback = hook
+            handle.remove()
+            self._mlp_hooks[adapter] = (adapter.register_forward_hook(callback), callback)
 
     def enable_training_checkpointing(self) -> None:
         """Enable gradient checkpointing and input grads on frozen HF bases to fit 48GB VRAM."""
@@ -221,7 +333,7 @@ class AdharaEMGraft(nn.Module):
                     self.config.hidden_size,
                     max_children=self.config.max_bifurcation_children,
                 )
-                _set_child(parent, attr, adapter)
+                self._replace_expert(parent, attr, target, adapter)
             self.bifurcations[module_path] = adapter
         adapter.add_child(direction, threshold, self.config.bifurcation_rank if rank is None else int(rank))
         return adapter
@@ -357,7 +469,7 @@ class AdharaEMGraft(nn.Module):
                         int(sd["hidden_size"]),
                         max_children=int(sd["max_children"]),
                     )
-                    _set_child(parent, attr, adapter)
+                    self._replace_expert(parent, attr, target, adapter)
                 else:
                     adapter = target
                 self.bifurcations[path] = adapter

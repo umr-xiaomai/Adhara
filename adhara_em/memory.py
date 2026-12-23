@@ -10,6 +10,8 @@ import torch.nn.functional as F
 
 from .config import EMConfig
 
+_MEMORY_LOGIT_SCALE = 12.0
+
 
 class SharedPagedMemoryBank(nn.Module):
     """Zero-output-at-init global memory pool shared across selected decoder tap layers."""
@@ -33,6 +35,8 @@ class SharedPagedMemoryBank(nn.Module):
         self.value_up = nn.Linear(self.value_rank, self.d_model, bias=False)
         nn.init.normal_(self.value_up.weight, std=0.02)
         self.layer_scales = nn.Parameter(torch.full((len(cfg.tap_layers),), 0.1, dtype=torch.float32))
+        # Learnable null-sink logit prevents unrelated queries from forcing weight=1.0 onto the sole occupied slot.
+        self.null_logit = nn.Parameter(torch.tensor(2.0, dtype=torch.float32))
 
         writable = torch.zeros(self.n_slots, dtype=torch.bool)
         writable[: self.n_writable] = True
@@ -50,46 +54,48 @@ class SharedPagedMemoryBank(nn.Module):
         slot_overrides: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         scale = self.layer_scales[tap_idx]
-        if (
-            not self.training
-            and slot_overrides is None
-            and (float(scale.detach().abs().item()) == 0.0 or not bool(self.slot_occupied.any().item()))
-        ):
-            return torch.zeros_like(h)
+        if slot_overrides is None:
+            valid_mask = self.active_mask & self.slot_occupied
+            if float(scale.detach().abs().item()) == 0.0 or not bool(valid_mask.any().item()):
+                return torch.zeros_like(h)
 
+            orig_shape = h.shape
+            flat = h.reshape(-1, self.d_model)
+            q_flat = F.normalize(self.q_proj(flat.to(self.q_proj.weight)).float(), dim=-1, eps=1e-6)
+            k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
+            scores = (q_flat @ k_norm.T).masked_fill(~valid_mask, -1e9)
+            k_eff = min(self.top_k, int(valid_mask.sum().item()))
+            top_scores, top_idx = torch.topk(scores, k=k_eff, dim=-1)
+            scaled = top_scores * _MEMORY_LOGIT_SCALE
+            null_col = self.null_logit.float().expand(scaled.shape[0], 1)
+            weights = F.softmax(torch.cat([scaled, null_col], dim=-1), dim=-1)[:, :-1]
+            vals = self.values_down.float().index_select(0, top_idx.reshape(-1)).view(-1, k_eff, self.value_rank)
+            pooled = (weights.unsqueeze(-1) * vals).sum(dim=1)
+            delta = self.value_up(pooled.to(self.value_up.weight)).float() * scale.float()
+            return delta.view(orig_shape).to(h)
+
+        # Differentiable training path: read exclusively from slot_overrides with exact inference parity.
+        ov_keys, ov_vals, ov_betas = slot_overrides
         orig_shape = h.shape
         bsz = h.shape[0]
         flat = h.reshape(-1, self.d_model)
-        q_flat = F.normalize(self.q_proj(flat.to(self.q_proj.weight.dtype)).float(), dim=-1, eps=1e-6)
-        k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
-        scores = q_flat @ k_norm.T
-        bonus = self.writable_mask.float() * 0.18
-        scores = (scores + bonus).masked_fill(~self.active_mask, -1e9)
-        k_eff = min(self.top_k, max(1, int(self.active_mask.sum().item())))
-        top_scores, top_idx = torch.topk(scores, k=k_eff, dim=-1)
-        weights = F.softmax(top_scores * 16.0, dim=-1)
-        vals = self.values_down.float().index_select(0, top_idx.reshape(-1)).view(-1, k_eff, self.value_rank)
-        pooled = (weights.unsqueeze(-1) * vals).sum(dim=1)
-        delta = self.value_up(pooled.to(self.value_up.weight.dtype)).float() * scale.float()
-        delta = delta.view(orig_shape)
-
-        if slot_overrides is not None:
-            ov_keys, ov_vals, ov_betas = slot_overrides
-            q_b = q_flat.view(bsz, -1, self.key_dim)
-            ok = F.normalize(ov_keys.to(device=h.device, dtype=torch.float32), dim=-1, eps=1e-6)
-            ov = ov_vals.to(device=h.device, dtype=torch.float32)
-            ob = ov_betas.to(device=h.device, dtype=torch.float32)
-            if ok.shape[0] == 1 and bsz > 1:
-                ok = ok.expand(bsz, -1, -1)
-                ov = ov.expand(bsz, -1, -1)
-                ob = ob.expand(bsz, -1)
-            ov_sim = torch.einsum("btk,bmk->btm", q_b, ok)
-            ov_w = F.softmax(ov_sim * 16.0, dim=-1) * ob.unsqueeze(1)
-            ov_pooled = torch.einsum("btm,bmr->btr", ov_w, ov)
-            ov_delta = self.value_up(ov_pooled.to(self.value_up.weight.dtype)).float() * scale.float()
-            delta = delta + ov_delta.view(orig_shape)
-
-        return delta.to(dtype=h.dtype)
+        q_flat = F.normalize(self.q_proj(flat.to(self.q_proj.weight)).float(), dim=-1, eps=1e-6)
+        q_b = q_flat.view(bsz, -1, self.key_dim)
+        ok = F.normalize(ov_keys.to(q_flat), dim=-1, eps=1e-6)
+        ov = ov_vals.to(q_flat)
+        ob = ov_betas.to(q_flat).clamp(min=1e-4, max=1.0)
+        if ok.shape[0] == 1 and bsz > 1:
+            ok = ok.expand(bsz, -1, -1)
+            ov = ov.expand(bsz, -1, -1)
+            ob = ob.expand(bsz, -1)
+        # Adding log(beta) smoothly removes low-gate slots from the softmax denominator, matching thresholded commit.
+        ov_logits = torch.einsum("btk,bmk->btm", q_b, ok) * _MEMORY_LOGIT_SCALE + torch.log(ob).unsqueeze(1)
+        null_col = self.null_logit.float().expand(bsz, q_b.shape[1], 1)
+        ov_w = F.softmax(torch.cat([ov_logits, null_col], dim=-1), dim=-1)[..., :-1]
+        eff_vals = ov * ob.unsqueeze(-1)
+        ov_pooled = torch.einsum("btm,bmr->btr", ov_w, eff_vals)
+        ov_delta = self.value_up(ov_pooled.to(self.value_up.weight)).float() * scale.float()
+        return ov_delta.view(orig_shape).to(h)
 
     @torch.no_grad()
     def commit_candidate(self, candidate: dict[int, tuple[torch.Tensor, torch.Tensor]]) -> int:
@@ -146,20 +152,23 @@ class EMOnlineWriteHead(nn.Module):
         self.slot_base = nn.Parameter(torch.randn(self.n_slots + 1, self.slot_dim) * 0.1)
         self.slot_mod = nn.Parameter(torch.randn(self.n_slots + 1, self.slot_dim) * 0.1)
 
-        bottleneck = max(32, min(256, self.d_model // 4))
+        bottleneck = max(32, min(512, self.d_model // 4))
         self.trunk = nn.Sequential(nn.Linear(self.d_model * 2 + 1, bottleneck), nn.SiLU())
         self.key_proj = nn.Linear(bottleneck, self.key_dim, bias=False)
         self.val_proj = nn.Linear(bottleneck, self.value_rank, bias=False)
+        # Direct linear skip carries fine-grained novel proper-noun identity from token-attended states.
+        self.val_skip = nn.Linear(self.d_model, self.value_rank, bias=False)
+        nn.init.normal_(self.val_skip.weight, std=0.02)
         self.beta_proj = nn.Linear(bottleneck, 1, bias=True)
         nn.init.constant_(self.beta_proj.bias, -1.0)
 
     def propose(self, h_seq: torch.Tensor, token_mask: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         bsz, seq_len, _ = h_seq.shape
-        h_n = self.in_norm(h_seq.to(self.in_norm.weight.dtype))
+        h_n = self.in_norm(h_seq.to(self.in_norm.weight))
         valid = (
-            torch.ones((bsz, seq_len), device=h_seq.device, dtype=torch.bool)
+            torch.ones((bsz, seq_len), device=h_n.device, dtype=torch.bool)
             if token_mask is None
-            else token_mask.to(device=h_seq.device, dtype=torch.bool)
+            else token_mask.to(device=h_n.device, dtype=torch.bool)
         )
         lengths = valid.long().sum(dim=1).clamp(min=1) - 1
         end_idx = lengths.view(bsz, 1, 1).expand(bsz, 1, self.d_model)
@@ -180,7 +189,7 @@ class EMOnlineWriteHead(nn.Module):
         feats = self.trunk(torch.cat([slot_x, h_end_exp, mass_ratio.to(slot_x.dtype)], dim=-1))
 
         slot_keys = F.normalize(self.key_proj(feats).float(), dim=-1, eps=1e-6)
-        slot_values = self.val_proj(feats).float()
+        slot_values = (self.val_proj(feats) + self.val_skip(slot_x)).float()
         slot_betas = torch.sigmoid(self.beta_proj(feats).squeeze(-1).float()) * torch.clamp(mass.float(), max=1.0)
         bg_mass = attn[:, 0, :].sum(dim=-1).float() / valid_len.squeeze(-1)
         return {
@@ -202,6 +211,7 @@ class EMOnlineWriteHead(nn.Module):
         vals = proposals["slot_values"][0]
         betas = proposals["slot_betas"][0]
         occ_mask = bank.slot_occupied[: bank.n_writable].clone()
+        same_turn_mask = torch.zeros_like(occ_mask)
         w_keys = F.normalize(bank.keys[: bank.n_writable].float(), dim=-1, eps=1e-6)
         candidate: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         for m in range(keys.shape[0]):
@@ -210,15 +220,21 @@ class EMOnlineWriteHead(nn.Module):
                 continue
             k_m = keys[m].to(w_keys.device)
             chosen: int | None = None
-            if bool(occ_mask.any().item()):
-                cos = (w_keys @ k_m).masked_fill(~occ_mask, -2.0)
+            prior_occ = occ_mask & (~same_turn_mask)
+            if bool(prior_occ.any().item()):
+                cos = (w_keys @ k_m).masked_fill(~prior_occ, -2.0)
                 best_idx = int(cos.argmax().item())
-                if float(cos[best_idx].item()) > 0.94:
+                if float(cos[best_idx].item()) > 0.92:
                     chosen = best_idx
             if chosen is None:
                 free = torch.nonzero(~occ_mask, as_tuple=False).squeeze(-1)
-                chosen = int(free[0].item()) if free.numel() > 0 else int((w_keys @ k_m).argmin().item())
+                if free.numel() > 0:
+                    chosen = int(free[0].item())
+                else:
+                    avail = ~same_turn_mask
+                    chosen = int((w_keys @ k_m).masked_fill(~avail, 2.0).argmin().item())
             occ_mask[chosen] = True
+            same_turn_mask[chosen] = True
             w_keys[chosen].copy_(k_m)
             # Match differentiable training scaling: value scaled by gate beta.
             candidate[chosen] = (keys[m].detach().clone(), (vals[m] * betas[m]).detach().clone())
