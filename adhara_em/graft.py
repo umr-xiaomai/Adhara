@@ -19,6 +19,7 @@ def find_decoder_layers(base_model: nn.Module) -> nn.ModuleList:
         ("model", "layers"),
         ("model", "language_model", "layers"),
         ("model", "language_model", "model", "layers"),
+        ("language_model", "model", "layers"),
         ("layers",),
         ("transformer", "h"),
     )
@@ -35,8 +36,15 @@ def find_decoder_layers(base_model: nn.Module) -> nn.ModuleList:
     raise ValueError("could not locate decoder layer ModuleList on base_model")
 
 
-def load_hf_base(cfg: EMConfig, *, device_map: str = "auto") -> tuple[nn.Module, Any]:
+def load_hf_base(
+    cfg: EMConfig,
+    *,
+    device_map: str = "auto",
+    max_gpu_gb: int = 36,
+    max_cpu_gb: int = 80,
+) -> tuple[nn.Module, Any]:
     """Lazily import transformers and load a frozen HuggingFace MoE base model."""
+    import transformers
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     kwargs: dict[str, Any] = {"device_map": device_map, "trust_remote_code": True}
@@ -48,11 +56,53 @@ def load_hf_base(cfg: EMConfig, *, device_map: str = "auto") -> tuple[nn.Module,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_compute_dtype=torch.bfloat16,
             bnb_4bit_use_double_quant=True,
+            llm_int8_skip_modules=[
+                "lm_head",
+                "embed_tokens",
+                "gate",
+                "router",
+                "ngram",
+                "engram",
+                "ple",
+                "visual",
+            ],
         )
+        if device_map == "auto" and torch.cuda.is_available():
+            kwargs["max_memory"] = {0: f"{int(max_gpu_gb)}GiB", "cpu": f"{int(max_cpu_gb)}GiB"}
     else:
         kwargs["torch_dtype"] = torch.bfloat16
+
     tokenizer = AutoTokenizer.from_pretrained(cfg.base_model_id, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(cfg.base_model_id, **kwargs)
+    model = None
+    last_exc: Exception | None = None
+    loaders = [AutoModelForCausalLM]
+    for cls_name in ("AutoModelForImageTextToText", "AutoModel"):
+        cls = getattr(transformers, cls_name, None)
+        if cls is not None:
+            loaders.append(cls)
+    for loader in loaders:
+        try:
+            model = loader.from_pretrained(cfg.base_model_id, **kwargs)
+            break
+        except ValueError as exc:
+            last_exc = exc
+            continue
+    if model is None:
+        raise RuntimeError(f"failed to load {cfg.base_model_id!r}: {last_exc}")
+
+    text_cfg = getattr(model.config, "text_config", model.config)
+    hidden = getattr(text_cfg, "hidden_size", None)
+    n_layers = getattr(text_cfg, "num_hidden_layers", None)
+    if isinstance(hidden, int) and hidden > 0:
+        cfg.hidden_size = hidden
+    if isinstance(n_layers, int) and n_layers > 0:
+        cfg.num_layers = n_layers
+        valid_taps = tuple(i for i in cfg.tap_layers if 0 <= i < n_layers)
+        if not valid_taps:
+            step = max(1, n_layers // 6)
+            valid_taps = tuple(range(n_layers // 3, n_layers - 1, step))[:6] or (n_layers - 1,)
+        cfg.tap_layers = valid_taps
+
     for p in model.parameters():
         p.requires_grad_(False)
     model.eval()
@@ -65,9 +115,17 @@ def _resolve_parent_and_attr(root: nn.Module, path: str) -> tuple[nn.Module, str
         raise ValueError("empty module path")
     parent: Any = root
     for name in parts[:-1]:
-        parent = parent[int(name)] if name.isdigit() and isinstance(parent, (nn.ModuleList, nn.Sequential)) else getattr(parent, name)
+        parent = (
+            parent[int(name)]
+            if name.isdigit() and isinstance(parent, (nn.ModuleList, nn.Sequential))
+            else getattr(parent, name)
+        )
     attr = parts[-1]
-    target = parent[int(attr)] if attr.isdigit() and isinstance(parent, (nn.ModuleList, nn.Sequential)) else getattr(parent, attr)
+    target = (
+        parent[int(attr)]
+        if attr.isdigit() and isinstance(parent, (nn.ModuleList, nn.Sequential))
+        else getattr(parent, attr)
+    )
     return parent, attr, target
 
 
@@ -95,6 +153,7 @@ class AdharaEMGraft(nn.Module):
         self._enabled = True
         self._capture_hidden: torch.Tensor | None = None
         self._should_capture = False
+        self._active_overrides: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
         layers = find_decoder_layers(self.base_model)
         if max(cfg.tap_layers) >= len(layers):
@@ -113,13 +172,13 @@ class AdharaEMGraft(nn.Module):
                         self._capture_hidden = h.detach()
                     if not self._enabled:
                         return out
-                    delta = self.memory.read(h, _t)
+                    delta = self.memory.read(h, _t, slot_overrides=self._active_overrides)
                     return (h + delta, *out[1:])
                 if self._should_capture and _cap:
                     self._capture_hidden = out.detach()
                 if not self._enabled:
                     return out
-                return out + self.memory.read(out, _t)
+                return out + self.memory.read(out, _t, slot_overrides=self._active_overrides)
 
             self._handles.append(layers[layer_idx].register_forward_hook(_hook))
 
@@ -127,6 +186,22 @@ class AdharaEMGraft(nn.Module):
         for h in self._handles:
             h.remove()
         self._handles.clear()
+
+    def enable_training_checkpointing(self) -> None:
+        """Enable gradient checkpointing and input grads on frozen HF bases to fit 48GB VRAM."""
+        cfg = getattr(self.base_model, "config", None)
+        if cfg is not None:
+            if hasattr(cfg, "use_cache"):
+                cfg.use_cache = False
+            text_cfg = getattr(cfg, "text_config", None)
+            if text_cfg is not None and hasattr(text_cfg, "use_cache"):
+                text_cfg.use_cache = False
+        gc_fn = getattr(self.base_model, "gradient_checkpointing_enable", None)
+        if callable(gc_fn):
+            gc_fn()
+        req_fn = getattr(self.base_model, "enable_input_require_grads", None)
+        if callable(req_fn):
+            req_fn()
 
     def attach_bifurcation(
         self,
@@ -160,8 +235,19 @@ class AdharaEMGraft(nn.Module):
             return out
         return out.logits if hasattr(out, "logits") else out["logits"]
 
-    def forward(self, input_ids: torch.Tensor, *, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
-        return self._forward_logits(input_ids, attention_mask=attention_mask)
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        slot_overrides: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        prev = self._active_overrides
+        self._active_overrides = slot_overrides
+        try:
+            return self._forward_logits(input_ids, attention_mask=attention_mask)
+        finally:
+            self._active_overrides = prev
 
     @torch.no_grad()
     def verify_zero_step_identity(self, input_ids: torch.Tensor) -> float:
@@ -174,42 +260,63 @@ class AdharaEMGraft(nn.Module):
         graft_logits = self._forward_logits(input_ids).float()
         return float((graft_logits - base_logits).abs().max().item())
 
-    @torch.no_grad()
     def observe_user_turn(
         self,
         input_ids: torch.Tensor,
         *,
         attention_mask: torch.Tensor | None = None,
         allow_write: bool = True,
+        differentiable: bool = False,
         commit: bool = False,
     ) -> dict[str, Any]:
         if not allow_write:
-            return {"wrote": False, "committed": 0, "max_beta": 0.0, "candidate": {}}
+            return {"wrote": False, "committed": 0, "max_beta": 0.0, "candidate": {}, "overrides": None}
+
+        # Always extract frozen base hidden states without building a giant base autograd graph.
         self._capture_hidden = None
         self._should_capture = True
         try:
-            self._forward_logits(input_ids, attention_mask=attention_mask)
+            with torch.no_grad():
+                self._forward_logits(input_ids, attention_mask=attention_mask)
         finally:
             self._should_capture = False
         if self._capture_hidden is None:
             raise RuntimeError("failed to capture user-turn hidden state from tap layer")
         h_seq = self._capture_hidden
         self._capture_hidden = None
-        proposals = self.write_head.propose(h_seq, token_mask=attention_mask)
-        candidate = self.write_head.build_candidate(
-            proposals,
-            self.memory,
-            threshold=self.config.write_gate_threshold,
-        )
-        committed = self.memory.commit_candidate(candidate) if (commit and candidate) else 0
-        max_beta = float(proposals["slot_betas"].max().item()) if proposals["slot_betas"].numel() else 0.0
-        return {
-            "wrote": bool(candidate),
-            "committed": committed,
-            "max_beta": max_beta,
-            "background_mass": float(proposals["background_mass"].mean().item()),
-            "candidate": candidate,
-        }
+
+        if differentiable:
+            proposals = self.write_head.propose(h_seq, token_mask=attention_mask)
+            overrides = (proposals["slot_keys"], proposals["slot_values"], proposals["slot_betas"])
+            max_beta = float(proposals["slot_betas"].detach().max().item()) if proposals["slot_betas"].numel() else 0.0
+            return {
+                "wrote": True,
+                "committed": 0,
+                "max_beta": max_beta,
+                "slot_betas": proposals["slot_betas"],
+                "background_mass": float(proposals["background_mass"].detach().mean().item()),
+                "overrides": overrides,
+                "candidate": {},
+            }
+
+        with torch.no_grad():
+            proposals = self.write_head.propose(h_seq, token_mask=attention_mask)
+            candidate = self.write_head.build_candidate(
+                proposals,
+                self.memory,
+                threshold=self.config.write_gate_threshold,
+            )
+            committed = self.memory.commit_candidate(candidate) if (commit and candidate) else 0
+            max_beta = float(proposals["slot_betas"].max().item()) if proposals["slot_betas"].numel() else 0.0
+            return {
+                "wrote": bool(candidate),
+                "committed": committed,
+                "max_beta": max_beta,
+                "slot_betas": proposals["slot_betas"],
+                "background_mass": float(proposals["background_mass"].mean().item()),
+                "overrides": None,
+                "candidate": candidate,
+            }
 
     def brain_param_count(self) -> int:
         total = sum(p.numel() for p in self.memory.parameters()) + sum(p.numel() for p in self.write_head.parameters())

@@ -162,7 +162,7 @@ class OnlineSlotWriteHead(nn.Module):
         slot_r_base = torch.einsum("bmt,btd->bmd", attn_fg, r_seq) / (mass.unsqueeze(-1) + 1e-6)
 
         h_end_exp = h_end.unsqueeze(1).expand(bsz, self.n_slots, self.d_model)
-        trunk = self.slot_trunk(torch.cat([slot_x, h_end_exp, mass_ratio], dim=-1))
+        trunk = self.slot_trunk(torch.cat([slot_x, h_end_exp, mass_ratio.to(slot_x.dtype)], dim=-1))
 
         slot_routes = F.normalize(slot_r_base + self.route_proj(trunk), p=2.0, dim=-1, eps=1e-6)
         slot_v_targets = self.value_proj(trunk)

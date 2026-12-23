@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -13,7 +12,7 @@ from .config import EMConfig
 
 
 class SharedPagedMemoryBank(nn.Module):
-    """Zero-initialized global memory pool shared across selected decoder tap layers."""
+    """Zero-output-at-init global memory pool shared across selected decoder tap layers."""
 
     def __init__(self, cfg: EMConfig) -> None:
         super().__init__()
@@ -28,11 +27,12 @@ class SharedPagedMemoryBank(nn.Module):
         self.q_proj = nn.Linear(self.d_model, self.key_dim, bias=False)
         nn.init.normal_(self.q_proj.weight, std=0.02)
         self.keys = nn.Parameter(F.normalize(torch.randn(self.n_slots, self.key_dim), dim=-1))
+        # Zero-initialized slot values with bias-free value_up keep step-0 output exact 0.0
+        # while non-zero layer_scales avoid a 0*0 gradient saddle point during write-head training.
         self.values_down = nn.Parameter(torch.zeros(self.n_slots, self.value_rank))
         self.value_up = nn.Linear(self.value_rank, self.d_model, bias=False)
         nn.init.normal_(self.value_up.weight, std=0.02)
-        # Strictly zero-initialized so step-0 grafted output equals the untouched base model.
-        self.layer_scales = nn.Parameter(torch.zeros(len(cfg.tap_layers), dtype=torch.float32))
+        self.layer_scales = nn.Parameter(torch.full((len(cfg.tap_layers),), 0.1, dtype=torch.float32))
 
         writable = torch.zeros(self.n_slots, dtype=torch.bool)
         writable[: self.n_writable] = True
@@ -42,15 +42,27 @@ class SharedPagedMemoryBank(nn.Module):
         self.register_buffer("active_mask", active)
         self.register_buffer("slot_occupied", occupied)
 
-    def read(self, h: torch.Tensor, tap_idx: int) -> torch.Tensor:
+    def read(
+        self,
+        h: torch.Tensor,
+        tap_idx: int,
+        *,
+        slot_overrides: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         scale = self.layer_scales[tap_idx]
-        if not self.training and float(scale.detach().abs().item()) == 0.0:
+        if (
+            not self.training
+            and slot_overrides is None
+            and (float(scale.detach().abs().item()) == 0.0 or not bool(self.slot_occupied.any().item()))
+        ):
             return torch.zeros_like(h)
+
         orig_shape = h.shape
+        bsz = h.shape[0]
         flat = h.reshape(-1, self.d_model)
-        q = F.normalize(self.q_proj(flat.to(self.q_proj.weight.dtype)).float(), dim=-1, eps=1e-6)
+        q_flat = F.normalize(self.q_proj(flat.to(self.q_proj.weight.dtype)).float(), dim=-1, eps=1e-6)
         k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
-        scores = q @ k_norm.T
+        scores = q_flat @ k_norm.T
         bonus = self.writable_mask.float() * 0.18
         scores = (scores + bonus).masked_fill(~self.active_mask, -1e9)
         k_eff = min(self.top_k, max(1, int(self.active_mask.sum().item())))
@@ -59,7 +71,25 @@ class SharedPagedMemoryBank(nn.Module):
         vals = self.values_down.float().index_select(0, top_idx.reshape(-1)).view(-1, k_eff, self.value_rank)
         pooled = (weights.unsqueeze(-1) * vals).sum(dim=1)
         delta = self.value_up(pooled.to(self.value_up.weight.dtype)).float() * scale.float()
-        return delta.to(dtype=h.dtype).view(orig_shape)
+        delta = delta.view(orig_shape)
+
+        if slot_overrides is not None:
+            ov_keys, ov_vals, ov_betas = slot_overrides
+            q_b = q_flat.view(bsz, -1, self.key_dim)
+            ok = F.normalize(ov_keys.to(device=h.device, dtype=torch.float32), dim=-1, eps=1e-6)
+            ov = ov_vals.to(device=h.device, dtype=torch.float32)
+            ob = ov_betas.to(device=h.device, dtype=torch.float32)
+            if ok.shape[0] == 1 and bsz > 1:
+                ok = ok.expand(bsz, -1, -1)
+                ov = ov.expand(bsz, -1, -1)
+                ob = ob.expand(bsz, -1)
+            ov_sim = torch.einsum("btk,bmk->btm", q_b, ok)
+            ov_w = F.softmax(ov_sim * 16.0, dim=-1) * ob.unsqueeze(1)
+            ov_pooled = torch.einsum("btm,bmr->btr", ov_w, ov)
+            ov_delta = self.value_up(ov_pooled.to(self.value_up.weight.dtype)).float() * scale.float()
+            delta = delta + ov_delta.view(orig_shape)
+
+        return delta.to(dtype=h.dtype)
 
     @torch.no_grad()
     def commit_candidate(self, candidate: dict[int, tuple[torch.Tensor, torch.Tensor]]) -> int:
@@ -175,7 +205,8 @@ class EMOnlineWriteHead(nn.Module):
         w_keys = F.normalize(bank.keys[: bank.n_writable].float(), dim=-1, eps=1e-6)
         candidate: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         for m in range(keys.shape[0]):
-            if float(betas[m].item()) < threshold:
+            beta_m = float(betas[m].item())
+            if beta_m < threshold:
                 continue
             k_m = keys[m].to(w_keys.device)
             chosen: int | None = None
@@ -189,5 +220,6 @@ class EMOnlineWriteHead(nn.Module):
                 chosen = int(free[0].item()) if free.numel() > 0 else int((w_keys @ k_m).argmin().item())
             occ_mask[chosen] = True
             w_keys[chosen].copy_(k_m)
-            candidate[chosen] = (keys[m].detach().clone(), vals[m].detach().clone())
+            # Match differentiable training scaling: value scaled by gate beta.
+            candidate[chosen] = (keys[m].detach().clone(), (vals[m] * betas[m]).detach().clone())
         return candidate

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -12,6 +14,7 @@ from adhara_em import (
     calibrate_joint_threshold,
     compute_conflict_score,
 )
+from scripts import gen_em_data
 
 
 class _TinyExpert(nn.Module):
@@ -37,6 +40,17 @@ class _TinyMoELayer(nn.Module):
         for i, exp in enumerate(self.experts):
             out = out + scores[..., i : i + 1] * exp(h)
         return h + out, None
+
+
+class _TinyFusedMLP(nn.Module):
+    """Tuple-returning fused MoE MLP block matching modern HF SparseMoeBlock outputs."""
+
+    def __init__(self, hidden: int) -> None:
+        super().__init__()
+        self.proj = nn.Linear(hidden, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.proj(x), x.mean(dim=-1)
 
 
 class _TinyMoEInner(nn.Module):
@@ -73,10 +87,10 @@ def test_em_zero_step_identity_and_brain_pack_roundtrip(tmp_path):
     graft.attach_bifurcation("model.layers.2.experts.0", torch.randn(32), threshold=-1.0)
     assert graft.verify_zero_step_identity(ids) == 0.0
 
-    # Mutate memory & child weights, save Brain Pack, reload onto a fresh identical base
     with torch.no_grad():
         graft.memory.layer_scales.fill_(0.25)
         graft.memory.values_down[:2].normal_(std=0.2)
+        graft.memory.slot_occupied[:2] = True
         graft.bifurcations["model.layers.2.experts.0"].branches[0].down_proj.weight.normal_(std=0.1)
     expected = graft(ids)
     pack_dir = graft.save_brain_pack(tmp_path / "brain_pack")
@@ -99,7 +113,6 @@ def test_em_cross_layer_multihop_and_user_only_write():
     graft = AdharaEMGraft(base, cfg)
     ids = torch.randint(0, 64, (1, 8))
 
-    # User-only write commits to writable slots; consolidate moves them to locked slots
     obs = graft.observe_user_turn(ids, allow_write=True, commit=True)
     assert obs["wrote"] and obs["committed"] > 0
     assert bool(graft.memory.slot_occupied[: cfg.writable_slots].any())
@@ -108,15 +121,62 @@ def test_em_cross_layer_multihop_and_user_only_write():
     assert not bool(graft.memory.slot_occupied[: cfg.writable_slots].any())
     assert int(graft.memory.slot_occupied[cfg.writable_slots :].sum().item()) == moved
 
-    # Cross-layer tap propagation: modifying layer_scales[0] changes hidden input seen by tap 1
     with torch.no_grad():
         graft.memory.values_down.normal_(std=0.3)
+        graft.memory.slot_occupied[cfg.writable_slots] = True
         graft.memory.layer_scales.copy_(torch.tensor([0.0, 0.5]))
     out_tap1_only = graft(ids)
     with torch.no_grad():
         graft.memory.layer_scales.copy_(torch.tensor([0.5, 0.5]))
     out_both_taps = graft(ids)
     assert not torch.equal(out_tap1_only, out_both_taps)
+    graft.remove_hooks()
+
+
+def test_em_differentiable_write_head_receives_grads_and_learns():
+    torch.manual_seed(27)
+    base = _TinyMoELM()
+    cfg = EMConfig.from_preset("tiny_test")
+    graft = AdharaEMGraft(base, cfg)
+    graft.memory.train()
+    graft.write_head.train()
+
+    pos_teach = torch.tensor([[5, 6, 7, 8, 9]], dtype=torch.long)
+    neg_teach = torch.tensor([[40, 41, 42, 43, 44]], dtype=torch.long)
+    query_ids = torch.tensor([[10, 11, 12]], dtype=torch.long)
+    target_tok = torch.tensor([15], dtype=torch.long)
+
+    params = list(graft.memory.parameters()) + list(graft.write_head.parameters())
+    opt = torch.optim.AdamW(params, lr=2e-2)
+    pos_losses: list[float] = []
+    neg_betas: list[float] = []
+
+    for step in range(18):
+        opt.zero_grad(set_to_none=True)
+        obs_pos = graft.observe_user_turn(pos_teach, allow_write=True, differentiable=True)
+        logits = graft(query_ids, slot_overrides=obs_pos["overrides"])
+        qa_loss = F.cross_entropy(logits[:, -1, :].float(), target_tok)
+        pos_gate = F.binary_cross_entropy(obs_pos["slot_betas"].amax(dim=-1).clamp(1e-6, 1.0 - 1e-6), torch.ones(1))
+
+        obs_neg = graft.observe_user_turn(neg_teach, allow_write=True, differentiable=True)
+        neg_peak = obs_neg["slot_betas"].amax(dim=-1).clamp(1e-6, 1.0 - 1e-6)
+        neg_gate = F.binary_cross_entropy(neg_peak, torch.zeros(1)) + obs_neg["slot_betas"].pow(2).mean()
+
+        loss = qa_loss + pos_gate + neg_gate
+        loss.backward()
+        if step == 0:
+            # Verify no 0*0 saddle point: step-1 grads reach write_head and memory immediately.
+            assert graft.write_head.val_proj.weight.grad is not None and bool(graft.write_head.val_proj.weight.grad.count_nonzero())
+            assert graft.write_head.key_proj.weight.grad is not None and bool(graft.write_head.key_proj.weight.grad.count_nonzero())
+            assert graft.write_head.beta_proj.weight.grad is not None and bool(graft.write_head.beta_proj.weight.grad.count_nonzero())
+            assert graft.memory.q_proj.weight.grad is not None and bool(graft.memory.q_proj.weight.grad.count_nonzero())
+            assert graft.memory.layer_scales.grad is not None and bool(graft.memory.layer_scales.grad.count_nonzero())
+        opt.step()
+        pos_losses.append(float(qa_loss.detach().item()))
+        neg_betas.append(float(neg_peak.detach().item()))
+
+    assert pos_losses[-1] < pos_losses[0]
+    assert neg_betas[-1] < neg_betas[0]
     graft.remove_hooks()
 
 
@@ -135,6 +195,19 @@ def test_em_conflict_calibration_and_causal_audits():
     act_rate = float(((h_hat @ d_hat) > thr).float().mean().item())
     assert act_rate <= 0.06
 
+    # Tuple-returning fused MoE MLP block wrapped in ResidualBifurcationAdapter
+    from adhara_em import ResidualBifurcationAdapter
+
+    fused = _TinyFusedMLP(32)
+    for p in fused.parameters():
+        p.requires_grad_(False)
+    fused_adapter = ResidualBifurcationAdapter(fused, 32)
+    x_tup = torch.randn(2, 5, 32)
+    base_h, base_aux = fused(x_tup)
+    fused_adapter.add_child(torch.randn(32), threshold=-2.0, rank=4)
+    ad_h, ad_aux = fused_adapter(x_tup)
+    assert torch.equal(base_h, ad_h) and torch.equal(base_aux, ad_aux)
+
     # Train residual bifurcation on a distinct skill vector while keeping anchor outputs strictly unchanged
     base = _TinyMoELM()
     cfg = EMConfig.from_preset("tiny_test")
@@ -142,14 +215,13 @@ def test_em_conflict_calibration_and_causal_audits():
     ids = torch.randint(0, 64, (2, 6))
     base_logits = graft(ids).detach()
 
-    skill_dir = torch.zeros(32)
-    skill_dir[0] = 1.0
-    anchor_x = torch.zeros(4, 32)
-    anchor_x[:, 1] = 1.0
-    skill_x = torch.zeros(4, 32)
-    skill_x[:, 0] = 1.0
+    anchor_x = torch.randn(128, 32)
+    skill_x = torch.randn(16, 32) * 0.2
+    skill_x[:, 0] += 2.5
+    skill_dir = F.normalize(skill_x.mean(dim=0) - anchor_x.mean(dim=0), dim=-1)
+    thr_sep = calibrate_joint_threshold(anchor_x, skill_dir, delta=0.05)
 
-    adapter = graft.attach_bifurcation("model.layers.2.experts.0", skill_dir, threshold=0.5)
+    adapter = graft.attach_bifurcation("model.layers.2.experts.0", skill_dir, threshold=thr_sep)
     anchor_ref = adapter(anchor_x).detach()
     opt = torch.optim.AdamW(adapter.branches[0].parameters(), lr=5e-2)
     target = torch.ones_like(skill_x) * 0.5
@@ -161,9 +233,11 @@ def test_em_conflict_calibration_and_causal_audits():
         opt.step()
     loss_end = float(F.mse_loss(adapter(skill_x), target).item())
     assert loss_end < loss0
-    assert torch.equal(adapter(anchor_x), anchor_ref)
+    # Unactivated anchors remain strictly identical (even within a mixed batch)
+    act_mask = (F.normalize(anchor_x, dim=-1) @ F.normalize(skill_dir, dim=-1)) > thr_sep
+    assert float(act_mask.float().mean().item()) <= 0.05
+    assert torch.equal(adapter(anchor_x)[~act_mask], anchor_ref[~act_mask])
 
-    # Shuffle directions changes active routing; revert restores exact original base logits
     before_shuffle = adapter(skill_x).detach()
     adapter.shuffle_directions(seed=99)
     after_shuffle = adapter(skill_x).detach()
@@ -171,3 +245,20 @@ def test_em_conflict_calibration_and_causal_audits():
     adapter.revert()
     assert torch.equal(graft(ids), base_logits)
     graft.remove_hooks()
+
+
+def test_gen_em_data_disjoint_and_anti_shortcut(tmp_path):
+    rc = gen_em_data.main(["--out-dir", str(tmp_path), "--train-count", "80", "--eval-count", "24", "--skill-count", "16"])
+    assert rc == 0
+    train_rows = [json.loads(line) for line in (tmp_path / "train_episodes.jsonl").read_text(encoding="utf-8").splitlines()]
+    eval_rows = [json.loads(line) for line in (tmp_path / "eval_episodes.jsonl").read_text(encoding="utf-8").splitlines()]
+    skills = [json.loads(line) for line in (tmp_path / "skills.jsonl").read_text(encoding="utf-8").splitlines()]
+    anchors = [json.loads(line) for line in (tmp_path / "anchors.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    assert len(train_rows) == 80 and len(eval_rows) == 24 and len(skills) == 16 and len(anchors) >= 8
+    train_pos_ans = {r["answer"] for r in train_rows if r["should_write"]}
+    eval_pos_ans = {r["answer"] for r in eval_rows if r["should_write"]}
+    assert train_pos_ans and eval_pos_ans and train_pos_ans.isdisjoint(eval_pos_ans)
+    # Anti-shortcut checks: positives include punctuation-free lines; negatives include period-ended lines
+    assert any(not r["teach"].endswith(("。", ".")) for r in train_rows if r["should_write"])
+    assert any(r["teach"].endswith(("。", ".")) for r in train_rows if not r["should_write"])

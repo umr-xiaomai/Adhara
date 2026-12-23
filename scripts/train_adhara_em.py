@@ -35,27 +35,142 @@ def _read_jsonl(path: Path | None) -> list[dict[str, Any]]:
     return rows
 
 
-def _candidate_expert_paths(model: torch.nn.Module, limit: int = 8) -> list[str]:
-    paths: list[str] = []
+def _candidate_expert_paths(model: torch.nn.Module, tap_layers: tuple[int, ...], limit: int = 16) -> list[str]:
+    """Discover individual MoE experts, falling back to layer MLP blocks for fused 3D MoEs."""
+    individual: list[str] = []
+    mlp_blocks: list[str] = []
+    tap_set = set(tap_layers)
     for name, mod in model.named_modules():
-        low = name.lower()
-        if "experts." in low and len(list(mod.children())) >= 2:
-            if name.split(".")[-1].isdigit():
-                paths.append(name)
-    return paths[-limit:]
+        parts = name.split(".")
+        if len(parts) >= 2 and parts[-2] == "experts" and parts[-1].isdigit():
+            individual.append(name)
+        elif len(parts) >= 3 and parts[-1] == "mlp" and parts[-2].isdigit():
+            if int(parts[-2]) in tap_set:
+                mlp_blocks.append(name)
+    if individual:
+        return individual[-limit:]
+    if mlp_blocks:
+        return mlp_blocks[-limit:]
+    all_mlps = [name for name, _ in model.named_modules() if name.endswith(".mlp")]
+    return all_mlps[-limit:]
 
 
-def _text_nll(graft: AdharaEMGraft, tokenizer: Any, prompt: str, answer: str, device: torch.device) -> torch.Tensor:
+def _text_nll(
+    graft: AdharaEMGraft,
+    tokenizer: Any,
+    prompt: str,
+    answer: str,
+    device: torch.device,
+    *,
+    slot_overrides: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    distractor: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     p_ids = tokenizer.encode(prompt, add_special_tokens=True)
     a_ids = tokenizer.encode(answer, add_special_tokens=False)
     if not a_ids:
         raise ValueError("empty answer tokens")
     full = torch.tensor([p_ids + a_ids], device=device, dtype=torch.long)
-    logits = graft(full).float()
+    logits = graft(full, slot_overrides=slot_overrides).float()
     start = max(0, len(p_ids) - 1)
     pred = logits[:, start : start + len(a_ids), :]
     tgt = torch.tensor([a_ids], device=device, dtype=torch.long)
-    return F.cross_entropy(pred.reshape(-1, pred.shape[-1]), tgt.reshape(-1))
+    ce = F.cross_entropy(pred.reshape(-1, pred.shape[-1]), tgt.reshape(-1))
+    margin = torch.zeros((), device=device, dtype=torch.float32)
+    if distractor:
+        d_ids = tokenizer.encode(distractor, add_special_tokens=False)
+        if d_ids and d_ids[0] != a_ids[0]:
+            lp = F.log_softmax(pred[0, 0], dim=-1)
+            margin = F.softplus(1.0 - (lp[a_ids[0]] - lp[d_ids[0]]))
+    return ce, margin
+
+
+@torch.no_grad()
+def _eval_episodes(
+    graft: AdharaEMGraft,
+    tokenizer: Any,
+    episodes: list[dict[str, Any]],
+    device: torch.device,
+) -> dict[str, Any]:
+    graft.memory.eval()
+    graft.write_head.eval()
+    pos_nll: list[float] = []
+    pos_hits = 0
+    pos_total = 0
+    neg_false = 0
+    neg_total = 0
+    for row in episodes:
+        graft.memory.clear_writable_slots()
+        should_write = bool(row.get("should_write", True))
+        teach_ids = torch.tensor([tokenizer.encode(row["teach"], add_special_tokens=True)], device=device)
+        obs = graft.observe_user_turn(teach_ids, allow_write=True, differentiable=False, commit=True)
+        if should_write:
+            pos_total += 1
+            ce, _ = _text_nll(graft, tokenizer, row["query"], row["answer"], device)
+            pos_nll.append(float(ce.item()))
+            p_ids = tokenizer.encode(row["query"], add_special_tokens=True)
+            a_ids = tokenizer.encode(row["answer"], add_special_tokens=False)
+            logits = graft(torch.tensor([p_ids], device=device))
+            if a_ids and int(logits[0, -1].argmax().item()) == a_ids[0]:
+                pos_hits += 1
+        else:
+            neg_total += 1
+            if obs["committed"] > 0:
+                neg_false += 1
+    graft.memory.clear_writable_slots()
+    return {
+        "positive_total": pos_total,
+        "positive_first_token_hits": pos_hits,
+        "positive_mean_nll": sum(pos_nll) / max(1, len(pos_nll)),
+        "negative_total": neg_total,
+        "negative_false_writes": neg_false,
+    }
+
+
+def _collect_dual_grads_and_states(
+    graft: AdharaEMGraft,
+    tokenizer: Any,
+    candidates: list[str],
+    rows: list[dict[str, Any]],
+    device: torch.device,
+    hidden_size: int,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """Collect feature-summed output grads (D,) and input hidden states (N, D) on frozen modules."""
+    mod_map = dict(graft.base_model.named_modules())
+    inputs_buf: dict[str, list[torch.Tensor]] = {p: [] for p in candidates}
+    grads_acc: dict[str, torch.Tensor] = {p: torch.zeros(hidden_size, device=device, dtype=torch.float32) for p in candidates}
+    step_outputs: dict[str, list[torch.Tensor]] = {p: [] for p in candidates}
+
+    handles = []
+    for path in candidates:
+        mod = mod_map[path]
+
+        def _hook(_m: torch.nn.Module, inp: Any, out: Any, _p: str = path) -> None:
+            if inp and isinstance(inp[0], torch.Tensor):
+                inputs_buf[_p].append(inp[0].detach().reshape(-1, hidden_size).float().cpu())
+            y = out[0] if isinstance(out, tuple) else out
+            if isinstance(y, torch.Tensor) and y.requires_grad:
+                y.retain_grad()
+                step_outputs[_p].append(y)
+
+        handles.append(mod.register_forward_hook(_hook))
+
+    try:
+        for row in rows:
+            for p in candidates:
+                step_outputs[p].clear()
+            loss, _ = _text_nll(graft, tokenizer, row["prompt"], row["answer"], device)
+            if loss.requires_grad:
+                loss.backward()
+            for p in candidates:
+                for y in step_outputs[p]:
+                    if y.grad is not None:
+                        grads_acc[p] = grads_acc[p] + y.grad.detach().reshape(-1, hidden_size).float().sum(dim=0)
+    finally:
+        for h in handles:
+            h.remove()
+
+    states = {p: torch.cat(vs, dim=0) for p, vs in inputs_buf.items() if vs}
+    return grads_acc, states
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -66,9 +181,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--brain-in", type=Path, default=None)
     parser.add_argument("--brain-out", type=Path, default=None)
     parser.add_argument("--episodes", type=Path, default=None, help="JSONL with teach/query/answer/should_write")
+    parser.add_argument("--eval-episodes", type=Path, default=None, help="Held-out JSONL for cold-start evaluation")
     parser.add_argument("--skills", type=Path, default=None, help="JSONL with prompt/answer")
     parser.add_argument("--anchors", type=Path, default=None, help="JSONL with prompt/answer retention anchors")
     parser.add_argument("--expert-paths", type=str, nargs="*", default=None)
+    parser.add_argument("--top-experts", type=int, default=4)
+    parser.add_argument("--gate-weight", type=float, default=1.0)
+    parser.add_argument("--kl-weight", type=float, default=0.5)
+    parser.add_argument("--max-anchor-degradation", type=float, default=0.03)
+    parser.add_argument("--max-gpu-gb", type=int, default=36)
+    parser.add_argument("--max-cpu-gb", type=int, default=80)
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--no-4bit", action="store_true")
@@ -83,7 +205,12 @@ def main(argv: list[str] | None = None) -> int:
     cfg = EMConfig.from_preset(args.preset, **overrides)
     device = torch.device(args.device)
 
-    base_model, tokenizer = load_hf_base(cfg, device_map="auto" if device.type == "cuda" else "cpu")
+    base_model, tokenizer = load_hf_base(
+        cfg,
+        device_map="auto" if device.type == "cuda" else "cpu",
+        max_gpu_gb=args.max_gpu_gb,
+        max_cpu_gb=args.max_cpu_gb,
+    )
     graft = AdharaEMGraft(base_model, cfg)
     graft.memory.to(device)
     graft.write_head.to(device)
@@ -94,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
         "em_name": cfg.em_name,
         "base_model_id": cfg.base_model_id,
         "mode": args.mode,
+        "hidden_size": cfg.hidden_size,
         "num_layers": len(find_decoder_layers(base_model)),
         "tap_layers": list(cfg.tap_layers),
         "brain_params": graft.brain_param_count(),
@@ -101,17 +229,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode == "audit":
         sample = torch.tensor([tokenizer.encode("Hello Adhara", add_special_tokens=True)], device=device)
-        diff = graft.verify_zero_step_identity(sample)
-        report["zero_step_max_abs_diff"] = diff
+        report["zero_step_max_abs_diff"] = graft.verify_zero_step_identity(sample)
         if device.type == "cuda":
             report["allocated_vram_gb"] = round(torch.cuda.memory_allocated(device) / (1024**3), 2)
     elif args.mode == "write-head":
         episodes = _read_jsonl(args.episodes)
         if not episodes:
             raise ValueError("--episodes JSONL is required for --mode write-head")
+        graft.enable_training_checkpointing()
         params = list(graft.memory.parameters()) + list(graft.write_head.parameters())
         opt = torch.optim.AdamW(params, lr=args.lr)
         losses: list[float] = []
+        grad_steps = 0
         graft.memory.train()
         graft.write_head.train()
         for step in range(args.steps):
@@ -119,72 +248,135 @@ def main(argv: list[str] | None = None) -> int:
             opt.zero_grad(set_to_none=True)
             should_write = bool(row.get("should_write", True))
             teach_ids = torch.tensor([tokenizer.encode(row["teach"], add_special_tokens=True)], device=device)
-            obs = graft.observe_user_turn(teach_ids, allow_write=True, commit=should_write)
-            loss = _text_nll(graft, tokenizer, row["query"], row["answer"], device) if should_write else torch.tensor(
-                (obs["max_beta"]) ** 2, device=device, requires_grad=True
-            )
-            if loss.requires_grad:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(params, 1.0)
-                opt.step()
-            losses.append(float(loss.detach().item()))
+            obs = graft.observe_user_turn(teach_ids, allow_write=True, differentiable=True)
+            peak_beta = obs["slot_betas"].amax(dim=-1).clamp(1e-6, 1.0 - 1e-6)
+            gate_tgt = torch.tensor([1.0 if should_write else 0.0], device=device, dtype=torch.float32)
+            gate_loss = F.binary_cross_entropy(peak_beta, gate_tgt)
             if should_write:
-                graft.memory.clear_writable_slots()
+                qa_loss, margin_loss = _text_nll(
+                    graft,
+                    tokenizer,
+                    row["query"],
+                    row["answer"],
+                    device,
+                    slot_overrides=obs["overrides"],
+                    distractor=row.get("distractor"),
+                )
+                loss = qa_loss + 0.5 * margin_loss + args.gate_weight * gate_loss
+            else:
+                loss = args.gate_weight * gate_loss + obs["slot_betas"].pow(2).mean()
+            loss.backward()
+            if graft.write_head.beta_proj.weight.grad is not None and bool(
+                graft.write_head.beta_proj.weight.grad.count_nonzero()
+            ):
+                grad_steps += 1
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step()
+            losses.append(float(loss.detach().item()))
+        report["write_head_grad_steps"] = grad_steps
         report["initial_loss"] = losses[0]
         report["final_loss"] = losses[-1]
+        if args.eval_episodes is not None:
+            report["eval"] = _eval_episodes(graft, tokenizer, _read_jsonl(args.eval_episodes), device)
     elif args.mode == "skill-evolve":
         skills = _read_jsonl(args.skills)
         anchors = _read_jsonl(args.anchors)
         if not skills or not anchors:
             raise ValueError("--skills and --anchors JSONL files are required for --mode skill-evolve")
-        candidates = args.expert_paths or _candidate_expert_paths(base_model)
+        graft.enable_training_checkpointing()
+        candidates = args.expert_paths or _candidate_expert_paths(base_model, cfg.tap_layers)
         if not candidates:
             raise ValueError("no candidate MoE experts found; pass --expert-paths explicitly")
-        captured: dict[str, list[torch.Tensor]] = {p: [] for p in candidates}
-        handles = []
+
+        # Dual-backward conflict localization on candidate outputs (compatible with 4-bit frozen bases).
+        probe_skills = skills[: min(16, len(skills))]
+        probe_anchors = anchors[: min(16, len(anchors))]
+        skill_grads, skill_states = _collect_dual_grads_and_states(
+            graft, tokenizer, candidates, probe_skills, device, cfg.hidden_size
+        )
+        anchor_grads, anchor_states = _collect_dual_grads_and_states(
+            graft, tokenizer, candidates, probe_anchors, device, cfg.hidden_size
+        )
+
+        ranked: list[tuple[float, float, str]] = []
         for path in candidates:
-            mod = dict(base_model.named_modules())[path]
-            handles.append(
-                mod.register_forward_hook(
-                    lambda _m, inp, _o, _p=path: captured[_p].append(inp[0].detach().reshape(-1, cfg.hidden_size))
-                )
-            )
-        try:
-            with torch.no_grad():
-                for row in anchors:
-                    ids = torch.tensor([tokenizer.encode(row["prompt"], add_special_tokens=True)], device=device)
-                    graft(ids)
-        finally:
-            for h in handles:
-                h.remove()
-        scores: list[tuple[float, str]] = []
-        for path in candidates:
-            if not captured[path]:
+            if path not in skill_states or path not in anchor_states:
                 continue
-            anchor_h = torch.cat(captured[path], dim=0)
-            direction = anchor_h.mean(dim=0)
-            thr = calibrate_joint_threshold(anchor_h, direction, delta=cfg.bifurcation_delta)
+            conflict = compute_conflict_score(skill_grads[path], anchor_grads[path])
+            demand = float(skill_grads[path].norm().item())
+            ranked.append((conflict, demand, path))
+        ranked.sort(reverse=True)
+        chosen = ranked[: max(1, int(args.top_experts))]
+
+        # Record baseline anchor log-probs & NLL before attaching/training children.
+        with torch.no_grad():
+            base_anchor_refs: list[tuple[torch.Tensor, int, int, torch.Tensor]] = []
+            pre_anchor_nlls: list[float] = []
+            for row in probe_anchors:
+                p_ids = tokenizer.encode(row["prompt"], add_special_tokens=True)
+                a_ids = tokenizer.encode(row["answer"], add_special_tokens=False)
+                if not a_ids:
+                    continue
+                full = torch.tensor([p_ids + a_ids], device=device, dtype=torch.long)
+                logits = graft(full).float()
+                start = max(0, len(p_ids) - 1)
+                pred = logits[:, start : start + len(a_ids), :]
+                tgt = torch.tensor([a_ids], device=device, dtype=torch.long)
+                pre_anchor_nlls.append(float(F.cross_entropy(pred.reshape(-1, pred.shape[-1]), tgt.reshape(-1)).item()))
+                base_anchor_refs.append((full, start, len(a_ids), F.log_softmax(pred, dim=-1).detach()))
+        pre_anchor_nll = sum(pre_anchor_nlls) / max(1, len(pre_anchor_nlls))
+
+        attached: list[str] = []
+        for _conflict, _demand, path in chosen:
+            direction = F.normalize(skill_states[path].mean(dim=0) - anchor_states[path].mean(dim=0), dim=-1, eps=1e-6)
+            thr = calibrate_joint_threshold(anchor_states[path], direction, delta=cfg.bifurcation_delta)
             graft.attach_bifurcation(path, direction, thr)
-            scores.append((compute_conflict_score(direction, -direction), path))
-        scores.sort(reverse=True)
-        trainable = [p for ad in graft.bifurcations.values() for br in ad.branches for p in br.parameters()]
+            attached.append(path)
+
+        trainable = [p for path in attached for br in graft.bifurcations[path].branches for p in br.parameters()]
         opt = torch.optim.AdamW(trainable, lr=args.lr)
         losses = []
         for step in range(args.steps):
             row = skills[step % len(skills)]
             opt.zero_grad(set_to_none=True)
-            loss = _text_nll(graft, tokenizer, row["prompt"], row["answer"], device)
+            skill_loss, _ = _text_nll(graft, tokenizer, row["prompt"], row["answer"], device)
+            kl_loss = torch.zeros((), device=device, dtype=torch.float32)
+            if base_anchor_refs and args.kl_weight > 0.0:
+                full_a, start_a, len_a, ref_lp = base_anchor_refs[step % len(base_anchor_refs)]
+                cur_pred = graft(full_a).float()[:, start_a : start_a + len_a, :]
+                cur_lp = F.log_softmax(cur_pred, dim=-1)
+                kl_loss = F.kl_div(cur_lp, ref_lp, log_target=True, reduction="batchmean")
+            loss = skill_loss + args.kl_weight * kl_loss
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable, 1.0)
             opt.step()
-            losses.append(float(loss.detach().item()))
-        report["attached_experts"] = [p for _, p in scores]
-        report["initial_skill_loss"] = losses[0]
-        report["final_skill_loss"] = losses[-1]
+            losses.append(float(skill_loss.detach().item()))
+
+        with torch.no_grad():
+            post_anchor_nlls = [
+                float(_text_nll(graft, tokenizer, r["prompt"], r["answer"], device)[0].item()) for r in probe_anchors
+            ]
+        post_anchor_nll = sum(post_anchor_nlls) / max(1, len(post_anchor_nlls))
+        accepted = post_anchor_nll <= pre_anchor_nll * (1.0 + args.max_anchor_degradation)
+        if not accepted:
+            for path in attached:
+                graft.bifurcations[path].revert()
+
+        report.update(
+            attached_experts=attached,
+            accepted=accepted,
+            pre_anchor_nll=pre_anchor_nll,
+            post_anchor_nll=post_anchor_nll,
+            initial_skill_loss=losses[0],
+            final_skill_loss=losses[-1],
+        )
     elif args.mode == "eval":
+        if args.eval_episodes is not None:
+            report["episodes_eval"] = _eval_episodes(graft, tokenizer, _read_jsonl(args.eval_episodes), device)
         rows = _read_jsonl(args.skills or args.anchors)
-        vals = [float(_text_nll(graft, tokenizer, r["prompt"], r["answer"], device).item()) for r in rows]
-        report["mean_nll"] = sum(vals) / max(1, len(vals))
+        if rows:
+            vals = [float(_text_nll(graft, tokenizer, r["prompt"], r["answer"], device)[0].item()) for r in rows]
+            report["mean_nll"] = sum(vals) / max(1, len(vals))
 
     if args.brain_out is not None:
         graft.save_brain_pack(args.brain_out)

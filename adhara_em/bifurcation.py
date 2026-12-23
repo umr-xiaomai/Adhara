@@ -27,7 +27,13 @@ def calibrate_joint_threshold(
     h_flat = F.normalize(anchor_h.reshape(-1, anchor_h.shape[-1]).float(), dim=-1, eps=1e-6)
     d_norm = F.normalize(direction.reshape(-1).float(), dim=-1, eps=1e-6)
     scores = h_flat @ d_norm
-    return float(torch.quantile(scores, 1.0 - delta).item())
+    sorted_scores, _ = torch.sort(scores)
+    n = int(sorted_scores.numel())
+    if n == 0:
+        return 0.0
+    max_exceed = int(n * delta)
+    idx = max(0, min(n - 1, n - 1 - max_exceed))
+    return float(sorted_scores[idx].item())
 
 
 class _ResidualBranch(nn.Module):
@@ -47,7 +53,7 @@ class _ResidualBranch(nn.Module):
 
 
 class ResidualBifurcationAdapter(nn.Module):
-    """Wrap one frozen MoE expert with zero-init local residual children gated by hyperplanes."""
+    """Wrap one frozen MoE expert or MLP block with zero-init local residual children."""
 
     def __init__(self, base_expert: nn.Module, hidden_size: int, *, max_children: int = 128) -> None:
         super().__init__()
@@ -66,9 +72,9 @@ class ResidualBifurcationAdapter(nn.Module):
     def add_child(self, direction: torch.Tensor, threshold: float, rank: int) -> int:
         if self.num_children >= self.max_children:
             raise ValueError("max_children capacity reached on this expert")
-        ref_param = next(self.base_expert.parameters(), None)
+        ref_param = next((p for p in self.base_expert.parameters() if p.is_floating_point()), None)
         dev = ref_param.device if ref_param is not None else direction.device
-        dtype = ref_param.dtype if (ref_param is not None and ref_param.is_floating_point()) else torch.float32
+        dtype = ref_param.dtype if ref_param is not None else torch.float32
         d_norm = F.normalize(direction.reshape(1, self.hidden_size).float(), dim=-1, eps=1e-6).to(dev)
         t_val = torch.tensor([float(threshold)], device=dev, dtype=torch.float32)
         self.directions = torch.cat([self.directions.to(dev), d_norm], dim=0)
@@ -77,17 +83,19 @@ class ResidualBifurcationAdapter(nn.Module):
         self._ranks.append(int(rank))
         return self.num_children - 1
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        base_out = self.base_expert(x)
+    def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        raw_out = self.base_expert(x, *args, **kwargs)
+        is_tuple = isinstance(raw_out, tuple)
+        base_out = raw_out[0] if is_tuple else raw_out
         if self.num_children == 0:
-            return base_out
+            return raw_out
         flat_x = x.reshape(-1, self.hidden_size)
         h_hat = F.normalize(flat_x.float(), dim=-1, eps=1e-6)
         margins = h_hat @ self.directions.to(h_hat.device).T - self.thresholds.to(h_hat.device)
         best_margin, best_child = margins.max(dim=-1)
         active = best_margin > 0.0
         if not bool(active.any().item()):
-            return base_out
+            return raw_out
         delta_flat = torch.zeros_like(base_out.reshape(-1, self.hidden_size))
         for cid, branch in enumerate(self.branches):
             mask = active & (best_child == cid)
@@ -98,7 +106,8 @@ class ResidualBifurcationAdapter(nn.Module):
             b_dtype = branch.gate_proj.weight.dtype
             sub_delta = branch(sub_x.to(b_dtype)).to(delta_flat.dtype)
             delta_flat = delta_flat.index_add(0, idx, sub_delta)
-        return base_out + delta_flat.view_as(base_out)
+        combined = base_out + delta_flat.view_as(base_out)
+        return (combined, *raw_out[1:]) if is_tuple else combined
 
     @torch.no_grad()
     def revert(self) -> None:
