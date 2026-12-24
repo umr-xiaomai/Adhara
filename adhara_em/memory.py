@@ -25,6 +25,7 @@ class SharedPagedMemoryBank(nn.Module):
         self.top_k = cfg.memory_top_k
         self.key_dim = cfg.memory_key_dim
         self.value_rank = cfg.memory_value_rank
+        self.max_span_tokens = cfg.max_span_tokens
 
         self.q_proj = nn.Linear(self.d_model, self.key_dim, bias=False)
         nn.init.normal_(self.q_proj.weight, std=0.02)
@@ -42,9 +43,53 @@ class SharedPagedMemoryBank(nn.Module):
         writable[: self.n_writable] = True
         active = writable.clone()
         occupied = torch.zeros(self.n_slots, dtype=torch.bool)
+        betas = torch.ones(self.n_slots, dtype=torch.float32)
         self.register_buffer("writable_mask", writable)
         self.register_buffer("active_mask", active)
         self.register_buffer("slot_occupied", occupied)
+        self.register_buffer("slot_betas", betas)
+        # Exact token-ID spans keyed by slot ID for lossless verbatim recall without residual hallucination.
+        self.slot_spans: dict[int, list[int]] = {}
+
+    def _bank_attention(
+        self,
+        h: torch.Tensor,
+        *,
+        top_k: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        valid_mask = self.active_mask & self.slot_occupied
+        if not bool(valid_mask.any().item()):
+            return None
+        flat = h.reshape(-1, self.d_model)
+        q_flat = F.normalize(self.q_proj(flat.to(self.q_proj.weight)).float(), dim=-1, eps=1e-6)
+        k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
+        raw_cos = q_flat @ k_norm.T
+        scores = raw_cos.masked_fill(~valid_mask, -1e9)
+        k_req = self.top_k if top_k is None else int(top_k)
+        k_eff = min(max(1, k_req), int(valid_mask.sum().item()))
+        top_cos, top_idx = torch.topk(scores, k=k_eff, dim=-1)
+        top_betas = self.slot_betas.float().index_select(0, top_idx.reshape(-1)).view(-1, k_eff).clamp(min=1e-4, max=1.0)
+        scaled = top_cos * _MEMORY_LOGIT_SCALE + torch.log(top_betas)
+        null_col = self.null_logit.float().expand(scaled.shape[0], 1)
+        weights = F.softmax(torch.cat([scaled, null_col], dim=-1), dim=-1)[:, :-1]
+        return top_idx, weights, top_cos
+
+    @torch.no_grad()
+    def query_slots(
+        self,
+        h_last: torch.Tensor,
+        *,
+        top_k: int | None = None,
+    ) -> list[tuple[int, float, float]]:
+        """Return [(slot_id, weight, cosine)] for a single query state vector (..., d_model)."""
+        attn = self._bank_attention(h_last.reshape(1, self.d_model), top_k=top_k)
+        if attn is None:
+            return []
+        top_idx, weights, top_cos = attn
+        out: list[tuple[int, float, float]] = []
+        for idx_t, w_t, c_t in zip(top_idx[0].tolist(), weights[0].tolist(), top_cos[0].tolist()):
+            out.append((int(idx_t), float(w_t), float(c_t)))
+        return out
 
     def read(
         self,
@@ -55,24 +100,17 @@ class SharedPagedMemoryBank(nn.Module):
     ) -> torch.Tensor:
         scale = self.layer_scales[tap_idx]
         if slot_overrides is None:
-            valid_mask = self.active_mask & self.slot_occupied
-            if float(scale.detach().abs().item()) == 0.0 or not bool(valid_mask.any().item()):
+            if float(scale.detach().abs().item()) == 0.0:
                 return torch.zeros_like(h)
-
-            orig_shape = h.shape
-            flat = h.reshape(-1, self.d_model)
-            q_flat = F.normalize(self.q_proj(flat.to(self.q_proj.weight)).float(), dim=-1, eps=1e-6)
-            k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
-            scores = (q_flat @ k_norm.T).masked_fill(~valid_mask, -1e9)
-            k_eff = min(self.top_k, int(valid_mask.sum().item()))
-            top_scores, top_idx = torch.topk(scores, k=k_eff, dim=-1)
-            scaled = top_scores * _MEMORY_LOGIT_SCALE
-            null_col = self.null_logit.float().expand(scaled.shape[0], 1)
-            weights = F.softmax(torch.cat([scaled, null_col], dim=-1), dim=-1)[:, :-1]
+            attn = self._bank_attention(h)
+            if attn is None:
+                return torch.zeros_like(h)
+            top_idx, weights, _ = attn
+            k_eff = top_idx.shape[-1]
             vals = self.values_down.float().index_select(0, top_idx.reshape(-1)).view(-1, k_eff, self.value_rank)
             pooled = (weights.unsqueeze(-1) * vals).sum(dim=1)
             delta = self.value_up(pooled.to(self.value_up.weight)).float() * scale.float()
-            return delta.view(orig_shape).to(h)
+            return delta.view(h.shape).to(h)
 
         # Differentiable training path: read exclusively from slot_overrides with exact inference parity.
         ov_keys, ov_vals, ov_betas = slot_overrides
@@ -88,7 +126,6 @@ class SharedPagedMemoryBank(nn.Module):
             ok = ok.expand(bsz, -1, -1)
             ov = ov.expand(bsz, -1, -1)
             ob = ob.expand(bsz, -1)
-        # Adding log(beta) smoothly removes low-gate slots from the softmax denominator, matching thresholded commit.
         ov_logits = torch.einsum("btk,bmk->btm", q_b, ok) * _MEMORY_LOGIT_SCALE + torch.log(ob).unsqueeze(1)
         null_col = self.null_logit.float().expand(bsz, q_b.shape[1], 1)
         ov_w = F.softmax(torch.cat([ov_logits, null_col], dim=-1), dim=-1)[..., :-1]
@@ -98,16 +135,27 @@ class SharedPagedMemoryBank(nn.Module):
         return ov_delta.view(orig_shape).to(h)
 
     @torch.no_grad()
-    def commit_candidate(self, candidate: dict[int, tuple[torch.Tensor, torch.Tensor]]) -> int:
+    def commit_candidate(
+        self,
+        candidate: dict[int, tuple[torch.Tensor, ...]],
+        *,
+        span_token_ids: list[int] | None = None,
+    ) -> int:
         written = 0
-        for slot_id, (key, val) in candidate.items():
+        span = [int(t) for t in span_token_ids[: self.max_span_tokens]] if span_token_ids else None
+        for slot_id, payload in candidate.items():
             sid = int(slot_id)
             if not (0 <= sid < self.n_writable):
                 continue
+            key, val = payload[0], payload[1]
+            beta = float(payload[2]) if len(payload) >= 3 else 1.0
             self.keys[sid].copy_(F.normalize(key.float(), dim=-1, eps=1e-6).to(self.keys.dtype))
             self.values_down[sid].copy_(val.to(device=self.values_down.device, dtype=self.values_down.dtype))
+            self.slot_betas[sid] = max(1e-4, min(1.0, beta))
             self.active_mask[sid] = True
             self.slot_occupied[sid] = True
+            if span:
+                self.slot_spans[sid] = list(span)
             written += 1
         return written
 
@@ -115,6 +163,10 @@ class SharedPagedMemoryBank(nn.Module):
     def clear_writable_slots(self) -> None:
         self.values_down[: self.n_writable].zero_()
         self.slot_occupied[: self.n_writable] = False
+        self.slot_betas[: self.n_writable].fill_(1.0)
+        for sid in list(self.slot_spans):
+            if sid < self.n_writable:
+                self.slot_spans.pop(sid, None)
 
     @torch.no_grad()
     def consolidate_to_locked(self) -> int:
@@ -127,10 +179,14 @@ class SharedPagedMemoryBank(nn.Module):
         for src_id, dst_id in zip(occ_ids, free_locked):
             self.keys[dst_id].copy_(self.keys[src_id])
             self.values_down[dst_id].copy_(self.values_down[src_id])
+            self.slot_betas[dst_id] = self.slot_betas[src_id]
             self.active_mask[dst_id] = True
             self.slot_occupied[dst_id] = True
+            if src_id in self.slot_spans:
+                self.slot_spans[dst_id] = self.slot_spans.pop(src_id)
             self.values_down[src_id].zero_()
             self.slot_occupied[src_id] = False
+            self.slot_betas[src_id] = 1.0
             moved += 1
         return moved
 
@@ -206,14 +262,14 @@ class EMOnlineWriteHead(nn.Module):
         bank: SharedPagedMemoryBank,
         *,
         threshold: float,
-    ) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
+    ) -> dict[int, tuple[torch.Tensor, torch.Tensor, float]]:
         keys = proposals["slot_keys"][0]
         vals = proposals["slot_values"][0]
         betas = proposals["slot_betas"][0]
         occ_mask = bank.slot_occupied[: bank.n_writable].clone()
         same_turn_mask = torch.zeros_like(occ_mask)
         w_keys = F.normalize(bank.keys[: bank.n_writable].float(), dim=-1, eps=1e-6)
-        candidate: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        candidate: dict[int, tuple[torch.Tensor, torch.Tensor, float]] = {}
         for m in range(keys.shape[0]):
             beta_m = float(betas[m].item())
             if beta_m < threshold:
@@ -236,6 +292,6 @@ class EMOnlineWriteHead(nn.Module):
             occ_mask[chosen] = True
             same_turn_mask[chosen] = True
             w_keys[chosen].copy_(k_m)
-            # Match differentiable training scaling: value scaled by gate beta.
-            candidate[chosen] = (keys[m].detach().clone(), (vals[m] * betas[m]).detach().clone())
+            # Store exact beta alongside scaled value for bit-consistent train/inference parity.
+            candidate[chosen] = (keys[m].detach().clone(), (vals[m] * betas[m]).detach().clone(), beta_m)
         return candidate

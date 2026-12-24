@@ -80,6 +80,7 @@ class ResidualBifurcationAdapter(nn.Module):
         self.register_buffer("directions", torch.empty((0, self.hidden_size), dtype=torch.float32))
         self.register_buffer("thresholds", torch.empty((0,), dtype=torch.float32))
         self._ranks: list[int] = []
+        self.enabled: bool = True
 
     @property
     def num_children(self) -> int:
@@ -105,7 +106,7 @@ class ResidualBifurcationAdapter(nn.Module):
         raw_out = self.base_expert(x, *args, **kwargs)
         is_tuple = isinstance(raw_out, tuple)
         base_out = raw_out[0] if is_tuple else raw_out
-        if self.num_children == 0:
+        if not self.enabled or self.num_children == 0:
             return raw_out
         flat_x = x.reshape(-1, self.hidden_size)
         h_hat = F.normalize(flat_x.float(), dim=-1, eps=1e-6)

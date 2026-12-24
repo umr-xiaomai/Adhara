@@ -22,6 +22,10 @@ class EMConfig:
     memory_top_k: int = 4
     memory_key_dim: int = 256
     memory_value_rank: int = 256
+    memory_read_mode: str = "span"
+    max_span_tokens: int = 64
+    span_retrieve_min_weight: float = 0.25
+    span_retrieve_min_cosine: float = 0.20
     write_slots: int = 4
     write_slot_dim: int = 128
     write_gate_threshold: float = 0.5
@@ -44,6 +48,10 @@ class EMConfig:
             raise ValueError("adapter dimensions must be positive")
         if not 0.0 < self.bifurcation_delta < 1.0:
             raise ValueError("bifurcation_delta must be in (0, 1)")
+        if self.memory_read_mode not in ("span", "latent", "hybrid"):
+            raise ValueError("memory_read_mode must be one of 'span', 'latent', 'hybrid'")
+        if self.max_span_tokens < 1:
+            raise ValueError("max_span_tokens must be positive")
 
     @classmethod
     def from_preset(cls, name: str, **overrides: Any) -> EMConfig:

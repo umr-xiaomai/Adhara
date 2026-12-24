@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import torch
 import torch.nn as nn
@@ -225,6 +226,7 @@ class AdharaEMGraft(nn.Module):
         self._mlp_hooks: dict[nn.Module, tuple[Any, Callable[..., Any]]] = {}
         self._enabled = True
         self._capture_hidden: torch.Tensor | None = None
+        self._capture_tap_queries: dict[int, torch.Tensor] | None = None
         self._should_capture = False
         self._active_overrides: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
@@ -243,14 +245,18 @@ class AdharaEMGraft(nn.Module):
             is_last = layer_idx == last_tap
 
             def _hook(_mod: nn.Module, args: tuple[Any, ...], out: Any, _t: int = tap_idx, _cap: bool = is_last) -> Any:
-                if not self._enabled and not self._should_capture:
+                if not self._enabled and not self._should_capture and self._capture_tap_queries is None:
                     return out
                 is_tuple = isinstance(out, tuple)
                 hidden = out[0] if is_tuple else out
                 query = args[0] if is_qwen4 else hidden
                 if self._should_capture and _cap:
                     self._capture_hidden = query.detach()
+                if self._capture_tap_queries is not None:
+                    self._capture_tap_queries[_t] = query.detach()
                 if not self._enabled:
+                    return out
+                if self._active_overrides is None and self.config.memory_read_mode == "span":
                     return out
                 delta = self.memory.read(query, _t, slot_overrides=self._active_overrides)
                 result = hidden + delta
@@ -372,6 +378,22 @@ class AdharaEMGraft(nn.Module):
         graft_logits = self._forward_logits(input_ids).float()
         return float((graft_logits - base_logits).abs().max().item())
 
+    @contextmanager
+    def _pure_base_mode(self) -> Iterator[None]:
+        """Temporarily disable both memory injection and skill bifurcations for drift-free probing."""
+        prev_enabled = self._enabled
+        prev_bif = {path: adapter.enabled for path, adapter in self.bifurcations.items()}
+        self._enabled = False
+        for adapter in self.bifurcations.values():
+            adapter.enabled = False
+        try:
+            yield
+        finally:
+            self._enabled = prev_enabled
+            for path, was_on in prev_bif.items():
+                if path in self.bifurcations:
+                    self.bifurcations[path].enabled = was_on
+
     def observe_user_turn(
         self,
         input_ids: torch.Tensor,
@@ -380,15 +402,16 @@ class AdharaEMGraft(nn.Module):
         allow_write: bool = True,
         differentiable: bool = False,
         commit: bool = False,
+        span_token_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         if not allow_write:
             return {"wrote": False, "committed": 0, "max_beta": 0.0, "candidate": {}, "overrides": None}
 
-        # Always extract frozen base hidden states without building a giant base autograd graph.
+        # Extract pure frozen-base hidden states so neither skill branches nor existing slots skew write gating.
         self._capture_hidden = None
         self._should_capture = True
         try:
-            with torch.no_grad():
+            with self._pure_base_mode(), torch.no_grad():
                 self._forward_logits(input_ids, attention_mask=attention_mask)
         finally:
             self._should_capture = False
@@ -418,7 +441,17 @@ class AdharaEMGraft(nn.Module):
                 self.memory,
                 threshold=self.config.write_gate_threshold,
             )
-            committed = self.memory.commit_candidate(candidate) if (commit and candidate) else 0
+            if span_token_ids is None:
+                if attention_mask is not None:
+                    mask0 = attention_mask[0].bool().tolist()
+                    raw_ids = [int(tok) for tok, keep in zip(input_ids[0].tolist(), mask0) if keep]
+                else:
+                    raw_ids = [int(tok) for tok in input_ids[0].tolist()]
+            else:
+                raw_ids = [int(tok) for tok in span_token_ids]
+            committed = (
+                self.memory.commit_candidate(candidate, span_token_ids=raw_ids) if (commit and candidate) else 0
+            )
             max_beta = float(proposals["slot_betas"].max().item()) if proposals["slot_betas"].numel() else 0.0
             return {
                 "wrote": bool(candidate),
@@ -429,6 +462,98 @@ class AdharaEMGraft(nn.Module):
                 "overrides": None,
                 "candidate": candidate,
             }
+
+    @torch.no_grad()
+    def retrieve_memory_spans(
+        self,
+        query_ids: torch.Tensor,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        top_k: int | None = None,
+        min_weight: float | None = None,
+        min_cosine: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Route a cold-start query via trained neural keys and return matching verbatim token spans."""
+        if not self.memory.slot_spans or not bool((self.memory.active_mask & self.memory.slot_occupied).any().item()):
+            return []
+
+        k_req = self.config.memory_top_k if top_k is None else int(top_k)
+        w_thr = self.config.span_retrieve_min_weight if min_weight is None else float(min_weight)
+        c_thr = self.config.span_retrieve_min_cosine if min_cosine is None else float(min_cosine)
+
+        self._capture_tap_queries = {}
+        try:
+            with self._pure_base_mode():
+                self._forward_logits(query_ids, attention_mask=attention_mask)
+            captured = dict(self._capture_tap_queries)
+        finally:
+            self._capture_tap_queries = None
+
+        if not captured:
+            return []
+
+        if attention_mask is not None:
+            last_idx = max(0, int(attention_mask[0].long().sum().item()) - 1)
+        else:
+            last_idx = max(0, int(query_ids.shape[1]) - 1)
+
+        scales = self.memory.layer_scales.detach().abs().float().tolist()
+        scale_sum = sum(scales[t] for t in captured)
+        slot_w: dict[int, float] = {}
+        slot_c: dict[int, float] = {}
+        for tap_idx, h_q in captured.items():
+            tap_weight = (scales[tap_idx] / scale_sum) if scale_sum > 1e-8 else (1.0 / len(captured))
+            h_last = h_q[0, min(last_idx, h_q.shape[1] - 1)]
+            for sid, w, cos in self.memory.query_slots(h_last, top_k=k_req):
+                if sid not in self.memory.slot_spans:
+                    continue
+                slot_w[sid] = slot_w.get(sid, 0.0) + tap_weight * w
+                slot_c[sid] = max(slot_c.get(sid, -2.0), cos)
+
+        ranked: list[dict[str, Any]] = []
+        for sid, agg_w in slot_w.items():
+            best_cos = slot_c[sid]
+            if agg_w >= w_thr and best_cos >= c_thr:
+                ranked.append(
+                    {
+                        "slot_id": sid,
+                        "weight": agg_w,
+                        "cosine": best_cos,
+                        "token_ids": list(self.memory.slot_spans[sid]),
+                    }
+                )
+        ranked.sort(key=lambda item: (item["weight"], item["cosine"]), reverse=True)
+        return ranked[: max(1, k_req)]
+
+    @torch.no_grad()
+    def build_memory_augmented_ids(
+        self,
+        query_ids: torch.Tensor,
+        *,
+        sep_ids: list[int] | None = None,
+        attention_mask: torch.Tensor | None = None,
+        top_k: int | None = None,
+        min_weight: float | None = None,
+        min_cosine: float | None = None,
+    ) -> tuple[torch.Tensor, list[dict[str, Any]]]:
+        """Prepend top-K neurally recalled verbatim spans ahead of query_ids (exact identity if none match)."""
+        recalled = self.retrieve_memory_spans(
+            query_ids,
+            attention_mask=attention_mask,
+            top_k=top_k,
+            min_weight=min_weight,
+            min_cosine=min_cosine,
+        )
+        if not recalled:
+            return query_ids, []
+        sep = [int(t) for t in sep_ids] if sep_ids else []
+        prefix: list[int] = []
+        for item in recalled:
+            prefix.extend(item["token_ids"])
+            if sep:
+                prefix.extend(sep)
+        prefix_t = torch.tensor([prefix], device=query_ids.device, dtype=query_ids.dtype)
+        return torch.cat([prefix_t, query_ids], dim=1), recalled
 
     def brain_param_count(self) -> int:
         total = sum(p.numel() for p in self.memory.parameters()) + sum(p.numel() for p in self.write_head.parameters())
@@ -447,6 +572,7 @@ class AdharaEMGraft(nn.Module):
             "base_model_id": self.config.base_model_id,
             "memory": {k: v.detach().cpu() for k, v in self.memory.state_dict().items()},
             "write_head": {k: v.detach().cpu() for k, v in self.write_head.state_dict().items()},
+            "slot_spans": {str(k): list(v) for k, v in self.memory.slot_spans.items()},
             "bifurcations": {path: adapter.child_state_dict() for path, adapter in self.bifurcations.items()},
         }
         torch.save(payload, target / "brain.pt")
@@ -457,7 +583,12 @@ class AdharaEMGraft(nn.Module):
         payload = torch.load(src / "brain.pt", map_location="cpu", weights_only=True)
         if payload.get("format") != "adhara_em_brain_v1":
             raise ValueError(f"unsupported brain pack format: {payload.get('format')!r}")
-        self.memory.load_state_dict(payload["memory"], strict=True)
+        mem_sd = dict(payload["memory"])
+        if "slot_betas" not in mem_sd:
+            # Backward-compatible with V1/V2 brain packs saved before per-slot beta logging.
+            mem_sd["slot_betas"] = torch.ones(self.memory.n_slots, dtype=torch.float32)
+        self.memory.load_state_dict(mem_sd, strict=True)
+        self.memory.slot_spans = {int(k): [int(t) for t in v] for k, v in payload.get("slot_spans", {}).items()}
         self.write_head.load_state_dict(payload["write_head"], strict=True)
         for path, sd in payload.get("bifurcations", {}).items():
             adapter = self.bifurcations.get(path)

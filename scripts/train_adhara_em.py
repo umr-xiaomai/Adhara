@@ -117,8 +117,10 @@ def _eval_episodes(
     baseline_nll: list[float] = []
     pos_hits: list[bool] = []
     pos_writes = 0
+    pos_span_recalls = 0
     neg_false = 0
     neg_total = 0
+    sep_ids = tokenizer.encode("\n", add_special_tokens=False)
     try:
         for row in episodes:
             graft.memory.load_state_dict(memory_state)
@@ -128,7 +130,21 @@ def _eval_episodes(
             obs = graft.observe_user_turn(teach_ids, allow_write=True, differentiable=False, commit=True)
             if should_write:
                 pos_writes += int(obs["committed"] > 0)
-                ce, _ = _text_nll(graft, tokenizer, row["query"], row["answer"], device, first_token_hit=pos_hits)
+                if graft.config.memory_read_mode == "span":
+                    p_ids = tokenizer.encode(row["query"], add_special_tokens=True)
+                    a_ids = tokenizer.encode(row["answer"], add_special_tokens=False)
+                    q_t = torch.tensor([p_ids], device=device, dtype=torch.long)
+                    aug_q, recalled = graft.build_memory_augmented_ids(q_t, sep_ids=sep_ids)
+                    pos_span_recalls += int(bool(recalled))
+                    full = torch.cat([aug_q, torch.tensor([a_ids], device=device, dtype=torch.long)], dim=1)
+                    logits = graft(full).float()
+                    start = max(0, int(aug_q.shape[1]) - 1)
+                    pred = logits[:, start : start + len(a_ids), :]
+                    tgt = torch.tensor([a_ids], device=pred.device, dtype=torch.long)
+                    ce = F.cross_entropy(pred.reshape(-1, pred.shape[-1]), tgt.reshape(-1))
+                    pos_hits.append(int(pred[0, 0].argmax().item()) == a_ids[0])
+                else:
+                    ce, _ = _text_nll(graft, tokenizer, row["query"], row["answer"], device, first_token_hit=pos_hits)
                 pos_nll.append(float(ce.item()))
                 with _without_memory(graft):
                     base_ce, _ = _text_nll(graft, tokenizer, row["query"], row["answer"], device)
@@ -138,6 +154,7 @@ def _eval_episodes(
                 neg_false += int(obs["committed"] > 0)
     finally:
         graft.memory.load_state_dict(memory_state)
+        graft.memory.clear_writable_slots()
         graft.memory.train(memory_training)
         graft.write_head.train(write_head_training)
 
@@ -145,9 +162,11 @@ def _eval_episodes(
     mean_nll = sum(pos_nll) / pos_total if pos_total else None
     mean_baseline_nll = sum(baseline_nll) / pos_total if pos_total else None
     return {
+        "memory_read_mode": graft.config.memory_read_mode,
         "positive_total": pos_total,
         "positive_writes": pos_writes,
         "positive_write_rate": pos_writes / pos_total if pos_total else None,
+        "positive_span_recalls": pos_span_recalls,
         "positive_first_token_hits": sum(pos_hits),
         "positive_mean_nll": mean_nll,
         "baseline_positive_mean_nll": mean_baseline_nll,
@@ -245,6 +264,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--memory-value-rank", type=int, default=None)
     parser.add_argument("--write-slot-dim", type=int, default=None)
+    parser.add_argument("--memory-read-mode", choices=("span", "latent", "hybrid"), default=None)
     parser.add_argument("--save-every", type=int, default=0)
     parser.add_argument("--no-4bit", action="store_true")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -261,6 +281,8 @@ def main(argv: list[str] | None = None) -> int:
         overrides["memory_value_rank"] = int(args.memory_value_rank)
     if args.write_slot_dim is not None:
         overrides["write_slot_dim"] = int(args.write_slot_dim)
+    if args.memory_read_mode is not None:
+        overrides["memory_read_mode"] = str(args.memory_read_mode)
     cfg = EMConfig.from_preset(args.preset, **overrides)
     device = torch.device(args.device)
 
