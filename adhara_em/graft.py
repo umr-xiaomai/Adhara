@@ -508,7 +508,7 @@ class AdharaEMGraft(nn.Module):
                 if sid not in self.memory.slot_spans:
                     continue
                 slot_w[sid] = slot_w.get(sid, 0.0) + tap_weight * w
-                slot_c[sid] = max(slot_c.get(sid, -2.0), cos)
+                slot_c[sid] = slot_c.get(sid, 0.0) + tap_weight * cos
 
         ranked: list[dict[str, Any]] = []
         for sid, agg_w in slot_w.items():

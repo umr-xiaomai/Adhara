@@ -419,9 +419,14 @@ def test_em_v31_span_router_contrastive_multifact_and_null_rejection():
         batch_size=8,
         lr=1e-2,
         gate_weight=1.0,
+        dropout=0.0,
+        max_null_logit=2.4,
         seed=77,
     )
     assert stats["optimizer_steps"] > 0 and stats["final_loss"] < stats["initial_loss"]
+    # Uniform frozen tap ensemble: no winner-take-all collapse and null_logit stays bounded.
+    assert all(abs(s - 0.5) < 1e-4 for s in stats["layer_scales"])
+    assert 0.5 <= stats["null_logit"] <= 2.4 + 1e-4
 
     # Commit two distinct facts into separate slots and verify clean selective retrieval + unrelated rejection.
     graft.memory.clear_writable_slots()
