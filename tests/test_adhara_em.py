@@ -372,6 +372,88 @@ def test_em_v3_pure_base_observe_and_paged_span_recall_and_v2_compat(tmp_path):
     compat_graft.remove_hooks()
 
 
+def test_em_v31_span_router_contrastive_multifact_and_null_rejection():
+    from scripts.train_adhara_em import _train_span_router
+
+    class _CharTok:
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            ids = [1 + (ord(ch) % 60) for ch in text[:16]]
+            return ([62] + ids) if add_special_tokens else ids
+
+    torch.manual_seed(77)
+    base = _TinyMoELM()
+    cfg = EMConfig.from_preset(
+        "tiny_test",
+        memory_read_mode="span",
+        span_retrieve_min_weight=0.25,
+        span_retrieve_min_cosine=0.20,
+    )
+    graft = AdharaEMGraft(base, cfg)
+    tok = _CharTok()
+
+    # Two distinct fact pairs (with overwrite phrasing sharing the same query) + negatives + unrelated anchors.
+    # Use distinct final tokens because _TinyMoELM is position-wise without cross-token attention.
+    episodes = [
+        {"teach": "cat_name_alpha_1", "query": "ask_cat_q1", "answer": "alpha", "should_write": True},
+        {"teach": "cat_rename_beta_2", "query": "ask_cat_q1", "answer": "beta", "should_write": True},
+        {"teach": "proj_code_star_3", "query": "ask_proj_q2", "answer": "star", "should_write": True},
+        {"teach": "city_home_oslo_4", "query": "ask_city_q3", "answer": "oslo", "should_write": True},
+        {"teach": "food_like_pear_5", "query": "ask_food_q4", "answer": "pear", "should_write": True},
+        {"teach": "neg_chitchat_h6", "query": "", "answer": "", "should_write": False},
+        {"teach": "neg_question_w7", "query": "", "answer": "", "should_write": False},
+        {"teach": "neg_hypo_maybe8", "query": "", "answer": "", "should_write": False},
+        {"teach": "neg_world_pari9", "query": "", "answer": "", "should_write": False},
+    ]
+    anchors = [
+        {"prompt": "anchor_capital_u", "answer": "paris"},
+        {"prompt": "anchor_python_v", "answer": "length"},
+    ]
+
+    stats = _train_span_router(
+        graft,
+        tok,
+        episodes,
+        anchors,
+        torch.device("cpu"),
+        epochs=60,
+        batch_size=8,
+        lr=1e-2,
+        gate_weight=1.0,
+        seed=77,
+    )
+    assert stats["optimizer_steps"] > 0 and stats["final_loss"] < stats["initial_loss"]
+
+    # Commit two distinct facts into separate slots and verify clean selective retrieval + unrelated rejection.
+    graft.memory.clear_writable_slots()
+    t_cat = torch.tensor([tok.encode("cat_name_alpha_1")], dtype=torch.long)
+    t_proj = torch.tensor([tok.encode("proj_code_star_3")], dtype=torch.long)
+    t_neg = torch.tensor([tok.encode("neg_chitchat_h6")], dtype=torch.long)
+
+    o_cat = graft.observe_user_turn(t_cat, allow_write=True, commit=True)
+    o_proj = graft.observe_user_turn(t_proj, allow_write=True, commit=True)
+    o_neg = graft.observe_user_turn(t_neg, allow_write=True, commit=True)
+    assert o_cat["committed"] >= 1 and o_proj["committed"] >= 1 and o_neg["committed"] == 0
+
+    q_cat = torch.tensor([tok.encode("ask_cat_q1")], dtype=torch.long)
+    q_proj = torch.tensor([tok.encode("ask_proj_q2")], dtype=torch.long)
+    q_unrel = torch.tensor([tok.encode("anchor_capital_u")], dtype=torch.long)
+
+    rec_cat = graft.retrieve_memory_spans(q_cat)
+    rec_proj = graft.retrieve_memory_spans(q_proj)
+    rec_unrel = graft.retrieve_memory_spans(q_unrel)
+    assert rec_cat and rec_cat[0]["token_ids"] == t_cat[0].tolist()
+    assert rec_proj and rec_proj[0]["token_ids"] == t_proj[0].tolist()
+    assert rec_unrel == []
+
+    # Same-query overwrite phrase must write and replace the cat slot cleanly.
+    t_cat2 = torch.tensor([tok.encode("cat_rename_beta_2")], dtype=torch.long)
+    o_cat2 = graft.observe_user_turn(t_cat2, allow_write=True, commit=True)
+    assert o_cat2["committed"] >= 1
+    rec_cat_after = graft.retrieve_memory_spans(q_cat)
+    assert rec_cat_after and rec_cat_after[0]["token_ids"] == t_cat2[0].tolist()
+    graft.remove_hooks()
+
+
 def test_em_conflict_calibration_and_causal_audits():
     g = torch.tensor([1.0, 2.0, -1.0])
     assert compute_conflict_score(g, g) == 0.0

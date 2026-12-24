@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import random
 import sys
 from collections import deque
 from contextlib import contextmanager
@@ -194,6 +195,241 @@ def _log_step(mode: str, step: int, steps: int, started: float, loss: float, gra
     )
 
 
+@torch.no_grad()
+def _extract_pure_base_write_seq(
+    graft: AdharaEMGraft,
+    input_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Extract pure frozen-base lm_head/last-tap sequence hidden states (1, T, D) on CPU FP16."""
+    graft._capture_hidden = None
+    graft._should_capture = True
+    try:
+        with graft._pure_base_mode():
+            graft._forward_logits(input_ids)
+    finally:
+        graft._should_capture = False
+    if graft._capture_hidden is None:
+        raise RuntimeError("failed to capture pure-base write sequence hidden states")
+    seq = graft._capture_hidden[0].detach().to(device="cpu", dtype=torch.float16)
+    graft._capture_hidden = None
+    return seq
+
+
+@torch.no_grad()
+def _extract_pure_base_query_taps(
+    graft: AdharaEMGraft,
+    input_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Extract pure frozen-base last-token tap query states (n_taps, D) on CPU FP16."""
+    graft._capture_tap_queries = {}
+    try:
+        with graft._pure_base_mode():
+            graft._forward_logits(input_ids)
+        captured = dict(graft._capture_tap_queries)
+    finally:
+        graft._capture_tap_queries = None
+    n_taps = len(graft.config.tap_layers)
+    if len(captured) != n_taps:
+        raise RuntimeError(f"expected {n_taps} tap captures, got {len(captured)}")
+    taps = [captured[t][0, -1].detach().to(device="cpu", dtype=torch.float16) for t in range(n_taps)]
+    return torch.stack(taps, dim=0)
+
+
+def _pad_write_batch(
+    seqs: list[torch.Tensor],
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    max_len = max(int(s.shape[0]) for s in seqs)
+    d_model = int(seqs[0].shape[-1])
+    out = torch.zeros((len(seqs), max_len, d_model), device=device, dtype=torch.float32)
+    mask = torch.zeros((len(seqs), max_len), device=device, dtype=torch.bool)
+    for i, seq in enumerate(seqs):
+        t_len = int(seq.shape[0])
+        out[i, :t_len].copy_(seq.to(device=device, dtype=torch.float32))
+        mask[i, :t_len] = True
+    return out, mask
+
+
+def _train_span_router(
+    graft: AdharaEMGraft,
+    tokenizer: Any,
+    episodes: list[dict[str, Any]],
+    anchors: list[dict[str, Any]],
+    device: torch.device,
+    *,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    gate_weight: float,
+    seed: int,
+) -> dict[str, Any]:
+    """Fast no-base-backward contrastive router + pure-base write-head trainer for V3 span recall."""
+    started = perf_counter()
+    pos_teach_seqs: list[torch.Tensor] = []
+    pos_query_taps: list[torch.Tensor] = []
+    pos_query_keys: list[str] = []
+    neg_teach_seqs: list[torch.Tensor] = []
+    unrel_query_taps: list[torch.Tensor] = []
+
+    for row in episodes:
+        should_write = bool(row.get("should_write", True))
+        t_ids = torch.tensor([tokenizer.encode(row["teach"], add_special_tokens=True)], device=device, dtype=torch.long)
+        if should_write:
+            q_ids = torch.tensor([tokenizer.encode(row["query"], add_special_tokens=True)], device=device, dtype=torch.long)
+            pos_teach_seqs.append(_extract_pure_base_write_seq(graft, t_ids))
+            pos_query_taps.append(_extract_pure_base_query_taps(graft, q_ids))
+            pos_query_keys.append(str(row["query"]).strip().lower())
+        else:
+            neg_teach_seqs.append(_extract_pure_base_write_seq(graft, t_ids))
+            if len(unrel_query_taps) < 600:
+                unrel_query_taps.append(_extract_pure_base_query_taps(graft, t_ids))
+
+    for row in anchors:
+        a_ids = torch.tensor([tokenizer.encode(row["prompt"], add_special_tokens=True)], device=device, dtype=torch.long)
+        neg_teach_seqs.append(_extract_pure_base_write_seq(graft, a_ids))
+        unrel_query_taps.append(_extract_pure_base_query_taps(graft, a_ids))
+
+    if not pos_teach_seqs or not neg_teach_seqs:
+        raise ValueError("span-router requires both positive and negative episodes")
+
+    cache_seconds = round(perf_counter() - started, 3)
+    pos_q_all = torch.stack(pos_query_taps, dim=0)  # (N_pos, n_taps, D)
+    unrel_q_all = torch.stack(unrel_query_taps, dim=0) if unrel_query_taps else None
+
+    # Train only routing/write parameters; keep frozen storage buffers and skill bifurcations untouched.
+    graft.memory.keys.requires_grad_(False)
+    graft.memory.values_down.requires_grad_(False)
+    graft.memory.value_up.weight.requires_grad_(False)
+    train_params = [
+        graft.memory.q_proj.weight,
+        graft.memory.null_logit,
+        graft.memory.layer_scales,
+        *graft.write_head.parameters(),
+    ]
+    opt = torch.optim.AdamW(train_params, lr=lr, weight_decay=1e-4)
+    rng = random.Random(seed)
+    n_pos = len(pos_teach_seqs)
+    n_neg = len(neg_teach_seqs)
+    n_unrel = int(unrel_q_all.shape[0]) if unrel_q_all is not None else 0
+    bsz = max(2, min(int(batch_size), n_pos))
+    steps_per_epoch = max(1, (n_pos + bsz - 1) // bsz)
+    total_steps = max(1, int(epochs) * steps_per_epoch)
+    warmup_steps = min(50, max(1, total_steps // 10))
+    n_taps = len(graft.config.tap_layers)
+
+    graft.memory.train()
+    graft.write_head.train()
+    loss_history: list[float] = []
+    step_idx = 0
+    for _ep in range(max(1, int(epochs))):
+        pos_order = list(range(n_pos))
+        rng.shuffle(pos_order)
+        for start in range(0, n_pos, bsz):
+            batch_pos = pos_order[start : start + bsz]
+            if len(batch_pos) < 2:
+                continue
+            batch_neg = [rng.randrange(n_neg) for _ in range(len(batch_pos))]
+
+            if step_idx < warmup_steps:
+                cur_lr = lr * float(step_idx + 1) / float(warmup_steps)
+            else:
+                prog = float(step_idx - warmup_steps) / float(max(1, total_steps - warmup_steps))
+                cur_lr = lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+            for pg in opt.param_groups:
+                pg["lr"] = cur_lr
+
+            opt.zero_grad(set_to_none=True)
+            pos_h, pos_mask = _pad_write_batch([pos_teach_seqs[i] for i in batch_pos], device)
+            neg_h, neg_mask = _pad_write_batch([neg_teach_seqs[i] for i in batch_neg], device)
+
+            pos_prop = graft.write_head.propose(pos_h, token_mask=pos_mask)
+            neg_prop = graft.write_head.propose(neg_h, token_mask=neg_mask)
+
+            pos_betas = pos_prop["slot_betas"]  # (B, M)
+            neg_betas = neg_prop["slot_betas"]  # (B, M)
+            pos_peak = pos_betas.amax(dim=-1).clamp(1e-6, 1.0 - 1e-6)
+            neg_peak = neg_betas.amax(dim=-1).clamp(1e-6, 1.0 - 1e-6)
+            gate_pos = F.binary_cross_entropy(pos_peak, torch.ones_like(pos_peak))
+            gate_neg = F.binary_cross_entropy(neg_peak, torch.zeros_like(neg_peak)) + 0.5 * neg_betas.pow(2).mean()
+            # Encourage crisp single-slot commitment so overwrites cleanly reuse 1 slot.
+            slot_sparsity = (pos_betas.sum(dim=-1) - pos_peak).clamp(min=0.0).mean()
+            gate_loss = gate_pos + gate_neg + 0.1 * slot_sparsity
+
+            # Soft-dominant key per positive episode (tracks the highest-beta committed slot).
+            slot_w = F.softmax(pos_betas * 10.0, dim=-1).unsqueeze(-1)
+            k_batch = F.normalize((slot_w * pos_prop["slot_keys"]).sum(dim=1), dim=-1, eps=1e-6)  # (B, K)
+            b_cur = k_batch.shape[0]
+            log_beta = torch.log(pos_peak.clamp(min=1e-4, max=1.0))  # (B,)
+
+            q_taps_b = pos_q_all[batch_pos].to(device=device, dtype=torch.float32)  # (B, n_taps, D)
+            scales_abs = graft.memory.layer_scales.abs().float() + 1e-3
+            tap_weights = scales_abs / scales_abs.sum()
+
+            nce_loss = k_batch.new_zeros(())
+            null_loss = k_batch.new_zeros(())
+            unrel_q_b = None
+            if unrel_q_all is not None and n_unrel > 0:
+                u_idx = [rng.randrange(n_unrel) for _ in range(min(b_cur, n_unrel))]
+                unrel_q_b = unrel_q_all[u_idx].to(device=device, dtype=torch.float32)
+
+            q_labels = [pos_query_keys[i] for i in batch_pos]
+            same_pairs = [
+                (i, j) for i in range(b_cur) for j in range(i + 1, b_cur) if q_labels[i] == q_labels[j]
+            ]
+            collision_mask = torch.zeros((b_cur, b_cur), device=device, dtype=torch.bool)
+            for ia, ib in same_pairs:
+                collision_mask[ia, ib] = True
+                collision_mask[ib, ia] = True
+
+            targets_pos = torch.arange(b_cur, device=device, dtype=torch.long)
+            null_col_pos = graft.memory.null_logit.float().expand(b_cur, 1)
+            for t in range(n_taps):
+                q_t = F.normalize(graft.memory.q_proj(q_taps_b[:, t, :].to(graft.memory.q_proj.weight)).float(), dim=-1, eps=1e-6)
+                cos_mat = q_t @ k_batch.T  # (B, B)
+                logits_pos = (cos_mat * 12.0 + log_beta.unsqueeze(0)).masked_fill(collision_mask, -1e9)
+                logits_full = torch.cat([logits_pos, null_col_pos], dim=-1)  # (B, B+1)
+                nce_loss = nce_loss + tap_weights[t] * F.cross_entropy(logits_full, targets_pos)
+                if unrel_q_b is not None:
+                    u_cur = unrel_q_b.shape[0]
+                    uq_t = F.normalize(graft.memory.q_proj(unrel_q_b[:, t, :].to(graft.memory.q_proj.weight)).float(), dim=-1, eps=1e-6)
+                    u_cos = uq_t @ k_batch.T  # (U, B)
+                    u_logits = torch.cat(
+                        [u_cos * 12.0 + log_beta.unsqueeze(0), graft.memory.null_logit.float().expand(u_cur, 1)],
+                        dim=-1,
+                    )
+                    u_tgt = torch.full((u_cur,), b_cur, device=device, dtype=torch.long)
+                    u_hinge = F.relu(u_cos - 0.08).pow(2).mean()
+                    null_loss = null_loss + tap_weights[t] * (F.cross_entropy(u_logits, u_tgt) + 2.0 * u_hinge)
+
+            # Align keys of any same-query episodes in the batch so overwrites hit the same slot.
+            align_loss = k_batch.new_zeros(())
+            if same_pairs:
+                idx_a = torch.tensor([p[0] for p in same_pairs], device=device, dtype=torch.long)
+                idx_b = torch.tensor([p[1] for p in same_pairs], device=device, dtype=torch.long)
+                align_loss = (1.0 - (k_batch[idx_a] * k_batch[idx_b]).sum(dim=-1)).mean()
+
+            loss = gate_weight * gate_loss + nce_loss + null_loss + 0.5 * align_loss
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(train_params, 1.0)
+            opt.step()
+            loss_history.append(float(loss.detach().item()))
+            step_idx += 1
+
+    graft.memory.eval()
+    graft.write_head.eval()
+    return {
+        "cached_pos": n_pos,
+        "cached_neg": n_neg,
+        "cached_unrel_queries": n_unrel,
+        "cache_seconds": cache_seconds,
+        "train_seconds": round(perf_counter() - started - cache_seconds, 3),
+        "optimizer_steps": step_idx,
+        "initial_loss": loss_history[0] if loss_history else None,
+        "final_loss": loss_history[-1] if loss_history else None,
+        "null_logit": round(float(graft.memory.null_logit.detach().item()), 4),
+    }
+
+
 def _collect_dual_grads_and_states(
     graft: AdharaEMGraft,
     tokenizer: Any,
@@ -246,7 +482,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Audit and train Adhara-EM adapters on a frozen MoE backbone")
     parser.add_argument("--preset", choices=("35b_a3b", "35b_a3b_q36", "tiny_test"), default="35b_a3b")
     parser.add_argument("--base-model", type=str, default="", help="Override HuggingFace model ID or local path")
-    parser.add_argument("--mode", choices=("audit", "write-head", "skill-evolve", "eval"), required=True)
+    parser.add_argument("--mode", choices=("audit", "write-head", "span-router", "skill-evolve", "eval"), required=True)
     parser.add_argument("--brain-in", type=Path, default=None)
     parser.add_argument("--brain-out", type=Path, default=None)
     parser.add_argument("--episodes", type=Path, default=None, help="JSONL with teach/query/answer/should_write")
@@ -261,6 +497,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-gpu-gb", type=int, default=36)
     parser.add_argument("--max-cpu-gb", type=int, default=80)
     parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--memory-value-rank", type=int, default=None)
     parser.add_argument("--write-slot-dim", type=int, default=None)
@@ -385,6 +623,26 @@ def main(argv: list[str] | None = None) -> int:
         report["write_head_grad_steps"] = grad_steps
         report["initial_loss"] = losses[0]
         report["final_loss"] = losses[-1]
+        if args.eval_episodes is not None:
+            report["eval"] = _eval_episodes(graft, tokenizer, _read_jsonl(args.eval_episodes), device)
+    elif args.mode == "span-router":
+        episodes = _read_jsonl(args.episodes)
+        anchors = _read_jsonl(args.anchors)
+        if not episodes:
+            raise ValueError("--episodes JSONL is required for --mode span-router")
+        graft.config.memory_read_mode = "span"
+        report["span_router"] = _train_span_router(
+            graft,
+            tokenizer,
+            episodes,
+            anchors,
+            device,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            gate_weight=args.gate_weight,
+            seed=args.seed,
+        )
         if args.eval_episodes is not None:
             report["eval"] = _eval_episodes(graft, tokenizer, _read_jsonl(args.eval_episodes), device)
     elif args.mode == "skill-evolve":

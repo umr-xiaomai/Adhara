@@ -262,10 +262,12 @@ class EMOnlineWriteHead(nn.Module):
         bank: SharedPagedMemoryBank,
         *,
         threshold: float,
+        overwrite_cosine: float | None = None,
     ) -> dict[int, tuple[torch.Tensor, torch.Tensor, float]]:
         keys = proposals["slot_keys"][0]
         vals = proposals["slot_values"][0]
         betas = proposals["slot_betas"][0]
+        overwrite_thr = bank.cfg.overwrite_cosine_threshold if overwrite_cosine is None else float(overwrite_cosine)
         occ_mask = bank.slot_occupied[: bank.n_writable].clone()
         same_turn_mask = torch.zeros_like(occ_mask)
         w_keys = F.normalize(bank.keys[: bank.n_writable].float(), dim=-1, eps=1e-6)
@@ -280,7 +282,7 @@ class EMOnlineWriteHead(nn.Module):
             if bool(prior_occ.any().item()):
                 cos = (w_keys @ k_m).masked_fill(~prior_occ, -2.0)
                 best_idx = int(cos.argmax().item())
-                if float(cos[best_idx].item()) > 0.92:
+                if float(cos[best_idx].item()) > overwrite_thr:
                     chosen = best_idx
             if chosen is None:
                 free = torch.nonzero(~occ_mask, as_tuple=False).squeeze(-1)

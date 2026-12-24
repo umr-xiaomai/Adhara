@@ -29,6 +29,7 @@ class EMConfig:
     write_slots: int = 4
     write_slot_dim: int = 128
     write_gate_threshold: float = 0.5
+    overwrite_cosine_threshold: float = 0.80
     bifurcation_rank: int = 64
     max_bifurcation_children: int = 128
     bifurcation_delta: float = 0.05
@@ -52,6 +53,8 @@ class EMConfig:
             raise ValueError("memory_read_mode must be one of 'span', 'latent', 'hybrid'")
         if self.max_span_tokens < 1:
             raise ValueError("max_span_tokens must be positive")
+        if not -1.0 < self.overwrite_cosine_threshold < 1.0:
+            raise ValueError("overwrite_cosine_threshold must be in (-1, 1)")
 
     @classmethod
     def from_preset(cls, name: str, **overrides: Any) -> EMConfig:
