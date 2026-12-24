@@ -5,17 +5,21 @@
 
 ## 1. 工作区与保护边界
 
-- 主源码：[Adhara-SRG](<D:/Adhara-main/Adhara-main/README_ZH.md>)。
+- 主源码：[Adhara-SRG](<README_ZH.md>)。
   外层目录只包了一层同名目录；此源码快照没有 Git 元数据，不能声称有可用的 Git diff。
   原生 SRG 是纯 PyTorch、无固定层栈、自路由单元池；EM 是另一条冻结开源基座路线。
   本次只做原生 SRG 的实验性训练侧扩展，不下载 EM 基座。
-- 参考：[GWT-MVP](<D:/Eden v2-2/gwt_mvp/README.md>) 有大量已有未提交改动，只读。
-- 旁路：[inheritance research](<D:/Eden v2-2/gwt_inheritance_research/research/inheritance/README.md>)
+- 参考：[GWT-MVP](<gwt_mvp/README.md>) 有大量已有未提交改动，只读。
+- 旁路：[inheritance research](<gwt_inheritance_research/research/inheritance/README.md>)
   是独立工作树，检查时干净，HEAD 为 `f7bab82c`。只读，不在其中产生新训练产物。
 - 初始默认 Python 为 PyTorch `2.12.1+cpu`，没有 CUDA/XPU 后端；这是环境差异，
-  **不是硬件不能训练**。用户提供的 [XPU 环境](<D:/MiniMind%20MoE/xpu-venv>) 为
+  **不是硬件不能训练**。用户提供的 [XPU 环境](<xpu-venv>) 为
   Python 3.12.10 / PyTorch `2.9.1+xpu`，已识别 Intel Arc B370，矩阵反向及真实 SRG
   前向、反向、贪心生成冒烟通过。没有修改/升级该环境。
+- 说明：`gwt_mvp/`、`gwt_inheritance_research/` 与 `xpu-venv` 均为**仓库外**的本地私有研究树 /
+  环境，不在本版本库内；正文中的这类链接只是标明来源的相对占位，克隆本仓库后并不存在。
+  仓库内路径（`adhara_core/`、`scripts/`、`tests/` 等）可直接打开；`work/` 下的实验产物被
+  `.gitignore` 排除，同样不在版本库中。复现命令里的 `<xpu-venv>` 请替换为你自己的 XPU 虚拟环境。
 - 项目内新建隔离测试环境，复用系统 CPU PyTorch，只补齐 pytest 和源码策略检查依赖。
   原测试基线：162 passed，1 条第三方 pytest 弃用警告，263.68 秒。
 
@@ -23,52 +27,52 @@
 
 | 机制 | 实际源码依据 | 本次选择 | 边界 |
 |---|---|---|---|
-| 觉醒学习与离线整合分开 | [实际 sleep](<D:/Eden v2-2/gwt_mvp/experiments/eden_agent.py#L1593-L1726>) | 固定预算、固定时刻的监督 rehearsal | 原实现训练世界模型/自模型，本次训练语言 CE；不是 RL 轨迹重用 |
-| 预测误差参与竞争 | [Competition](<D:/Eden v2-2/gwt_mvp/models/competition.py#L243-L286>) | 训练样本平均 token NLL 的 EMA 排序、20% 均匀覆盖 | 这是目标侧新假设；参考 buffer **并无**误差加权采样 |
-| 同底座、配对、清洁出生 | [旧协议](<D:/Eden v2-2/gwt_inheritance_research/research/inheritance/protocol.md#L13-L51>)、[重建](<D:/Eden v2-2/gwt_inheritance_research/research/inheritance/runtime.py#L63-L112>) | 同 checkpoint 克隆四组、相同新任务顺序、独立进程冷启 | 样本不是独立种子，不能把几十道题当几十次独立实验 |
-| 神经增量压缩与结构打乱对照 | [旧 codec](<D:/Eden v2-2/gwt_inheritance_research/research/inheritance/genome.py#L140-L167>) | 附加 int8 delta 存储保真诊断 | 共享底座另计；解码仍为 FP32，不是推理量化或学习效率收益 |
-| 点火、累积、不应期 | [Ignition](<D:/Eden v2-2/gwt_mvp/models/ignition.py#L142-L367>) | 暂不接入主路由 | SRG 已有球面路由、重访阻尼；引入会改变缓存/因果/计算预算 |
-| 重复/一致性后概念晋升 | [视觉候选](<D:/Eden v2-2/gwt_mvp/models/visual_concepts.py#L474-L539>) | 暂不迁移 | 视觉逐维距离不能直接套球面 LM 潜空间；须按独立上下文去重 |
+| 觉醒学习与离线整合分开 | [实际 sleep](<gwt_mvp/experiments/eden_agent.py#L1593-L1726>) | 固定预算、固定时刻的监督 rehearsal | 原实现训练世界模型/自模型，本次训练语言 CE；不是 RL 轨迹重用 |
+| 预测误差参与竞争 | [Competition](<gwt_mvp/models/competition.py#L243-L286>) | 训练样本平均 token NLL 的 EMA 排序、20% 均匀覆盖 | 这是目标侧新假设；参考 buffer **并无**误差加权采样 |
+| 同底座、配对、清洁出生 | [旧协议](<gwt_inheritance_research/research/inheritance/protocol.md#L13-L51>)、[重建](<gwt_inheritance_research/research/inheritance/runtime.py#L63-L112>) | 同 checkpoint 克隆四组、相同新任务顺序、独立进程冷启 | 样本不是独立种子，不能把几十道题当几十次独立实验 |
+| 神经增量压缩与结构打乱对照 | [旧 codec](<gwt_inheritance_research/research/inheritance/genome.py#L140-L167>) | 附加 int8 delta 存储保真诊断 | 共享底座另计；解码仍为 FP32，不是推理量化或学习效率收益 |
+| 点火、累积、不应期 | [Ignition](<gwt_mvp/models/ignition.py#L142-L367>) | 暂不接入主路由 | SRG 已有球面路由、重访阻尼；引入会改变缓存/因果/计算预算 |
+| 重复/一致性后概念晋升 | [视觉候选](<gwt_mvp/models/visual_concepts.py#L474-L539>) | 暂不迁移 | 视觉逐维距离不能直接套球面 LM 潜空间；须按独立上下文去重 |
 
 ### 明确不照搬的陷阱
 
 1. 参考名为 `_held_out_error` 的探针实际仍从训练 buffer 重抽，见
-   [1642–1666](<D:/Eden v2-2/gwt_mvp/experiments/eden_agent.py#L1642-L1666>)。
+   [1642–1666](<gwt_mvp/experiments/eden_agent.py#L1642-L1666>)。
    睡前后还不是同一批题，不能称独立验证集泛化改善。
-2. 参考 [recent 环采样](<D:/Eden v2-2/gwt_mvp/learning/replay_buffer.py#L53-L68>)
+2. 参考 [recent 环采样](<gwt_mvp/learning/replay_buffer.py#L53-L68>)
    会混入非近期索引或重复加权；本次用明确的有界 ID 集，不拷贝此索引逻辑。
 3. 全局误差不能直接充当每个路由单元的因果信用。
-   [AttentionCredit 失败记录](<D:/Eden v2-2/gwt_mvp/models/competition.py#L207-L228>)
+   [AttentionCredit 失败记录](<gwt_mvp/models/competition.py#L207-L228>)
    已记载 null world 中的伪差异。本次只做训练样本选样，不声称定位了责任单元。
 4. “faithful replay”中的 logits 重算容差是数值一致性守卫，
-   [容差脚本](<D:/Eden v2-2/gwt_inheritance_research/research/inheritance/replay_tolerance.py>)
+   [容差脚本](<gwt_inheritance_research/research/inheritance/replay_tolerance.py>)
    不是抗遗忘算法。不能把放宽容差当成持续学习进步。
-5. SRG 原有 [slot consolidation](<D:/Adhara-main/Adhara-main/adhara_core/updater.py#L531-L585>)
+5. SRG 原有 [slot consolidation](<adhara_core/updater.py#L531-L585>)
    是不依赖文本 replay 的写槽到锁定单元转移，与本次监督 rehearsal 是不同操作。
 
 ## 3. 遗传研究应怎样解读
 
-- [pilot01](<D:/Eden v2-2/gwt_inheritance_research/research/inheritance/pilot01_report.md>)
+- [pilot01](<gwt_inheritance_research/research/inheritance/pilot01_report.md>)
   的小预算旧任务没有显示真实包优势，父代学习检查也没有证明可迁移增益。
   结论只限该任务/预算，不能解释为架构永远学不到东西。
-- 后续 [128 KiB 单次传递](<D:/Eden v2-2/gwt_inheritance_research/research/inheritance/forage_transfer01_report.md#L11-L38>)
+- 后续 [128 KiB 单次传递](<gwt_inheritance_research/research/inheritance/forage_transfer01_report.md#L11-L38>)
   三家系真实包比训练前包出生存活均值多 68.0 步，较完整拷贝少 0.3 步。
   这是后续任务的正向描述性证据，推翻了“README 就是全部现状”的读法。
-- [6 代报告](<D:/Eden v2-2/gwt_inheritance_research/research/inheritance/forage_lineage_deep_report.md#L15-L28>)
+- [6 代报告](<gwt_inheritance_research/research/inheritance/forage_lineage_deep_report.md#L15-L28>)
   显示真包 G1 127 → G4 150 → G6 149，而训练前/打乱包约 57–63。
-  但只有三家系、复用测试、固定地图，而且 [表格与选择贡献文字](<D:/Eden v2-2/gwt_inheritance_research/research/inheritance/forage_lineage_deep_report.md#L41-L55>)
+  但只有三家系、复用测试、固定地图，而且 [表格与选择贡献文字](<gwt_inheritance_research/research/inheritance/forage_lineage_deep_report.md#L41-L55>)
   存在算术/方向解释不一致，不能据此说选择作用为零或已找到表征上限。
-- 后期 [deep audit](<D:/Eden v2-2/gwt_inheritance_research/research/inheritance/forage_lineage_deep_audit.py>)
-  不独立重放全部训练轨迹；两项 [variants](<D:/Eden v2-2/gwt_inheritance_research/research/inheritance/forage_variants_report.md#L81-L95>)
+- 后期 [deep audit](<gwt_inheritance_research/research/inheritance/forage_lineage_deep_audit.py>)
+  不独立重放全部训练轨迹；两项 [variants](<gwt_inheritance_research/research/inheritance/forage_variants_report.md#L81-L95>)
   也未获同等独立审计。沿用共同底座、包身份校验和对照方法，不沿用过强结论。
 
 ## 4. 本次训练侧最小实现
 
-- [ErrorReplayMemory](<D:/Adhara-main/Adhara-main/adhara_core/replay.py>)：
+- [ErrorReplayMemory](<adhara_core/replay.py>)：
   仅保存容量受限的训练数据整数索引与 Python float 误差，FIFO 准入、EMA 刷新；
   排名权重混入 20% 均匀项，不保存文本、标签、tensor、优化器或推理状态。
   数据集本身仍在训练进程内，**整个训练数据内存并不因此变成常数**。
-- [四组实验入口](<D:/Adhara-main/Adhara-main/scripts/bench_gwt_replay.py>)：
+- [四组实验入口](<scripts/bench_gwt_replay.py>)：
   原生小 SRG，固定两步、固定页数、FP32，不开写槽、不扩容、不用外部模型。
   共同基础阶段学习 old 与 anchor，随后学习 new。四组为 `no_replay / uniform /
   priority / shuffled`。所有组在同一阶段边界重建 AdamW，保持一致。
@@ -105,16 +109,16 @@ anchor 是基础阶段学过而之后不重放的控制关系，不是独立自�
 & '.\.venv\Scripts\python.exe' -B -m pytest -q -p no:cacheprovider tests
 
 # 用户已有 XPU 环境；开发链路冒烟，不作为学习结果
-& 'D:\MiniMind MoE\xpu-venv\Scripts\python.exe' -B -m scripts.bench_gwt_replay `
+& '<xpu-venv>\Scripts\python.exe' -B -m scripts.bench_gwt_replay `
   --device xpu --seeds 101 --foundation-steps 160 --cycles 1 --wake-steps 1 --sleep-steps 1 `
   --out work/gwt_xpu_smoke_new
 
 # 固定预设：3 seeds，160 基础步，4 × (8 wake + 8 sleep)，batch 8
-& 'D:\MiniMind MoE\xpu-venv\Scripts\python.exe' -B -m scripts.bench_gwt_replay `
+& '<xpu-venv>\Scripts\python.exe' -B -m scripts.bench_gwt_replay `
   --device xpu --out work/gwt_xpu_pilot_20261223
 
 # 零训练：全部基础权重的增量压缩与结构打乱诊断
-& 'D:\MiniMind MoE\xpu-venv\Scripts\python.exe' -B -m scripts.bench_gwt_delta `
+& '<xpu-venv>\Scripts\python.exe' -B -m scripts.bench_gwt_delta `
   work/gwt_xpu_pilot_20261223 --device xpu --out work/gwt_xpu_delta_20261223
 
 # 只读对账；输出必须在原 run 之外，且不能覆盖已有文件
@@ -128,9 +132,9 @@ anchor 是基础阶段学过而之后不重放的控制关系，不是独立自�
 
 ## 6. 三种子 XPU 实测：重放可用，误差优先未证明独立优势
 
-原始 [计划](<D:/Adhara-main/Adhara-main/work/gwt_xpu_pilot_20261223/plan.json>)、
-[汇总](<D:/Adhara-main/Adhara-main/work/gwt_xpu_pilot_20261223/summary.json>)、
-[逐种子 CSV](<D:/Adhara-main/Adhara-main/work/gwt_xpu_pilot_20261223_metrics.csv>)。
+原始 [计划](<work/gwt_xpu_pilot_20261223/plan.json>)、
+[汇总](<work/gwt_xpu_pilot_20261223/summary.json>)、
+[逐种子 CSV](<work/gwt_xpu_pilot_20261223_metrics.csv>)。
 模型 **64,374 参数**、训练 padding 宽度 8、batch 8、FP32、两步自路由。
 这是很小的机制可行性试验，不是可用聊天模型。
 
@@ -187,10 +191,10 @@ old 训练句，因此这不证明更大任务里少量抽样记忆也能保持�
 
 ## 7. 增量压缩实测：能保存这次学到的结构，但不是持续学习算法
 
-[诊断入口](<D:/Adhara-main/Adhara-main/scripts/bench_gwt_delta.py>)、
-[codec](<D:/Adhara-main/Adhara-main/scripts/gwt_delta.py>)、
-[诊断汇总](<D:/Adhara-main/Adhara-main/work/gwt_xpu_delta_20261223/summary.json>)、
-[事后依赖/制品复核](<D:/Adhara-main/Adhara-main/work/gwt_xpu_delta_20261223_post_audit.json>)。
+[诊断入口](<scripts/bench_gwt_delta.py>)、
+[codec](<scripts/gwt_delta.py>)、
+[诊断汇总](<work/gwt_xpu_delta_20261223/summary.json>)、
+[事后依赖/制品复核](<work/gwt_xpu_delta_20261223_post_audit.json>)。
 
 固定评测全部 41/42/43 三个基础模型，不从后续四组里选赢家；**零额外训练步**。
 相同源码/版本/seed 重建各自共同随机底座，编码 foundation − base 的逐 tensor
@@ -237,13 +241,13 @@ int8 重建在三种子各 24 个探针上的贪心文本与完整模型一致�
   包括纯 PyTorch/无正则源码策略、已有缓存/隔离/训练测试及新实验工具测试。
   测试使用项目内 CPU 环境，XPU 的训练/冷启/缓存另以上述实测记录为据；
   没有声称在 XPU 上运行了全部 242 项测试。
-- [独立记录/制品审计](<D:/Adhara-main/Adhara-main/work/gwt_xpu_pilot_20261223_audit_final.json>)
+- [独立记录/制品审计](<work/gwt_xpu_pilot_20261223_audit_final.json>)
   **812 项通过，0 项失败**，状态是 `passed_with_limitations`。审计器独立重建
   合成数据、BPE、随机采样计划、基础训练覆盖、memory 准入、四组选择轨迹、
   固定预算与汇总；核对文件哈希、三文件导出、已记录的独立 PID 和冷启计分。
   它不载入模型、不重新生成答案、不独立重跑 optimizer；“812 项”不是 812 个
   独立学习实验。审计器与源码策略检查定向运行 15 passed。
-- [XPU 缓存抽检](<D:/Adhara-main/Adhara-main/work/gwt_xpu_cache_audit_20261223.json>)：
+- [XPU 缓存抽检](<work/gwt_xpu_cache_audit_20261223.json>)：
   每种子 priority 模型的 old/new/anchor 各一题，共 9/9，cached 与 full-prefix
   贪心 token ID 一致。这是抽检，不代表所有长度/形状均已覆盖。
 - 不宣称独立重跑了每个 optimizer 步骤；记录/制品一致性与真正的独立训练复现是
@@ -289,10 +293,10 @@ sparse_shuffled`。每种子完整基础训练仍需按独占目录运行；两�
 
 ## 10. 第二轮结果：均匀 sparse rehearsal 保持 memory；误差排序无稳健增益
 
-有效正式产物：[完整报告](<D:/Adhara-main/Adhara-main/work/gwt_xpu_sparse_pilot_c_20261224/summary.json>)、
-[逐种子任务 CSV](<D:/Adhara-main/Adhara-main/work/gwt_xpu_sparse_pilot_c_20261224_metrics.csv>)、
-[配对差简表](<D:/Adhara-main/Adhara-main/work/gwt_xpu_sparse_pilot_c_20261224_metrics_summary.txt>)、
-[最终记录审计](<D:/Adhara-main/Adhara-main/work/gwt_xpu_sparse_pilot_c_20261224_audit_final.json>)。
+有效正式产物：[完整报告](<work/gwt_xpu_sparse_pilot_c_20261224/summary.json>)、
+[逐种子任务 CSV](<work/gwt_xpu_sparse_pilot_c_20261224_metrics.csv>)、
+[配对差简表](<work/gwt_xpu_sparse_pilot_c_20261224_metrics_summary.txt>)、
+[最终记录审计](<work/gwt_xpu_sparse_pilot_c_20261224_audit_final.json>)。
 三种子全部完成，独立审计 **404 项通过、0 项失败**（状态 `passed_with_limitations`）。
 
 ### 逐任务三种子等权平均
@@ -356,8 +360,8 @@ new 获取上得到一致正向差异，但旧任务保持和独立模板验证�
 ## 11. 六 seed 扩展：局部收益缩小，独立模板仍不支持通用结论
 
 在相同固定协议下增加 seed 54/55/56 后，合并统计覆盖 **51–56 共 6 个独立 seed**：
-[六 seed 汇总](<D:/Adhara-main/Adhara-main/work/gwt_xpu_sixseed_20261224_summary.json>)、
-[逐题 CSV](<D:/Adhara-main/Adhara-main/work/gwt_xpu_sixseed_20261224_metrics.csv>)。
+[六 seed 汇总](<work/gwt_xpu_sixseed_20261224_summary.json>)、
+[逐题 CSV](<work/gwt_xpu_sixseed_20261224_metrics.csv>)。
 新增 run 的审计为 **404/404 通过**，旧 run 也保持 404/404；两次审计均为
 `passed_with_limitations`。
 
@@ -380,3 +384,58 @@ anchor **+2.8pp**。new 的局部正向差异在六 seed 中仍存在，但独�
 old facts 和 anchor 没有同步恢复；均匀重放足以取得 memory 内保持，误差排序没有展示
 稳定、独立的额外收益。下一步若要继续，应优先接入真实训练/验证语料，或增加按任务/事实
 分层的 memory，而不是继续扩大同一组模板。
+
+## 12. 遗传研究机制的最小迁移：clean-birth gate + 全 SRG delta factorial
+
+这次把研究树中最关键的前置门槛和出生分解迁移到 Adhara：
+[实现](<scripts/bench_gwt_inheritance_gate.py>)、
+[协议测试](<tests/test_gwt_inheritance_gate.py>)、
+[只读审计器](<scripts/audit_gwt_inheritance_gate.py>)、
+[正式结果](<work/gwt_xpu_inheritance_gate_20261224/summary.json>)、
+[最终审计](<work/gwt_xpu_inheritance_gate_20261224_audit_final.json>)。
+
+### 迁移的机制
+
+1. 先训练共同 foundation，再从同一 foundation 复制 parent；只在 new 关系上训练
+   parent，foundation 与 parent 的学习结果分开记录。
+2. 只有当 parent 相对 birth 的 new 平均 NLL 至少下降预设阈值、且 greedy accuracy
+   不下降时才算 `learning_gate=true`。这沿用研究树的原则：父代没有学到可清洁重建的
+   内容时，停止解释 transfer。
+3. gate 之后比较四种 clean-birth 条件：`prelearn`（birth）、`full`（无损 parent
+   上界）、`int8`（delta 解码）和 `surrogate`（打乱 delta 坐标）。所有条件独立
+   portable 导出和 cold-eval。
+
+### 结果
+
+3 个 seed（61/62/63）均通过 learning gate。三 seed 等权平均：
+
+| 条件 | old 训练关系 | new 关系 | anchor | independent new 模板 |
+|---|---:|---:|---:|---:|
+| prelearn | 90.3% | 23.6% | 83.3% | 27.8% |
+| full | 22.2% | 100.0% | 22.2% | 27.8% |
+| int8 | 22.2% | 100.0% | 22.2% | 22.2% |
+| surrogate | 50.0% | 12.5% | 54.2% | 22.2% |
+
+full 相对 prelearn 说明 parent 确实学到了 new 关系；int8 与 full 的 NLL/正确率几乎
+一致，说明当前全模型 int8 delta 在这个小实验上没有明显压缩损失；surrogate 的 new
+正确率显著下降，说明参数坐标对应关系对行为有影响。这里的 `int8` 是**全 SRG 参数
+delta**，包含表征、路由、单元池等所有 named parameters；它不是 Eden 的 policy-only
+遗传包，不能把结果称为生物遗传或 policy inheritance。
+
+### 证据边界
+
+- 这是一次 parent→birth transfer 诊断，不包含 selection vs random、亲本池、多代
+  lineage，也不测死亡驱动或不冻结表征。
+- `full` 是无损上界，不是可部署遗传包；`surrogate` 保留量化值分布、scale 和张量
+  形状，不是 blank control。
+- 训练、评测和验证仍是当前合成 curriculum；independent 模板共享实体与答案世界，
+  不代表开放域泛化。
+- 正式 audit **87 项通过、0 项失败**，但早期 formal plan 没有记录训练 PID，因此
+  审计只能做 cold PID 的内部一致性核验，不能证明 cold PID 与训练 PID 不同；后续新
+  运行已在 plan 中补上 train_pid 字段。
+- XPU 仍会出现 SYCL/PTI 重复订阅警告；没有使用 profiler 时间下结论。
+
+这一步确认了研究树中最有价值的规律：**先做 learning gate，再做 clean-birth
+factorial**。下一步若要更贴近 Eden，需要先定义 Adhara 的 shared/personal 参数白名单，
+再做 policy-only 或 personal-subgraph codec；在此之前，不应把全模型 delta 结果包装成
+Eden 式遗传。

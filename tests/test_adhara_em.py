@@ -79,7 +79,7 @@ class _TinyMoELM(nn.Module):
 def test_em_zero_step_identity_and_brain_pack_roundtrip(tmp_path):
     torch.manual_seed(11)
     base = _TinyMoELM()
-    cfg = EMConfig.from_preset("tiny_test")
+    cfg = EMConfig.from_preset("tiny_test", memory_read_mode="latent")
     graft = AdharaEMGraft(base, cfg)
     ids = torch.randint(0, 64, (2, 10))
 
@@ -109,7 +109,7 @@ def test_em_zero_step_identity_and_brain_pack_roundtrip(tmp_path):
 def test_em_cross_layer_multihop_and_user_only_write():
     torch.manual_seed(22)
     base = _TinyMoELM()
-    cfg = EMConfig.from_preset("tiny_test", write_gate_threshold=0.0)
+    cfg = EMConfig.from_preset("tiny_test", write_gate_threshold=0.0, memory_read_mode="latent")
     graft = AdharaEMGraft(base, cfg)
     ids = torch.randint(0, 64, (1, 8))
 
