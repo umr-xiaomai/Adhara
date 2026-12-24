@@ -262,6 +262,10 @@ class EMOnlineWriteHead(nn.Module):
         nn.init.normal_(self.val_skip.weight, std=0.02)
         self.beta_proj = nn.Linear(bottleneck, 1, bias=True)
         nn.init.constant_(self.beta_proj.bias, -1.0)
+        # Dual-gate head separating explicit corrections/updates from brand-new same-topic facts.
+        self.update_proj = nn.Linear(bottleneck, 1, bias=True)
+        nn.init.zeros_(self.update_proj.weight)
+        nn.init.constant_(self.update_proj.bias, -1.0)
 
     def propose(self, h_seq: torch.Tensor, token_mask: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         bsz, seq_len, _ = h_seq.shape
@@ -292,11 +296,13 @@ class EMOnlineWriteHead(nn.Module):
         slot_keys = F.normalize(self.key_proj(feats).float(), dim=-1, eps=1e-6)
         slot_values = (self.val_proj(feats) + self.val_skip(slot_x)).float()
         slot_betas = torch.sigmoid(self.beta_proj(feats).squeeze(-1).float()) * torch.clamp(mass.float(), max=1.0)
+        slot_updates = torch.sigmoid(self.update_proj(feats).squeeze(-1).float())
         bg_mass = attn[:, 0, :].sum(dim=-1).float() / valid_len.squeeze(-1)
         return {
             "slot_keys": slot_keys,
             "slot_values": slot_values,
             "slot_betas": slot_betas,
+            "slot_updates": slot_updates,
             "background_mass": bg_mass,
         }
 
@@ -308,11 +314,20 @@ class EMOnlineWriteHead(nn.Module):
         *,
         threshold: float,
         overwrite_cosine: float | None = None,
+        new_fact_overwrite_cosine: float | None = None,
+        update_threshold: float | None = None,
     ) -> dict[int, tuple[torch.Tensor, torch.Tensor, float]]:
         keys = proposals["slot_keys"][0]
         vals = proposals["slot_values"][0]
         betas = proposals["slot_betas"][0]
+        updates = proposals["slot_updates"][0] if "slot_updates" in proposals else None
         overwrite_thr = bank.cfg.overwrite_cosine_threshold if overwrite_cosine is None else float(overwrite_cosine)
+        new_fact_thr = (
+            bank.cfg.new_fact_overwrite_cosine
+            if new_fact_overwrite_cosine is None
+            else float(new_fact_overwrite_cosine)
+        )
+        upd_thr = bank.cfg.update_gate_threshold if update_threshold is None else float(update_threshold)
         occ_mask = bank.slot_occupied[: bank.n_writable].clone()
         same_turn_mask = torch.zeros_like(occ_mask)
         w_keys = F.normalize(bank.keys[: bank.n_writable].float(), dim=-1, eps=1e-6)
@@ -321,13 +336,15 @@ class EMOnlineWriteHead(nn.Module):
             beta_m = float(betas[m].item())
             if beta_m < threshold:
                 continue
+            upd_m = float(updates[m].item()) if updates is not None else 1.0
+            eff_overwrite_thr = overwrite_thr if upd_m >= upd_thr else new_fact_thr
             k_m = keys[m].to(w_keys.device)
             chosen: int | None = None
             prior_occ = occ_mask & (~same_turn_mask)
             if bool(prior_occ.any().item()):
                 cos = (w_keys @ k_m).masked_fill(~prior_occ, -2.0)
                 best_idx = int(cos.argmax().item())
-                if float(cos[best_idx].item()) > overwrite_thr:
+                if float(cos[best_idx].item()) > eff_overwrite_thr:
                     chosen = best_idx
             if chosen is None:
                 free = torch.nonzero(~occ_mask, as_tuple=False).squeeze(-1)

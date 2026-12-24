@@ -424,11 +424,19 @@ class AdharaEMGraft(nn.Module):
             proposals = self.write_head.propose(h_seq, token_mask=attention_mask)
             overrides = (proposals["slot_keys"], proposals["slot_values"], proposals["slot_betas"])
             max_beta = float(proposals["slot_betas"].detach().max().item()) if proposals["slot_betas"].numel() else 0.0
+            peak_idx = int(proposals["slot_betas"][0].detach().argmax().item()) if proposals["slot_betas"].numel() else 0
+            update_beta = (
+                float(proposals["slot_updates"][0, peak_idx].detach().item())
+                if proposals["slot_updates"].numel()
+                else 0.0
+            )
             return {
                 "wrote": True,
                 "committed": 0,
                 "max_beta": max_beta,
+                "update_beta": update_beta,
                 "slot_betas": proposals["slot_betas"],
+                "slot_updates": proposals["slot_updates"],
                 "background_mass": float(proposals["background_mass"].detach().mean().item()),
                 "overrides": overrides,
                 "candidate": {},
@@ -453,11 +461,17 @@ class AdharaEMGraft(nn.Module):
                 self.memory.commit_candidate(candidate, span_token_ids=raw_ids) if (commit and candidate) else 0
             )
             max_beta = float(proposals["slot_betas"].max().item()) if proposals["slot_betas"].numel() else 0.0
+            peak_idx = int(proposals["slot_betas"][0].argmax().item()) if proposals["slot_betas"].numel() else 0
+            update_beta = (
+                float(proposals["slot_updates"][0, peak_idx].item()) if proposals["slot_updates"].numel() else 0.0
+            )
             return {
                 "wrote": bool(candidate),
                 "committed": committed,
                 "max_beta": max_beta,
+                "update_beta": update_beta,
                 "slot_betas": proposals["slot_betas"],
+                "slot_updates": proposals["slot_updates"],
                 "background_mass": float(proposals["background_mass"].mean().item()),
                 "overrides": None,
                 "candidate": candidate,
@@ -622,7 +636,12 @@ class AdharaEMGraft(nn.Module):
             mem_sd["query_attn.bias"] = torch.zeros_like(self.memory.query_attn.bias, device="cpu")
         self.memory.load_state_dict(mem_sd, strict=True)
         self.memory.slot_spans = {int(k): [int(t) for t in v] for k, v in payload.get("slot_spans", {}).items()}
-        self.write_head.load_state_dict(payload["write_head"], strict=True)
+        wh_sd = dict(payload["write_head"])
+        if "update_proj.weight" not in wh_sd:
+            # Backward-compatible with V1-V3.3 packs: bias +4.0 preserves legacy single-threshold overwrite.
+            wh_sd["update_proj.weight"] = torch.zeros_like(self.write_head.update_proj.weight, device="cpu")
+            wh_sd["update_proj.bias"] = torch.full_like(self.write_head.update_proj.bias, 4.0, device="cpu")
+        self.write_head.load_state_dict(wh_sd, strict=True)
         for path, sd in payload.get("bifurcations", {}).items():
             adapter = self.bifurcations.get(path)
             if adapter is None:

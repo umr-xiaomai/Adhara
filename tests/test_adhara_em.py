@@ -353,10 +353,13 @@ def test_em_v3_pure_base_observe_and_paged_span_recall_and_v2_compat(tmp_path):
     fresh_v3.load_brain_pack(pack_dir)
     assert fresh_v3.memory.slot_spans == graft.memory.slot_spans
 
-    # Strip V3-only keys to simulate a V2 brain.pt checkpoint and verify seamless backward-compatible loading.
+    # Strip V3/V3.4-only keys to simulate a V2 brain.pt checkpoint and verify seamless backward-compatible loading.
     v2_payload = dict(payload)
     v2_payload["memory"] = {
         k: v for k, v in payload["memory"].items() if k not in ("slot_betas", "query_attn.weight", "query_attn.bias")
+    }
+    v2_payload["write_head"] = {
+        k: v for k, v in payload["write_head"].items() if k not in ("update_proj.weight", "update_proj.bias")
     }
     v2_payload.pop("slot_spans", None)
     v2_dir = tmp_path / "v2_compat_pack"
@@ -368,6 +371,7 @@ def test_em_v3_pure_base_observe_and_paged_span_recall_and_v2_compat(tmp_path):
     compat_graft.load_brain_pack(v2_dir)
     assert compat_graft.memory.slot_spans == {}
     assert torch.allclose(compat_graft.memory.slot_betas, torch.ones_like(compat_graft.memory.slot_betas))
+    assert float(compat_graft.write_head.update_proj.bias.item()) == 4.0
 
     graft.remove_hooks()
     fresh_v3.remove_hooks()
@@ -396,15 +400,15 @@ def test_em_v31_span_router_contrastive_multifact_and_null_rejection(tmp_path):
 
     # Two distinct fact pairs (with overwrite phrasing sharing the same query) + negatives + unrelated anchors.
     episodes = [
-        {"teach": "cat_name_alpha_1", "query": "ask_cat_q1", "answer": "alpha", "should_write": True},
-        {"teach": "cat_rename_beta_2", "query": "ask_cat_q1", "answer": "beta", "should_write": True},
-        {"teach": "proj_code_star_3", "query": "ask_proj_q2", "answer": "star", "should_write": True},
-        {"teach": "city_home_oslo_4", "query": "ask_city_q3", "answer": "oslo", "should_write": True},
-        {"teach": "food_like_pear_5", "query": "ask_food_q4", "answer": "pear", "should_write": True},
-        {"teach": "neg_chitchat_h6", "query": "", "answer": "", "should_write": False},
-        {"teach": "neg_question_w7", "query": "", "answer": "", "should_write": False},
-        {"teach": "neg_hypo_maybe8", "query": "", "answer": "", "should_write": False},
-        {"teach": "neg_world_pari9", "query": "", "answer": "", "should_write": False},
+        {"teach": "cat_name_alpha_1", "query": "ask_cat_q1", "answer": "alpha", "should_write": True, "topic": "people"},
+        {"teach": "cat_rename_beta_2", "query": "ask_cat_q1", "answer": "beta", "should_write": True, "topic": "correction"},
+        {"teach": "proj_code_star_3", "query": "ask_proj_q2", "answer": "star", "should_write": True, "topic": "project"},
+        {"teach": "city_home_oslo_4", "query": "ask_city_q3", "answer": "oslo", "should_write": True, "topic": "schedule"},
+        {"teach": "food_like_pear_5", "query": "ask_food_q4", "answer": "pear", "should_write": True, "topic": "preference"},
+        {"teach": "neg_chitchat_h6", "query": "", "answer": "", "should_write": False, "topic": "neg_chitchat"},
+        {"teach": "neg_question_w7", "query": "", "answer": "", "should_write": False, "topic": "neg_followup"},
+        {"teach": "neg_hypo_maybe8", "query": "", "answer": "", "should_write": False, "topic": "neg_hypothetical"},
+        {"teach": "neg_world_pari9", "query": "", "answer": "", "should_write": False, "topic": "neg_world_fact"},
     ]
     anchors = [
         {"prompt": "anchor_capital_u", "answer": "paris"},
@@ -473,12 +477,45 @@ def test_em_v31_span_router_contrastive_multifact_and_null_rejection(tmp_path):
     assert len(rec_proj) == 1 and rec_proj[0]["token_ids"] == t_proj[0].tolist()
     assert rec_unrel == []
 
-    # Same-query overwrite phrase must write and replace the cat slot cleanly.
+    # Same-query overwrite phrase must classify as update, write, and replace the cat slot cleanly.
     t_cat2 = torch.tensor([tok.encode("cat_rename_beta_2")], dtype=torch.long)
     o_cat2 = graft.observe_user_turn(t_cat2, allow_write=True, commit=True)
     assert o_cat2["committed"] >= 1
+    assert o_cat2["update_beta"] >= 0.5 and o_cat["update_beta"] < 0.5
     rec_cat_after = graft.retrieve_memory_spans(q_cat)
     assert len(rec_cat_after) == 1 and rec_cat_after[0]["token_ids"] == t_cat2[0].tolist()
+
+    # Dual-gate overwrite safeguard: two distinct new facts with 0.88 cosine must NOT collide, while an update DOES.
+    graft.memory.clear_writable_slots()
+    k0 = torch.zeros(cfg.memory_key_dim)
+    k0[0] = 1.0
+    k_sim = torch.zeros(cfg.memory_key_dim)
+    k_sim[0] = 0.88
+    k_sim[1] = (1.0 - 0.88**2) ** 0.5
+    v_dummy = torch.ones(cfg.memory_value_rank)
+    graft.memory.commit_candidate({0: (k0, v_dummy, 0.99)}, span_token_ids=[1, 2])
+    cand_new = graft.write_head.build_candidate(
+        {
+            "slot_keys": k_sim.view(1, 1, -1),
+            "slot_values": v_dummy.view(1, 1, -1),
+            "slot_betas": torch.tensor([[0.95]]),
+            "slot_updates": torch.tensor([[0.10]]),
+        },
+        graft.memory,
+        threshold=0.5,
+    )
+    assert list(cand_new.keys()) == [1]
+    cand_upd = graft.write_head.build_candidate(
+        {
+            "slot_keys": k_sim.view(1, 1, -1),
+            "slot_values": v_dummy.view(1, 1, -1),
+            "slot_betas": torch.tensor([[0.95]]),
+            "slot_updates": torch.tensor([[0.90]]),
+        },
+        graft.memory,
+        threshold=0.5,
+    )
+    assert list(cand_upd.keys()) == [0]
     graft.remove_hooks()
 
 

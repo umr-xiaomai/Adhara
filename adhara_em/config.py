@@ -31,6 +31,8 @@ class EMConfig:
     write_slot_dim: int = 128
     write_gate_threshold: float = 0.5
     overwrite_cosine_threshold: float = 0.80
+    new_fact_overwrite_cosine: float = 0.97
+    update_gate_threshold: float = 0.5
     bifurcation_rank: int = 64
     max_bifurcation_children: int = 128
     bifurcation_delta: float = 0.05
@@ -58,6 +60,10 @@ class EMConfig:
             raise ValueError("max_span_tokens must be positive")
         if not -1.0 < self.overwrite_cosine_threshold < 1.0:
             raise ValueError("overwrite_cosine_threshold must be in (-1, 1)")
+        if not -1.0 < self.new_fact_overwrite_cosine <= 1.0:
+            raise ValueError("new_fact_overwrite_cosine must be in (-1, 1]")
+        if not 0.0 <= self.update_gate_threshold <= 1.0:
+            raise ValueError("update_gate_threshold must be in [0, 1]")
 
     @classmethod
     def from_preset(cls, name: str, **overrides: Any) -> EMConfig:

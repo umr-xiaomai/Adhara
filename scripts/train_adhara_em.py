@@ -259,16 +259,21 @@ def _eval_span_router_dev(
     unrel_q_seqs: list[torch.Tensor],
     device: torch.device,
     seed: int,
+    pos_is_update: list[bool] | None = None,
 ) -> dict[str, float]:
-    """Evaluate write gate, single-fact recall, 8-fact selective routing, and unrelated rejection on disjoint dev."""
+    """Evaluate write gate, update gate, single/multi-fact recall, and unrelated rejection on disjoint dev."""
     graft.memory.eval()
     graft.write_head.eval()
     w_thr = float(graft.config.span_retrieve_min_weight)
     c_thr = float(graft.config.span_retrieve_min_cosine)
     gate_thr = float(graft.config.write_gate_threshold)
+    upd_thr = float(graft.config.update_gate_threshold)
+    overwrite_thr = float(graft.config.overwrite_cosine_threshold)
+    new_fact_thr = float(graft.config.new_fact_overwrite_cosine)
     null_val = float(graft.memory.null_logit.detach().item())
 
     pos_betas_list: list[float] = []
+    pos_upd_list: list[float] = []
     pos_keys_list: list[torch.Tensor] = []
     pos_q_list: list[torch.Tensor] = []
     for i in range(0, len(pos_seqs), 64):
@@ -276,8 +281,11 @@ def _eval_span_router_dev(
         prop = graft.write_head.propose(h, token_mask=mask)
         pb = prop["slot_betas"]
         pk, pidx = pb.max(dim=-1)
-        chosen_k = prop["slot_keys"][torch.arange(pb.shape[0], device=device), pidx]
+        ar = torch.arange(pb.shape[0], device=device)
+        chosen_k = prop["slot_keys"][ar, pidx]
+        chosen_u = prop["slot_updates"][ar, pidx]
         pos_betas_list.extend(pk.tolist())
+        pos_upd_list.extend(chosen_u.tolist())
         pos_keys_list.append(F.normalize(chosen_k.float(), dim=-1, eps=1e-6))
 
         qh, qm = _pad_write_batch(pos_q_seqs[i : i + 64], device)
@@ -292,9 +300,37 @@ def _eval_span_router_dev(
     k_all = torch.cat(pos_keys_list, dim=0)
     q_all = torch.cat(pos_q_list, dim=0)
     b_all = torch.tensor(pos_betas_list, device=device, dtype=torch.float32)
+    u_all = torch.tensor(pos_upd_list, device=device, dtype=torch.float32)
     written_mask = b_all >= gate_thr
     pos_write_rate = float(written_mask.float().mean().item())
     neg_false_rate = float(neg_false) / float(max(1, len(neg_seqs)))
+
+    update_tpr = 0.0
+    update_fpr = 0.0
+    false_overwrite_rate = 0.0
+    has_upd = bool(pos_is_update) and any(pos_is_update) and not all(pos_is_update)
+    if has_upd and pos_is_update is not None:
+        upd_lbl = torch.tensor(pos_is_update, device=device, dtype=torch.bool)
+        upd_pred = u_all >= upd_thr
+        update_tpr = float((upd_pred & upd_lbl).float().sum().item() / upd_lbl.float().sum().clamp(min=1.0).item())
+        update_fpr = float((upd_pred & (~upd_lbl)).float().sum().item() / (~upd_lbl).float().sum().clamp(min=1.0).item())
+        # Measure cross-entity false overwrite collisions on streaming non-correction dev facts (up to 100).
+        new_ids = [idx for idx in range(k_all.shape[0]) if (not pos_is_update[idx]) and bool(written_mask[idx].item())]
+        stream_ids = new_ids[:100]
+        if len(stream_ids) >= 2:
+            stored_k: list[torch.Tensor] = []
+            collisions = 0
+            for idx in stream_ids:
+                k_cur = k_all[idx]
+                eff_thr = overwrite_thr if float(u_all[idx].item()) >= upd_thr else new_fact_thr
+                if stored_k:
+                    prev_mat = torch.stack(stored_k, dim=0)
+                    max_cos = float((prev_mat @ k_cur).max().item())
+                    if max_cos > eff_thr:
+                        collisions += 1
+                        continue
+                stored_k.append(k_cur)
+            false_overwrite_rate = float(collisions) / float(len(stream_ids))
 
     log_b = torch.log(b_all.clamp(min=1e-4, max=1.0))
     cos_1 = (q_all * k_all).sum(dim=-1)
@@ -358,7 +394,9 @@ def _eval_span_router_dev(
         + 0.5 * multi_exact_rate
         - 2.0 * unrel_false_rate
     )
-    return {
+    if has_upd:
+        score = score + 0.5 * update_tpr - 1.0 * update_fpr - 1.5 * false_overwrite_rate
+    metrics = {
         "pos_write_rate": round(pos_write_rate, 4),
         "neg_false_write_rate": round(neg_false_rate, 4),
         "single_recall_rate": round(single_recall_rate, 4),
@@ -367,6 +405,11 @@ def _eval_span_router_dev(
         "unrel_false_recall_rate": round(unrel_false_rate, 4),
         "dev_score": round(score, 4),
     }
+    if has_upd:
+        metrics["update_tpr"] = round(update_tpr, 4)
+        metrics["update_fpr"] = round(update_fpr, 4)
+        metrics["dev_false_overwrite_rate"] = round(false_overwrite_rate, 4)
+    return metrics
 
 
 def _train_span_router(
@@ -398,6 +441,17 @@ def _train_span_router(
             pos_query_keys = list(cached["pos_qkeys"])
             neg_teach_seqs = list(cached["neg_teach"])
             anchor_seqs = list(cached["anchor_seqs"])
+            if "pos_is_update" in cached and len(cached["pos_is_update"]) == len(pos_teach_seqs):
+                pos_is_update = [bool(x) for x in cached["pos_is_update"]]
+            else:
+                ep_pos_rows = [r for r in episodes if bool(r.get("should_write", True))]
+                ep_pos_qkeys = [str(r["query"]).strip().lower() for r in ep_pos_rows]
+                if len(ep_pos_qkeys) == len(pos_query_keys) and ep_pos_qkeys == pos_query_keys:
+                    pos_is_update = [
+                        bool(r.get("is_update", r.get("topic") == "correction")) for r in ep_pos_rows
+                    ]
+                else:
+                    pos_is_update = [False] * len(pos_teach_seqs)
             cache_loaded = True
 
     if not cache_loaded:
@@ -412,6 +466,7 @@ def _train_span_router(
         pos_teach_seqs = []
         pos_query_seqs = []
         pos_query_keys = []
+        pos_is_update = []
         neg_teach_seqs = []
         anchor_seqs = []
 
@@ -421,6 +476,7 @@ def _train_span_router(
                 pos_teach_seqs.append(_get_seq(row["teach"]))
                 pos_query_seqs.append(_get_seq(row["query"]))
                 pos_query_keys.append(str(row["query"]).strip().lower())
+                pos_is_update.append(bool(row.get("is_update", row.get("topic") == "correction")))
             else:
                 neg_teach_seqs.append(_get_seq(row["teach"]))
 
@@ -435,6 +491,7 @@ def _train_span_router(
                     "pos_teach": pos_teach_seqs,
                     "pos_query": pos_query_seqs,
                     "pos_qkeys": pos_query_keys,
+                    "pos_is_update": pos_is_update,
                     "neg_teach": neg_teach_seqs,
                     "anchor_seqs": anchor_seqs,
                 },
@@ -474,6 +531,7 @@ def _train_span_router(
 
         dev_pos_seqs = [pos_teach_seqs[i] for i in dev_pos_idx]
         dev_pos_q = [pos_query_seqs[i] for i in dev_pos_idx]
+        dev_pos_upd = [pos_is_update[i] for i in dev_pos_idx]
         dev_neg_only = [neg_teach_seqs[i] for i in n_idx[:n_cut]]
         dev_anc_only = [anchor_seqs[i] for i in a_idx[:a_cut]]
         dev_neg_seqs = dev_neg_only + dev_anc_only
@@ -482,23 +540,30 @@ def _train_span_router(
         tr_pos_seqs = [pos_teach_seqs[i] for i in tr_pos_idx]
         tr_pos_q = [pos_query_seqs[i] for i in tr_pos_idx]
         tr_pos_qkeys = [pos_query_keys[i] for i in tr_pos_idx]
+        tr_pos_upd = [pos_is_update[i] for i in tr_pos_idx]
         tr_neg_only = [neg_teach_seqs[i] for i in n_idx[n_cut:]]
         tr_anc_only = [anchor_seqs[i] for i in a_idx[a_cut:]]
         tr_neg_seqs = tr_neg_only + tr_anc_only
         tr_unrel_seqs = tr_anc_only + tr_neg_only[:600]
     else:
-        dev_pos_seqs, dev_pos_q, dev_neg_seqs, dev_unrel_seqs = [], [], [], []
+        dev_pos_seqs, dev_pos_q, dev_pos_upd, dev_neg_seqs, dev_unrel_seqs = [], [], [], [], []
         tr_pos_seqs = pos_teach_seqs
         tr_pos_q = pos_query_seqs
         tr_pos_qkeys = pos_query_keys
+        tr_pos_upd = pos_is_update
         tr_neg_seqs = neg_teach_seqs + anchor_seqs
         tr_unrel_seqs = anchor_seqs + neg_teach_seqs[:600]
+
+    has_update_labels = any(tr_pos_upd) and not all(tr_pos_upd)
 
     # Freeze uniform positive layer_scales and storage buffers; train only Layer-40 symmetric router + write_head.
     n_taps = len(graft.config.tap_layers)
     with torch.no_grad():
         graft.memory.layer_scales.fill_(1.0 / float(n_taps))
         graft.memory.null_logit.clamp_(0.5, float(max_null_logit))
+        if has_update_labels and float(graft.write_head.update_proj.weight.abs().max().item()) == 0.0:
+            # Reset legacy-compat bias (+4.0) to neutral correction prior (-1.0) before supervised dual-gate training.
+            graft.write_head.update_proj.bias.fill_(-1.0)
     graft.memory.keys.requires_grad_(False)
     graft.memory.values_down.requires_grad_(False)
     graft.memory.value_up.weight.requires_grad_(False)
@@ -615,7 +680,23 @@ def _train_span_router(
                 idx_b = torch.tensor([p[1] for p in same_pairs], device=device, dtype=torch.long)
                 align_loss = (1.0 - (k_batch[idx_a] * k_batch[idx_b]).sum(dim=-1)).mean()
 
-            loss = gate_weight * gate_loss + nce_loss + null_loss + 0.5 * align_loss
+            # Gentle key-key anti-crowding margin prevents distinct same-topic entities from drifting past 0.55 cosine.
+            kk_cos = k_batch @ k_batch.T
+            eye_mask = torch.eye(b_cur, device=device, dtype=torch.bool)
+            distinct_mask = (~eye_mask) & (~collision_mask)
+            kk_repel = (
+                F.relu(kk_cos.masked_fill(~distinct_mask, -1.0) - 0.55).pow(2).sum()
+                / distinct_mask.float().sum().clamp(min=1.0)
+            )
+
+            update_loss = k_batch.new_zeros(())
+            if has_update_labels:
+                upd_probs = (slot_w.squeeze(-1) * pos_prop["slot_updates"]).sum(dim=-1).clamp(1e-6, 1.0 - 1e-6)
+                upd_tgt = torch.tensor([1.0 if tr_pos_upd[i] else 0.0 for i in batch_pos], device=device, dtype=torch.float32)
+                # Class-weighted BCE (2x on corrections) protects overwrite recall without relaxing new-fact separation.
+                update_loss = -(2.0 * upd_tgt * torch.log(upd_probs) + (1.0 - upd_tgt) * torch.log(1.0 - upd_probs)).mean()
+
+            loss = gate_weight * gate_loss + nce_loss + null_loss + 0.5 * align_loss + 0.5 * kk_repel + 0.6 * update_loss
             loss.backward()
             torch.nn.utils.clip_grad_norm_(train_params, 1.0)
             opt.step()
@@ -628,7 +709,14 @@ def _train_span_router(
 
         if use_dev:
             dev_metrics = _eval_span_router_dev(
-                graft, dev_pos_seqs, dev_pos_q, dev_neg_seqs, dev_unrel_seqs, device, seed + ep
+                graft,
+                dev_pos_seqs,
+                dev_pos_q,
+                dev_neg_seqs,
+                dev_unrel_seqs,
+                device,
+                seed + ep,
+                pos_is_update=dev_pos_upd,
             )
             dev_metrics["epoch"] = ep + 1
             dev_metrics["train_loss"] = round(sum(ep_losses) / max(1, len(ep_losses)), 4)
@@ -652,6 +740,7 @@ def _train_span_router(
         "span_query_source": graft.config.span_query_source,
         "cache_loaded": cache_loaded,
         "cached_pos": len(pos_teach_seqs),
+        "cached_updates": sum(1 for x in pos_is_update if x),
         "cached_neg": len(neg_teach_seqs),
         "cached_anchors": len(anchor_seqs),
         "cache_seconds": cache_seconds,
