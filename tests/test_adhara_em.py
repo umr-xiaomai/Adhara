@@ -177,6 +177,285 @@ def test_em_differentiable_write_head_receives_grads_and_learns():
 
     assert pos_losses[-1] < pos_losses[0]
     assert neg_betas[-1] < neg_betas[0]
+    # Static background storage slots must never receive grads when training via slot_overrides.
+    assert graft.memory.values_down.grad is None
+    assert graft.memory.keys.grad is None
+    assert graft.memory.null_logit.grad is not None
+    assert graft.write_head.val_skip.weight.grad is not None
+    graft.remove_hooks()
+
+
+def test_em_strict_occupied_mask_train_eval_parity_and_qwen4_hooks():
+    torch.manual_seed(41)
+    base = _TinyMoELM()
+    cfg = EMConfig.from_preset("tiny_test")
+    graft = AdharaEMGraft(base, cfg)
+    graft.memory.eval()
+    graft.write_head.eval()
+
+    # Poison all unoccupied slots with huge garbage; reading with only slot 0 occupied must ignore slots 1..15.
+    with torch.no_grad():
+        graft.memory.keys[1:].normal_(std=1.0)
+        graft.memory.values_down[1:].fill_(99.0)
+        graft.memory.slot_occupied[:] = False
+        k0 = F.normalize(torch.randn(1, 1, cfg.memory_key_dim), dim=-1)
+        v0 = torch.randn(1, 1, cfg.memory_value_rank) * 0.5
+        h = torch.randn(1, 5, cfg.hidden_size)
+        # Verify exact mathematical parity across non-unit beta values (0.5, 0.75, 1.0).
+        for beta_val in (0.5, 0.75, 1.0):
+            b0 = torch.full((1, 1), beta_val)
+            graft.memory.commit_candidate({0: (k0[0, 0], v0[0, 0] * beta_val, beta_val)})
+            out_eval = graft.memory.read(h, 0)
+            out_train = graft.memory.read(h, 0, slot_overrides=(k0, v0, b0))
+            assert torch.allclose(out_eval, out_train, atol=1e-6)
+
+    # Zeroing unoccupied garbage produces exact bit-identical eval output (zero unoccupied leakage).
+    with torch.no_grad():
+        graft.memory.values_down[1:].zero_()
+    out_clean = graft.memory.read(h, 0)
+    assert torch.equal(out_eval, out_clean)
+
+    # Null sink suppresses orthogonal unrelated queries even when only 1 slot is occupied.
+    with torch.no_grad():
+        graft.memory.null_logit.fill_(4.0)
+        k_unit = torch.zeros(1, 1, cfg.memory_key_dim)
+        k_unit[0, 0, 0] = 1.0
+        graft.memory.commit_candidate({0: (k_unit[0, 0], torch.ones(cfg.memory_value_rank))})
+        q_orth = torch.zeros(1, 1, cfg.hidden_size)
+        graft.memory.q_proj.weight.zero_()
+        graft.memory.q_proj.weight[1, 0] = 1.0
+        q_orth[0, 0, 0] = 1.0
+        out_orth = graft.memory.read(q_orth, 0)
+        graft.memory.q_proj.weight.zero_()
+        graft.memory.q_proj.weight[0, 0] = 1.0
+        out_match = graft.memory.read(q_orth, 0)
+    assert float(out_orth.abs().max().item()) < 0.1 * float(out_match.abs().max().item())
+    graft.remove_hooks()
+
+    # Synthetic Qwen4 4-stream (4*hidden output, hidden .mlp input/output) + lm_head capture + bifurcation hook preservation
+    class _Qwen4Layer(nn.Module):
+        def __init__(self, hidden: int) -> None:
+            super().__init__()
+            self.pre = nn.Linear(hidden * 4, hidden, bias=False)
+            self.mlp = _TinyFusedMLP(hidden)
+            self.post = nn.Linear(hidden, hidden * 4, bias=False)
+
+        def forward(self, x4: torch.Tensor) -> torch.Tensor:
+            h_in = self.pre(x4)
+            mlp_out, _ = self.mlp(h_in)
+            return x4 + self.post(mlp_out)
+
+    class _Qwen4Inner(nn.Module):
+        def __init__(self, vocab: int, hidden: int) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(vocab, hidden * 4)
+            self.layers = nn.ModuleList([_Qwen4Layer(hidden) for _ in range(4)])
+            self.collapse = nn.Linear(hidden * 4, hidden, bias=False)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            x4 = self.emb(ids)
+            for layer in self.layers:
+                x4 = layer(x4)
+            return self.collapse(x4)
+
+    class _Qwen4Config:
+        model_type = "qwen4_moe"
+
+    class _Qwen4LM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = _Qwen4Config()
+            self.model = _Qwen4Inner(64, 32)
+            self.lm_head = nn.Linear(32, 64, bias=False)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(self.model(ids))
+
+    q4 = _Qwen4LM()
+    q4_graft = AdharaEMGraft(q4, EMConfig.from_preset("tiny_test", write_gate_threshold=0.0))
+    ids = torch.randint(0, 64, (1, 6))
+    assert q4_graft.verify_zero_step_identity(ids) == 0.0
+    obs = q4_graft.observe_user_turn(ids, allow_write=True, commit=True)
+    assert obs["committed"] > 0
+    q4_graft.attach_bifurcation("model.layers.3.mlp", torch.randn(32), threshold=0.0)
+    assert q4_graft(ids).shape == (1, 6, 64)
+    q4_graft.remove_hooks()
+
+
+def test_em_v3_pure_base_observe_and_paged_span_recall_and_v2_compat(tmp_path):
+    torch.manual_seed(55)
+    base = _TinyMoELM()
+    cfg = EMConfig.from_preset(
+        "tiny_test",
+        memory_read_mode="span",
+        write_gate_threshold=0.0,
+        span_retrieve_min_weight=0.1,
+        span_retrieve_min_cosine=-1.0,
+    )
+    graft = AdharaEMGraft(base, cfg)
+    graft.memory.eval()
+    graft.write_head.eval()
+
+    teach_ids = torch.tensor([[7, 8, 9, 10]], dtype=torch.long)
+    query_ids = torch.tensor([[11, 12, 13]], dtype=torch.long)
+
+    # 1. Pure-base isolation: neither skill bifurcations nor committed memory can perturb observe_user_turn().
+    obs_clean = graft.observe_user_turn(query_ids, allow_write=True, commit=False)
+    base_betas = obs_clean["slot_betas"].clone()
+
+    adapter = graft.attach_bifurcation("model.layers.2.experts.0", torch.randn(32), threshold=-2.0)
+    with torch.no_grad():
+        adapter.branches[0].down_proj.weight.normal_(std=5.0)
+        graft.memory.values_down[:2].normal_(std=5.0)
+        graft.memory.slot_occupied[:2] = True
+    obs_after_skill_and_mem = graft.observe_user_turn(query_ids, allow_write=True, commit=False)
+    assert torch.equal(base_betas, obs_after_skill_and_mem["slot_betas"])
+
+    # 2. Paged verbatim span commit, atomic overwrite, neural retrieval, and brain pack roundtrip.
+    graft.memory.clear_writable_slots()
+    obs_teach = graft.observe_user_turn(teach_ids, allow_write=True, commit=True)
+    assert obs_teach["committed"] > 0
+    committed_slots = sorted(graft.memory.slot_spans.keys())
+    assert committed_slots and graft.memory.slot_spans[committed_slots[0]] == [7, 8, 9, 10]
+
+    # Point query projection directly onto the committed key so retrieval deterministically recalls it.
+    sid0 = committed_slots[0]
+    with torch.no_grad():
+        graft.memory.null_logit.fill_(-4.0)
+        graft.memory.keys[sid0].copy_(F.normalize(torch.ones(cfg.memory_key_dim), dim=-1))
+        graft.memory.q_proj.weight.fill_(0.25)
+
+    aug_ids, recalled = graft.build_memory_augmented_ids(query_ids, sep_ids=[63])
+    assert recalled and recalled[0]["slot_id"] == sid0
+    assert recalled[0]["token_ids"] == [7, 8, 9, 10]
+    assert aug_ids[0].tolist()[:5] == [7, 8, 9, 10, 63]
+    assert aug_ids[0].tolist()[-3:] == [11, 12, 13]
+
+    # Overwrite the same slot cleanly replaces its verbatim span.
+    graft.memory.commit_candidate({sid0: (graft.memory.keys[sid0].clone(), torch.zeros(cfg.memory_value_rank), 0.99)}, span_token_ids=[21, 22, 23])
+    recalled_after = graft.retrieve_memory_spans(query_ids)
+    assert recalled_after and recalled_after[0]["token_ids"] == [21, 22, 23]
+
+    # Consolidate promotes span to locked slots and preserves verbatim recall.
+    moved = graft.memory.consolidate_to_locked()
+    assert moved >= 1
+    assert all(sid >= cfg.writable_slots for sid in graft.memory.slot_spans)
+    recalled_locked = graft.retrieve_memory_spans(query_ids)
+    assert any(item["token_ids"] == [21, 22, 23] for item in recalled_locked)
+
+    # Save & load preserves slot_spans, and V2 checkpoint (without slot_betas/slot_spans) loads cleanly.
+    pack_dir = graft.save_brain_pack(tmp_path / "v3_pack")
+    payload = torch.load(pack_dir / "brain.pt", map_location="cpu", weights_only=True)
+    assert payload["slot_spans"]
+
+    torch.manual_seed(55)
+    fresh_v3 = AdharaEMGraft(_TinyMoELM(), EMConfig.load(pack_dir / "config.json"))
+    fresh_v3.load_brain_pack(pack_dir)
+    assert fresh_v3.memory.slot_spans == graft.memory.slot_spans
+
+    # Strip V3-only keys to simulate a V2 brain.pt checkpoint and verify seamless backward-compatible loading.
+    v2_payload = dict(payload)
+    v2_payload["memory"] = {k: v for k, v in payload["memory"].items() if k != "slot_betas"}
+    v2_payload.pop("slot_spans", None)
+    v2_dir = tmp_path / "v2_compat_pack"
+    v2_dir.mkdir()
+    EMConfig.load(pack_dir / "config.json").save(v2_dir / "config.json")
+    torch.save(v2_payload, v2_dir / "brain.pt")
+    torch.manual_seed(55)
+    compat_graft = AdharaEMGraft(_TinyMoELM(), EMConfig.load(v2_dir / "config.json"))
+    compat_graft.load_brain_pack(v2_dir)
+    assert compat_graft.memory.slot_spans == {}
+    assert torch.allclose(compat_graft.memory.slot_betas, torch.ones_like(compat_graft.memory.slot_betas))
+
+    graft.remove_hooks()
+    fresh_v3.remove_hooks()
+    compat_graft.remove_hooks()
+
+
+def test_em_v31_span_router_contrastive_multifact_and_null_rejection():
+    from scripts.train_adhara_em import _train_span_router
+
+    class _CharTok:
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            ids = [1 + (ord(ch) % 60) for ch in text[:16]]
+            return ([62] + ids) if add_special_tokens else ids
+
+    torch.manual_seed(77)
+    base = _TinyMoELM()
+    cfg = EMConfig.from_preset(
+        "tiny_test",
+        memory_read_mode="span",
+        span_retrieve_min_weight=0.25,
+        span_retrieve_min_cosine=0.20,
+    )
+    graft = AdharaEMGraft(base, cfg)
+    tok = _CharTok()
+
+    # Two distinct fact pairs (with overwrite phrasing sharing the same query) + negatives + unrelated anchors.
+    # Use distinct final tokens because _TinyMoELM is position-wise without cross-token attention.
+    episodes = [
+        {"teach": "cat_name_alpha_1", "query": "ask_cat_q1", "answer": "alpha", "should_write": True},
+        {"teach": "cat_rename_beta_2", "query": "ask_cat_q1", "answer": "beta", "should_write": True},
+        {"teach": "proj_code_star_3", "query": "ask_proj_q2", "answer": "star", "should_write": True},
+        {"teach": "city_home_oslo_4", "query": "ask_city_q3", "answer": "oslo", "should_write": True},
+        {"teach": "food_like_pear_5", "query": "ask_food_q4", "answer": "pear", "should_write": True},
+        {"teach": "neg_chitchat_h6", "query": "", "answer": "", "should_write": False},
+        {"teach": "neg_question_w7", "query": "", "answer": "", "should_write": False},
+        {"teach": "neg_hypo_maybe8", "query": "", "answer": "", "should_write": False},
+        {"teach": "neg_world_pari9", "query": "", "answer": "", "should_write": False},
+    ]
+    anchors = [
+        {"prompt": "anchor_capital_u", "answer": "paris"},
+        {"prompt": "anchor_python_v", "answer": "length"},
+    ]
+
+    stats = _train_span_router(
+        graft,
+        tok,
+        episodes,
+        anchors,
+        torch.device("cpu"),
+        epochs=60,
+        batch_size=8,
+        lr=1e-2,
+        gate_weight=1.0,
+        dropout=0.0,
+        max_null_logit=2.4,
+        seed=77,
+    )
+    assert stats["optimizer_steps"] > 0 and stats["final_loss"] < stats["initial_loss"]
+    # Uniform frozen tap ensemble: no winner-take-all collapse and null_logit stays bounded.
+    assert all(abs(s - 0.5) < 1e-4 for s in stats["layer_scales"])
+    assert 0.5 <= stats["null_logit"] <= 2.4 + 1e-4
+
+    # Commit two distinct facts into separate slots and verify clean selective retrieval + unrelated rejection.
+    graft.memory.clear_writable_slots()
+    t_cat = torch.tensor([tok.encode("cat_name_alpha_1")], dtype=torch.long)
+    t_proj = torch.tensor([tok.encode("proj_code_star_3")], dtype=torch.long)
+    t_neg = torch.tensor([tok.encode("neg_chitchat_h6")], dtype=torch.long)
+
+    o_cat = graft.observe_user_turn(t_cat, allow_write=True, commit=True)
+    o_proj = graft.observe_user_turn(t_proj, allow_write=True, commit=True)
+    o_neg = graft.observe_user_turn(t_neg, allow_write=True, commit=True)
+    assert o_cat["committed"] >= 1 and o_proj["committed"] >= 1 and o_neg["committed"] == 0
+
+    q_cat = torch.tensor([tok.encode("ask_cat_q1")], dtype=torch.long)
+    q_proj = torch.tensor([tok.encode("ask_proj_q2")], dtype=torch.long)
+    q_unrel = torch.tensor([tok.encode("anchor_capital_u")], dtype=torch.long)
+
+    rec_cat = graft.retrieve_memory_spans(q_cat)
+    rec_proj = graft.retrieve_memory_spans(q_proj)
+    rec_unrel = graft.retrieve_memory_spans(q_unrel)
+    assert rec_cat and rec_cat[0]["token_ids"] == t_cat[0].tolist()
+    assert rec_proj and rec_proj[0]["token_ids"] == t_proj[0].tolist()
+    assert rec_unrel == []
+
+    # Same-query overwrite phrase must write and replace the cat slot cleanly.
+    t_cat2 = torch.tensor([tok.encode("cat_rename_beta_2")], dtype=torch.long)
+    o_cat2 = graft.observe_user_turn(t_cat2, allow_write=True, commit=True)
+    assert o_cat2["committed"] >= 1
+    rec_cat_after = graft.retrieve_memory_spans(q_cat)
+    assert rec_cat_after and rec_cat_after[0]["token_ids"] == t_cat2[0].tolist()
     graft.remove_hooks()
 
 

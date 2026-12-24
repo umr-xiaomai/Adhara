@@ -318,6 +318,98 @@ class AdharaEMGraft(nn.Module):
                 "candidate": candidate,
             }
 
+    @torch.no_grad()
+    def retrieve_memory_spans(
+        self,
+        query_ids: torch.Tensor,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        top_k: int | None = None,
+        min_weight: float | None = None,
+        min_cosine: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Route a cold-start query via trained neural keys and return matching verbatim token spans."""
+        if not self.memory.slot_spans or not bool((self.memory.active_mask & self.memory.slot_occupied).any().item()):
+            return []
+
+        k_req = self.config.memory_top_k if top_k is None else int(top_k)
+        w_thr = self.config.span_retrieve_min_weight if min_weight is None else float(min_weight)
+        c_thr = self.config.span_retrieve_min_cosine if min_cosine is None else float(min_cosine)
+
+        self._capture_tap_queries = {}
+        try:
+            with self._pure_base_mode():
+                self._forward_logits(query_ids, attention_mask=attention_mask)
+            captured = dict(self._capture_tap_queries)
+        finally:
+            self._capture_tap_queries = None
+
+        if not captured:
+            return []
+
+        if attention_mask is not None:
+            last_idx = max(0, int(attention_mask[0].long().sum().item()) - 1)
+        else:
+            last_idx = max(0, int(query_ids.shape[1]) - 1)
+
+        scales = self.memory.layer_scales.detach().abs().float().tolist()
+        scale_sum = sum(scales[t] for t in captured)
+        slot_w: dict[int, float] = {}
+        slot_c: dict[int, float] = {}
+        for tap_idx, h_q in captured.items():
+            tap_weight = (scales[tap_idx] / scale_sum) if scale_sum > 1e-8 else (1.0 / len(captured))
+            h_last = h_q[0, min(last_idx, h_q.shape[1] - 1)]
+            for sid, w, cos in self.memory.query_slots(h_last, top_k=k_req):
+                if sid not in self.memory.slot_spans:
+                    continue
+                slot_w[sid] = slot_w.get(sid, 0.0) + tap_weight * w
+                slot_c[sid] = slot_c.get(sid, 0.0) + tap_weight * cos
+
+        ranked: list[dict[str, Any]] = []
+        for sid, agg_w in slot_w.items():
+            best_cos = slot_c[sid]
+            if agg_w >= w_thr and best_cos >= c_thr:
+                ranked.append(
+                    {
+                        "slot_id": sid,
+                        "weight": agg_w,
+                        "cosine": best_cos,
+                        "token_ids": list(self.memory.slot_spans[sid]),
+                    }
+                )
+        ranked.sort(key=lambda item: (item["weight"], item["cosine"]), reverse=True)
+        return ranked[: max(1, k_req)]
+
+    @torch.no_grad()
+    def build_memory_augmented_ids(
+        self,
+        query_ids: torch.Tensor,
+        *,
+        sep_ids: list[int] | None = None,
+        attention_mask: torch.Tensor | None = None,
+        top_k: int | None = None,
+        min_weight: float | None = None,
+        min_cosine: float | None = None,
+    ) -> tuple[torch.Tensor, list[dict[str, Any]]]:
+        """Prepend top-K neurally recalled verbatim spans ahead of query_ids (exact identity if none match)."""
+        recalled = self.retrieve_memory_spans(
+            query_ids,
+            attention_mask=attention_mask,
+            top_k=top_k,
+            min_weight=min_weight,
+            min_cosine=min_cosine,
+        )
+        if not recalled:
+            return query_ids, []
+        sep = [int(t) for t in sep_ids] if sep_ids else []
+        prefix: list[int] = []
+        for item in recalled:
+            prefix.extend(item["token_ids"])
+            if sep:
+                prefix.extend(sep)
+        prefix_t = torch.tensor([prefix], device=query_ids.device, dtype=query_ids.dtype)
+        return torch.cat([prefix_t, query_ids], dim=1), recalled
+
     def brain_param_count(self) -> int:
         total = sum(p.numel() for p in self.memory.parameters()) + sum(p.numel() for p in self.write_head.parameters())
         for adapter in self.bifurcations.values():
