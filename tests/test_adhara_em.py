@@ -355,7 +355,9 @@ def test_em_v3_pure_base_observe_and_paged_span_recall_and_v2_compat(tmp_path):
 
     # Strip V3-only keys to simulate a V2 brain.pt checkpoint and verify seamless backward-compatible loading.
     v2_payload = dict(payload)
-    v2_payload["memory"] = {k: v for k, v in payload["memory"].items() if k != "slot_betas"}
+    v2_payload["memory"] = {
+        k: v for k, v in payload["memory"].items() if k not in ("slot_betas", "query_attn.weight", "query_attn.bias")
+    }
     v2_payload.pop("slot_spans", None)
     v2_dir = tmp_path / "v2_compat_pack"
     v2_dir.mkdir()
@@ -372,7 +374,7 @@ def test_em_v3_pure_base_observe_and_paged_span_recall_and_v2_compat(tmp_path):
     compat_graft.remove_hooks()
 
 
-def test_em_v31_span_router_contrastive_multifact_and_null_rejection():
+def test_em_v31_span_router_contrastive_multifact_and_null_rejection(tmp_path):
     from scripts.train_adhara_em import _train_span_router
 
     class _CharTok:
@@ -385,6 +387,7 @@ def test_em_v31_span_router_contrastive_multifact_and_null_rejection():
     cfg = EMConfig.from_preset(
         "tiny_test",
         memory_read_mode="span",
+        span_query_source="final",
         span_retrieve_min_weight=0.25,
         span_retrieve_min_cosine=0.20,
     )
@@ -392,7 +395,6 @@ def test_em_v31_span_router_contrastive_multifact_and_null_rejection():
     tok = _CharTok()
 
     # Two distinct fact pairs (with overwrite phrasing sharing the same query) + negatives + unrelated anchors.
-    # Use distinct final tokens because _TinyMoELM is position-wise without cross-token attention.
     episodes = [
         {"teach": "cat_name_alpha_1", "query": "ask_cat_q1", "answer": "alpha", "should_write": True},
         {"teach": "cat_rename_beta_2", "query": "ask_cat_q1", "answer": "beta", "should_write": True},
@@ -409,6 +411,7 @@ def test_em_v31_span_router_contrastive_multifact_and_null_rejection():
         {"prompt": "anchor_python_v", "answer": "length"},
     ]
 
+    cache_file = tmp_path / "span_cache.pt"
     stats = _train_span_router(
         graft,
         tok,
@@ -421,12 +424,32 @@ def test_em_v31_span_router_contrastive_multifact_and_null_rejection():
         gate_weight=1.0,
         dropout=0.0,
         max_null_logit=2.4,
+        feature_cache=cache_file,
         seed=77,
     )
+    assert cache_file.is_file() and not stats["cache_loaded"]
     assert stats["optimizer_steps"] > 0 and stats["final_loss"] < stats["initial_loss"]
-    # Uniform frozen tap ensemble: no winner-take-all collapse and null_logit stays bounded.
+    assert stats["span_query_source"] == "final"
     assert all(abs(s - 0.5) < 1e-4 for s in stats["layer_scales"])
     assert 0.5 <= stats["null_logit"] <= 2.4 + 1e-4
+
+    # Verify disk feature cache reload works cleanly without re-extracting.
+    stats_reloaded = _train_span_router(
+        graft,
+        tok,
+        episodes,
+        anchors,
+        torch.device("cpu"),
+        epochs=2,
+        batch_size=8,
+        lr=1e-3,
+        gate_weight=1.0,
+        dropout=0.0,
+        max_null_logit=2.4,
+        feature_cache=cache_file,
+        seed=77,
+    )
+    assert stats_reloaded["cache_loaded"]
 
     # Commit two distinct facts into separate slots and verify clean selective retrieval + unrelated rejection.
     graft.memory.clear_writable_slots()
@@ -446,8 +469,8 @@ def test_em_v31_span_router_contrastive_multifact_and_null_rejection():
     rec_cat = graft.retrieve_memory_spans(q_cat)
     rec_proj = graft.retrieve_memory_spans(q_proj)
     rec_unrel = graft.retrieve_memory_spans(q_unrel)
-    assert rec_cat and rec_cat[0]["token_ids"] == t_cat[0].tolist()
-    assert rec_proj and rec_proj[0]["token_ids"] == t_proj[0].tolist()
+    assert len(rec_cat) == 1 and rec_cat[0]["token_ids"] == t_cat[0].tolist()
+    assert len(rec_proj) == 1 and rec_proj[0]["token_ids"] == t_proj[0].tolist()
     assert rec_unrel == []
 
     # Same-query overwrite phrase must write and replace the cat slot cleanly.
@@ -455,7 +478,7 @@ def test_em_v31_span_router_contrastive_multifact_and_null_rejection():
     o_cat2 = graft.observe_user_turn(t_cat2, allow_write=True, commit=True)
     assert o_cat2["committed"] >= 1
     rec_cat_after = graft.retrieve_memory_spans(q_cat)
-    assert rec_cat_after and rec_cat_after[0]["token_ids"] == t_cat2[0].tolist()
+    assert len(rec_cat_after) == 1 and rec_cat_after[0]["token_ids"] == t_cat2[0].tolist()
     graft.remove_hooks()
 
 

@@ -481,6 +481,35 @@ class AdharaEMGraft(nn.Module):
         w_thr = self.config.span_retrieve_min_weight if min_weight is None else float(min_weight)
         c_thr = self.config.span_retrieve_min_cosine if min_cosine is None else float(min_cosine)
 
+        if self.config.span_query_source == "final":
+            self._capture_hidden = None
+            self._should_capture = True
+            try:
+                with self._pure_base_mode():
+                    self._forward_logits(query_ids, attention_mask=attention_mask)
+                h_seq = self._capture_hidden
+            finally:
+                self._should_capture = False
+                self._capture_hidden = None
+            if h_seq is None:
+                return []
+            q_vec = self.memory.encode_query_seq(h_seq, token_mask=attention_mask)
+            ranked_final: list[dict[str, Any]] = []
+            for sid, w, cos in self.memory.query_slots_from_vector(q_vec, top_k=k_req):
+                if sid not in self.memory.slot_spans:
+                    continue
+                if w >= w_thr and cos >= c_thr:
+                    ranked_final.append(
+                        {
+                            "slot_id": sid,
+                            "weight": w,
+                            "cosine": cos,
+                            "token_ids": list(self.memory.slot_spans[sid]),
+                        }
+                    )
+            ranked_final.sort(key=lambda item: (item["weight"], item["cosine"]), reverse=True)
+            return ranked_final[: max(1, k_req)]
+
         self._capture_tap_queries = {}
         try:
             with self._pure_base_mode():
@@ -587,6 +616,10 @@ class AdharaEMGraft(nn.Module):
         if "slot_betas" not in mem_sd:
             # Backward-compatible with V1/V2 brain packs saved before per-slot beta logging.
             mem_sd["slot_betas"] = torch.ones(self.memory.n_slots, dtype=torch.float32)
+        if "query_attn.weight" not in mem_sd:
+            mem_sd["query_attn.weight"] = torch.zeros_like(self.memory.query_attn.weight, device="cpu")
+        if "query_attn.bias" not in mem_sd:
+            mem_sd["query_attn.bias"] = torch.zeros_like(self.memory.query_attn.bias, device="cpu")
         self.memory.load_state_dict(mem_sd, strict=True)
         self.memory.slot_spans = {int(k): [int(t) for t in v] for k, v in payload.get("slot_spans", {}).items()}
         self.write_head.load_state_dict(payload["write_head"], strict=True)

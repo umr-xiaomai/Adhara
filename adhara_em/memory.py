@@ -29,6 +29,10 @@ class SharedPagedMemoryBank(nn.Module):
 
         self.q_proj = nn.Linear(self.d_model, self.key_dim, bias=False)
         nn.init.normal_(self.q_proj.weight, std=0.02)
+        # Full-sequence token-salience pooler for Layer-40 symmetric span retrieval (zero-init -> uniform mean pool).
+        self.query_attn = nn.Linear(self.d_model, 1, bias=True)
+        nn.init.zeros_(self.query_attn.weight)
+        nn.init.zeros_(self.query_attn.bias)
         self.keys = nn.Parameter(F.normalize(torch.randn(self.n_slots, self.key_dim), dim=-1))
         # Zero-initialized slot values with bias-free value_up keep step-0 output exact 0.0
         # while non-zero layer_scales avoid a 0*0 gradient saddle point during write-head training.
@@ -73,6 +77,47 @@ class SharedPagedMemoryBank(nn.Module):
         null_col = self.null_logit.float().expand(scaled.shape[0], 1)
         weights = F.softmax(torch.cat([scaled, null_col], dim=-1), dim=-1)[:, :-1]
         return top_idx, weights, top_cos
+
+    def encode_query_seq(
+        self,
+        h_seq: torch.Tensor,
+        token_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Attention-pool a full query sequence (B, T, D) into a normalized (B, key_dim) retrieval vector."""
+        logits = self.query_attn(h_seq.to(self.query_attn.weight)).squeeze(-1).float()
+        if token_mask is not None:
+            valid = token_mask.to(device=logits.device, dtype=torch.bool)
+            logits = logits.masked_fill(~valid, -1e9)
+        w = F.softmax(logits, dim=-1).unsqueeze(-1)
+        pooled = (w * h_seq.to(device=logits.device, dtype=torch.float32)).sum(dim=1)
+        return F.normalize(self.q_proj(pooled.to(self.q_proj.weight)).float(), dim=-1, eps=1e-6)
+
+    @torch.no_grad()
+    def query_slots_from_vector(
+        self,
+        q_vec: torch.Tensor,
+        *,
+        top_k: int | None = None,
+    ) -> list[tuple[int, float, float]]:
+        """Return [(slot_id, weight, cosine)] given a pre-normalized query vector (..., key_dim)."""
+        valid_mask = self.active_mask & self.slot_occupied
+        if not bool(valid_mask.any().item()):
+            return []
+        q_flat = F.normalize(q_vec.reshape(1, self.key_dim).to(self.keys.device, dtype=torch.float32), dim=-1, eps=1e-6)
+        k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
+        raw_cos = q_flat @ k_norm.T
+        scores = raw_cos.masked_fill(~valid_mask, -1e9)
+        k_req = self.top_k if top_k is None else int(top_k)
+        k_eff = min(max(1, k_req), int(valid_mask.sum().item()))
+        top_cos, top_idx = torch.topk(scores, k=k_eff, dim=-1)
+        top_betas = self.slot_betas.float().index_select(0, top_idx.reshape(-1)).view(1, k_eff).clamp(min=1e-4, max=1.0)
+        scaled = top_cos * _MEMORY_LOGIT_SCALE + torch.log(top_betas)
+        null_col = self.null_logit.float().expand(1, 1)
+        weights = F.softmax(torch.cat([scaled, null_col], dim=-1), dim=-1)[:, :-1]
+        return [
+            (int(idx_t), float(w_t), float(c_t))
+            for idx_t, w_t, c_t in zip(top_idx[0].tolist(), weights[0].tolist(), top_cos[0].tolist())
+        ]
 
     @torch.no_grad()
     def query_slots(
