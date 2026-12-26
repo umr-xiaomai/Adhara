@@ -118,6 +118,12 @@ class SRGConfig:
     write_gate_threshold: float = 0.02
     write_context_gate: bool = False
 
+    # Full-duplex dual-stream interface (text today; reserved multi-codebook audio tomorrow)
+    duplex_enabled: bool = False
+    duplex_tick_ms: int = 80
+    duplex_audio_codebooks: int = 0
+    duplex_audio_vocab_size: int = 0
+
     # Training stability
     z_loss_weight: float = 1e-4
     dropout: float = 0.0
@@ -175,6 +181,15 @@ class SRGConfig:
             raise ValueError(f"delta_chunk_size must be a power of 2 >= 2, got {self.delta_chunk_size}")
         if self.n_steps < 1 or self.max_steps < self.n_steps:
             raise ValueError("n_steps must be >= 1 and max_steps >= n_steps")
+        if self.duplex_tick_ms < 1:
+            raise ValueError("duplex_tick_ms must be positive")
+        if self.duplex_audio_codebooks < 0 or self.duplex_audio_vocab_size < 0:
+            raise ValueError("duplex audio dimensions must be non-negative")
+        if self.duplex_audio_codebooks > 0:
+            if not self.duplex_enabled:
+                raise ValueError("duplex_audio_codebooks requires duplex_enabled=True")
+            if self.duplex_audio_vocab_size < 2:
+                raise ValueError("duplex_audio_vocab_size must be >= 2 when duplex_audio_codebooks > 0")
 
     @property
     def n_seq_ops(self) -> int:

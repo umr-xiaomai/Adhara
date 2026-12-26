@@ -24,6 +24,7 @@ from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from .config import AI_ID, BOS_ID, EOS_ID, MEM_ID, PAD_ID, SRGConfig
 from .contextual import SpanTransition, unit
+from .duplex import DuplexBridge
 from .sequence_ops import RMSNorm, SequenceOpPool, build_text_pos_coords, ensure_sdpa_backend
 from .tokenizer import ByteBPETokenizer
 from .unit_pool import PagedUnitPool, UnitPage
@@ -276,6 +277,37 @@ class AdharaSRG(nn.Module):
         self.contextual = SpanTransition(config) if config.contextual_routing else None
         if config.span_top_k:
             self.write_head.init_span(config)
+        self.duplex: DuplexBridge | None = DuplexBridge(config) if config.duplex_enabled else None
+
+    def enable_duplex(
+        self,
+        *,
+        tick_ms: int | None = None,
+        audio_codebooks: int | None = None,
+        audio_vocab_size: int | None = None,
+    ) -> DuplexBridge:
+        """Attach or upgrade the dual-stream full-duplex bridge on an existing AdharaSRG checkpoint."""
+        self.config.duplex_enabled = True
+        if tick_ms is not None:
+            self.config.duplex_tick_ms = int(tick_ms)
+        if audio_codebooks is not None:
+            self.config.duplex_audio_codebooks = int(audio_codebooks)
+        if audio_vocab_size is not None:
+            self.config.duplex_audio_vocab_size = int(audio_vocab_size)
+        self.config.__post_init__()
+        dev = self.tok_emb.weight.device
+        dtype = self.tok_emb.weight.dtype
+        needs_new = self.duplex is None or (
+            self.config.duplex_audio_codebooks > 0
+            and (
+                self.duplex.audio_bridge is None
+                or self.duplex.audio_bridge.num_codebooks != self.config.duplex_audio_codebooks
+                or self.duplex.audio_bridge.audio_vocab_size != self.config.duplex_audio_vocab_size
+            )
+        )
+        if needs_new:
+            self.duplex = DuplexBridge(self.config).to(device=dev, dtype=dtype)
+        return self.duplex
 
     def _compute_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         h = self.final_norm(hidden)
@@ -405,8 +437,9 @@ class AdharaSRG(nn.Module):
 
     def forward(
         self,
-        input_ids: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
         *,
+        inputs_embeds: torch.Tensor | None = None,
         targets: torch.Tensor | None = None,
         doc_ids: torch.Tensor | None = None,
         pos_coords: torch.Tensor | None = None,
@@ -427,8 +460,16 @@ class AdharaSRG(nn.Module):
         if self._pending_ckpt_stats and not torch.is_inference_mode_enabled():
             self._flush_pending_ckpt_stats()
 
-        bsz, seq_len = input_ids.shape
-        device = input_ids.device
+        if inputs_embeds is not None:
+            bsz, seq_len = inputs_embeds.shape[:2]
+            device = inputs_embeds.device
+            x = inputs_embeds
+        elif input_ids is not None:
+            bsz, seq_len = input_ids.shape
+            device = input_ids.device
+            x = self.tok_emb(input_ids)
+        else:
+            raise ValueError("forward requires either input_ids or inputs_embeds")
 
         past_len = int(kv_cache.get("past_len", 0)) if kv_cache is not None else 0
         if pos_coords is None:
@@ -441,15 +482,23 @@ class AdharaSRG(nn.Module):
             )
 
         if doc_ids is None:
-            prev_last_doc = kv_cache.get("last_doc_id") if kv_cache is not None else None
-            doc_ids = self.infer_doc_ids(input_ids, prev_last_doc=prev_last_doc)
+            if input_ids is not None:
+                prev_last_doc = kv_cache.get("last_doc_id") if kv_cache is not None else None
+                doc_ids = self.infer_doc_ids(input_ids, prev_last_doc=prev_last_doc)
+            else:
+                prev_last_doc = kv_cache.get("last_doc_id") if kv_cache is not None else None
+                base_doc = (
+                    prev_last_doc.to(device).unsqueeze(1)
+                    if prev_last_doc is not None
+                    else torch.zeros((bsz, 1), device=device, dtype=torch.long)
+                )
+                doc_ids = base_doc.expand(bsz, seq_len).clone()
         has_doc_boundary: bool | None = (
             bool(seq_len > 1 and (doc_ids[:, 1:] != doc_ids[:, :-1]).any())
             if (doc_ids is not None and kv_cache is None)
             else None
         )
 
-        x = self.tok_emb(input_ids)
         tokens = x
 
         op_damping = torch.zeros((bsz, seq_len, self.sequence_ops.n_total), device=device, dtype=torch.float32)
@@ -784,6 +833,88 @@ class AdharaSRG(nn.Module):
                     out["trace"]["depth_weights"] = weights.detach().cpu()
         return out
 
+    def forward_duplex(
+        self,
+        user_ids: torch.Tensor,
+        assistant_prev_ids: torch.Tensor,
+        *,
+        user_audio_codes: torch.Tensor | None = None,
+        assistant_prev_audio_codes: torch.Tensor | None = None,
+        target_text_ids: torch.Tensor | None = None,
+        target_actions: torch.Tensor | None = None,
+        target_audio_codes: torch.Tensor | None = None,
+        control_loss_weight: float = 1.0,
+        action_class_weights: torch.Tensor | None = None,
+        audio_loss_weight: float = 1.0,
+        halt_loss_weight: float = 0.0,
+        doc_ids: torch.Tensor | None = None,
+        steps_override: int | None = None,
+        kv_cache: dict[str, Any] | None = None,
+        use_cache: bool = False,
+        adaptive_halt: bool = False,
+        update_stats: bool | None = None,
+    ) -> dict[str, Any]:
+        """Simultaneous dual-stream full-duplex forward pass (text today, reserved multi-codebook audio)."""
+        if self.duplex is None:
+            raise RuntimeError("duplex is not enabled on this model; call model.enable_duplex() first")
+        fused, activity = self.duplex.fuse_inputs(
+            self.tok_emb,
+            user_ids,
+            assistant_prev_ids,
+            user_audio_codes=user_audio_codes,
+            assistant_prev_audio_codes=assistant_prev_audio_codes,
+        )
+        out = self.forward(
+            inputs_embeds=fused,
+            targets=target_text_ids,
+            doc_ids=doc_ids,
+            steps_override=steps_override,
+            kv_cache=kv_cache,
+            use_cache=use_cache,
+            adaptive_halt=adaptive_halt,
+            update_stats=update_stats,
+            return_hidden=True,
+            halt_loss_weight=halt_loss_weight,
+        )
+        norm_h = self.final_norm(out["hidden"])
+        control_logits, audio_logits = self.duplex.predict_outputs(norm_h)
+
+        text_loss = out["loss"]
+        control_loss: torch.Tensor | None = None
+        audio_loss: torch.Tensor | None = None
+        total_loss: torch.Tensor | None = text_loss
+
+        if target_actions is not None:
+            flat_ctrl = control_logits.reshape(-1, control_logits.shape[-1]).float()
+            flat_act = target_actions.reshape(-1)
+            control_loss = F.cross_entropy(flat_ctrl, flat_act, weight=action_class_weights, ignore_index=-100)
+            term = float(control_loss_weight) * control_loss
+            total_loss = term if total_loss is None else (total_loss + term)
+
+        if target_audio_codes is not None and audio_logits is not None:
+            per_cb = [
+                F.cross_entropy(
+                    al.reshape(-1, al.shape[-1]).float(),
+                    target_audio_codes[..., c].reshape(-1),
+                    ignore_index=-100,
+                )
+                for c, al in enumerate(audio_logits)
+            ]
+            audio_loss = torch.stack(per_cb).mean()
+            term = float(audio_loss_weight) * audio_loss
+            total_loss = term if total_loss is None else (total_loss + term)
+
+        out.update(
+            loss=total_loss,
+            text_loss=text_loss,
+            control_loss=control_loss,
+            audio_loss=audio_loss,
+            control_logits=control_logits,
+            audio_logits=audio_logits,
+            activity=activity,
+        )
+        return out
+
     @staticmethod
     def _summarize_trace(
         trace_ops: list[torch.Tensor],
@@ -1085,6 +1216,7 @@ class AdharaSRG(nn.Module):
             + sum(p.numel() for p in self.write_head.parameters())
             + sum(p.numel() for p in self.halt_head.parameters())
             + sum(p.numel() for p in self.final_norm.parameters())
+            + (sum(p.numel() for p in self.duplex.parameters()) if self.duplex is not None else 0)
         )
         pool_rep = self.unit_pool.parameter_report()
 

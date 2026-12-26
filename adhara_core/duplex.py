@@ -1,0 +1,837 @@
+"""Full-duplex dual-stream interface, TTS streaming bridge, and reserved audio codec hooks for Adhara-SRG.
+
+Supports simultaneous user-input and assistant-output streaming at fixed tick intervals
+(e.g. 80 ms / 12.5 Hz) over Adhara-SRG's O(1) recurrent session state and adaptive halting:
+- Current stage: Text Full-Duplex (streaming ASR / keyboard input -> streaming text deltas +
+  explicit LISTEN/SPEAK/BACKCHANNEL/YIELD floor control -> low-latency TTS sink with instant abort).
+- Reserved voice stage: Optional parallel multi-codebook AudioCodebookBridge + DuplexModalityCodec
+  protocol so future streaming RVQ audio codecs plug in without rewriting SRG or DuplexSession.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import IntEnum
+import math
+import random
+import time
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .config import BOS_ID, EOS_ID, PAD_ID, SRGConfig
+from .device_utils import resolve_device
+from .sequence_ops import RMSNorm
+
+if TYPE_CHECKING:
+    from .model import AdharaSRG
+    from .tokenizer import ByteBPETokenizer
+
+# Reuse PAD_ID (0) as the duplex silence / no-token marker so BYTE_OFFSET (8) and all
+# existing ByteBPETokenizer / AdharaSRG checkpoints remain 100% untouched.
+DUPLEX_SILENCE_ID = PAD_ID
+
+
+class DuplexAction(IntEnum):
+    """Per-tick conversational floor-control action predicted by DuplexBridge."""
+
+    LISTEN = 0       # Stay quiet (emit DUPLEX_SILENCE_ID) while listening or idle
+    SPEAK = 1        # Emit assistant text token to downstream TTS stream
+    BACKCHANNEL = 2  # Emit brief non-interrupting acknowledgment while user keeps floor
+    YIELD = 3        # User interrupted mid-utterance: immediately abort TTS and yield floor
+
+
+NUM_DUPLEX_ACTIONS = len(DuplexAction)
+ACTION_NAMES: tuple[str, ...] = ("listen", "speak", "backchannel", "yield")
+
+# Pure codepoint phrase delimiters for low-latency TTS chunking (zero CJK literals / zero regex).
+_TTS_BREAK_CHARS: frozenset[str] = frozenset(
+    {
+        ".", "!", "?", ",", ";", ":", "\n",
+        "\u3002", "\uff01", "\uff1f", "\uff0c", "\uff1b", "\uff1a", "\u3001",
+    }
+)
+
+
+# ============================================================================
+# 1. Reserved Voice / Multimodal Full-Duplex Extension Hooks
+# ============================================================================
+
+
+@runtime_checkable
+class DuplexModalityCodec(Protocol):
+    """Pluggable streaming codec contract reserved for future voice / audio-visual full-duplex.
+
+    A future 12.5 Hz neural audio codec (e.g. RVQ / Mimi-style) only needs to implement
+    these attributes and two chunk methods to bind directly into DuplexSession + AudioCodebookBridge.
+    """
+
+    @property
+    def tick_ms(self) -> int: ...
+
+    @property
+    def num_codebooks(self) -> int: ...
+
+    @property
+    def vocab_size(self) -> int: ...
+
+    def encode_chunk(self, raw_chunk: Any) -> list[int]: ...
+
+    def decode_chunk(self, codes: list[int]) -> Any: ...
+
+
+class AudioCodebookBridge(nn.Module):
+    """Optional parallel multi-codebook audio I/O bridge (instantiated only when audio_codebooks > 0).
+
+    Uses zero-initialized residual fusion so attaching audio codebooks to a text-pretrained
+    Adhara-SRG checkpoint introduces zero step-0 text logit drift.
+    """
+
+    def __init__(self, d_model: int, num_codebooks: int, audio_vocab_size: int, norm_eps: float = 1e-6) -> None:
+        super().__init__()
+        if num_codebooks < 1 or audio_vocab_size < 2:
+            raise ValueError("num_codebooks must be >= 1 and audio_vocab_size >= 2")
+        self.d_model = int(d_model)
+        self.num_codebooks = int(num_codebooks)
+        self.audio_vocab_size = int(audio_vocab_size)
+
+        self.user_codebook_embs = nn.ModuleList(
+            [nn.Embedding(self.audio_vocab_size, self.d_model) for _ in range(self.num_codebooks)]
+        )
+        self.ai_codebook_embs = nn.ModuleList(
+            [nn.Embedding(self.audio_vocab_size, self.d_model) for _ in range(self.num_codebooks)]
+        )
+        for emb in (*self.user_codebook_embs, *self.ai_codebook_embs):
+            nn.init.normal_(emb.weight, std=0.02)
+
+        self.in_norm = RMSNorm(self.d_model, eps=norm_eps)
+        self.in_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        nn.init.zeros_(self.in_proj.weight)
+
+        self.out_codebook_heads = nn.ModuleList(
+            [nn.Linear(self.d_model, self.audio_vocab_size, bias=False) for _ in range(self.num_codebooks)]
+        )
+        for head in self.out_codebook_heads:
+            nn.init.normal_(head.weight, std=0.02)
+
+    def embed(
+        self,
+        user_audio_codes: torch.Tensor | None = None,
+        assistant_prev_audio_codes: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Sum multi-codebook discrete audio frames (B, T, C) into a single (B, T, d_model) delta."""
+        acc: torch.Tensor | None = None
+        if user_audio_codes is not None:
+            if user_audio_codes.shape[-1] != self.num_codebooks:
+                raise ValueError(f"expected {self.num_codebooks} user audio codebooks, got {user_audio_codes.shape[-1]}")
+            for c, emb in enumerate(self.user_codebook_embs):
+                cur = emb(user_audio_codes[..., c])
+                acc = cur if acc is None else (acc + cur)
+        if assistant_prev_audio_codes is not None:
+            if assistant_prev_audio_codes.shape[-1] != self.num_codebooks:
+                raise ValueError(
+                    f"expected {self.num_codebooks} assistant audio codebooks, got {assistant_prev_audio_codes.shape[-1]}"
+                )
+            for c, emb in enumerate(self.ai_codebook_embs):
+                cur = emb(assistant_prev_audio_codes[..., c])
+                acc = cur if acc is None else (acc + cur)
+        if acc is None:
+            return None
+        scale = 1.0 / math.sqrt(float(self.num_codebooks))
+        return self.in_proj(self.in_norm(acc * scale))
+
+    def project(self, norm_hidden: torch.Tensor) -> list[torch.Tensor]:
+        """Predict parallel audio codebook logits [(B, T, audio_vocab_size), ...] from final_norm(hidden)."""
+        return [head(norm_hidden) for head in self.out_codebook_heads]
+
+
+# ============================================================================
+# 2. Low-Latency TTS Streaming Sink Interface
+# ============================================================================
+
+
+class TTSStreamSink:
+    """Base interface connecting text full-duplex output to any streaming TTS engine."""
+
+    def on_token(self, text_delta: str) -> list[str]:
+        return []
+
+    def on_flush(self, phrase: str) -> None:
+        return
+
+    def on_abort(self, reason: str = "user_barge_in") -> None:
+        return
+
+
+class SentenceChunkedTextSink(TTSStreamSink):
+    """Low-latency phrase buffer that flushes TTS-ready chunks on punctuation and aborts cleanly on YIELD."""
+
+    def __init__(self, *, min_flush_chars: int = 4, max_chunk_chars: int = 48) -> None:
+        self.min_flush_chars = max(1, int(min_flush_chars))
+        self.max_chunk_chars = max(self.min_flush_chars, int(max_chunk_chars))
+        self._buf: list[str] = []
+        self.flushed_phrases: list[str] = []
+        self.abort_events: list[str] = []
+
+    def pending_text(self) -> str:
+        return "".join(self._buf)
+
+    def on_token(self, text_delta: str) -> list[str]:
+        if not text_delta:
+            return []
+        self._buf.append(text_delta)
+        cur = "".join(self._buf)
+        emitted: list[str] = []
+        should_flush = (
+            len(cur) >= self.max_chunk_chars
+            or (len(cur) >= self.min_flush_chars and cur[-1] in _TTS_BREAK_CHARS)
+        )
+        if should_flush:
+            phrase = cur.strip()
+            self._buf.clear()
+            if phrase:
+                emitted.append(phrase)
+                self.flushed_phrases.append(phrase)
+                self.on_flush(phrase)
+        return emitted
+
+    def flush_remaining(self) -> list[str]:
+        phrase = "".join(self._buf).strip()
+        self._buf.clear()
+        if not phrase:
+            return []
+        self.flushed_phrases.append(phrase)
+        self.on_flush(phrase)
+        return [phrase]
+
+    def on_abort(self, reason: str = "user_barge_in") -> None:
+        self._buf.clear()
+        self.abort_events.append(reason)
+
+
+# ============================================================================
+# 3. Neural Dual-Stream Fusion & Floor-Control Head (DuplexBridge)
+# ============================================================================
+
+
+class DuplexBridge(nn.Module):
+    """Zero-shock dual-stream fusion + 4-way floor-control head attached to AdharaSRG."""
+
+    def __init__(self, config: SRGConfig) -> None:
+        super().__init__()
+        self.d_model = int(config.d_model)
+        self.tick_ms = int(config.duplex_tick_ms)
+
+        self.user_silence_emb = nn.Parameter(torch.zeros(self.d_model))
+        self.assistant_silence_emb = nn.Parameter(torch.zeros(self.d_model))
+        # 4 activity states: 0=both_silent, 1=user_only, 2=assistant_only, 3=overlap_barge_in
+        self.activity_emb = nn.Embedding(4, self.d_model)
+        nn.init.zeros_(self.activity_emb.weight)
+
+        self.in_norm = RMSNorm(self.d_model * 2, eps=config.norm_eps)
+        self.stream_mix = nn.Linear(self.d_model * 2, self.d_model, bias=False)
+        nn.init.zeros_(self.stream_mix.weight)
+
+        self.control_head = nn.Linear(self.d_model, NUM_DUPLEX_ACTIONS, bias=True)
+        nn.init.normal_(self.control_head.weight, std=0.01)
+        nn.init.zeros_(self.control_head.bias)
+
+        self.audio_bridge: AudioCodebookBridge | None = None
+        if config.duplex_audio_codebooks > 0 and config.duplex_audio_vocab_size > 0:
+            self.audio_bridge = AudioCodebookBridge(
+                self.d_model,
+                config.duplex_audio_codebooks,
+                config.duplex_audio_vocab_size,
+                norm_eps=config.norm_eps,
+            )
+
+    def fuse_inputs(
+        self,
+        tok_emb: nn.Embedding,
+        user_ids: torch.Tensor,
+        assistant_prev_ids: torch.Tensor,
+        *,
+        user_audio_codes: torch.Tensor | None = None,
+        assistant_prev_audio_codes: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fuse simultaneous user & assistant streams into one (B, T, d_model) SRG input tensor.
+
+        At step 0 (zero-init residual stream_mix & activity_emb):
+        - user-only ticks equal tok_emb(user_ids) exactly;
+        - assistant-only ticks equal tok_emb(assistant_prev_ids) exactly;
+        - simultaneous overlap ticks average both streams and trigger activity=3 (barge-in).
+        """
+        u_active = user_ids != DUPLEX_SILENCE_ID
+        a_active = assistant_prev_ids != DUPLEX_SILENCE_ID
+        activity = u_active.long() + 2 * a_active.long()
+
+        u_raw = tok_emb(user_ids)
+        a_raw = tok_emb(assistant_prev_ids)
+        u_sil = self.user_silence_emb.to(dtype=u_raw.dtype).view(1, 1, -1)
+        a_sil = self.assistant_silence_emb.to(dtype=a_raw.dtype).view(1, 1, -1)
+        u_vec = torch.where(u_active.unsqueeze(-1), u_raw, u_sil)
+        a_vec = torch.where(a_active.unsqueeze(-1), a_raw, a_sil)
+
+        only_u = u_active & (~a_active)
+        only_a = a_active & (~u_active)
+        base_mix = torch.where(
+            only_u.unsqueeze(-1),
+            u_vec,
+            torch.where(only_a.unsqueeze(-1), a_vec, 0.5 * (u_vec + a_vec)),
+        )
+        cat = torch.cat([u_vec, a_vec], dim=-1)
+        fused = base_mix + self.stream_mix(self.in_norm(cat)) + self.activity_emb(activity).to(dtype=base_mix.dtype)
+
+        if self.audio_bridge is not None and (user_audio_codes is not None or assistant_prev_audio_codes is not None):
+            audio_delta = self.audio_bridge.embed(user_audio_codes, assistant_prev_audio_codes)
+            if audio_delta is not None:
+                fused = fused + audio_delta.to(dtype=fused.dtype)
+        return fused, activity
+
+    def predict_outputs(self, norm_hidden: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
+        """Predict 4-way floor-control logits and optional parallel audio codebook logits."""
+        control_logits = self.control_head(norm_hidden)
+        audio_logits = self.audio_bridge.project(norm_hidden) if self.audio_bridge is not None else None
+        return control_logits, audio_logits
+
+
+# ============================================================================
+# 4. Live O(1) Streaming Full-Duplex Runtime Session
+# ============================================================================
+
+
+@dataclass
+class DuplexTickResult:
+    """Output emitted by one full-duplex tick."""
+
+    tick_index: int
+    action: DuplexAction
+    action_name: str
+    action_probs: dict[str, float]
+    emitted_token_id: int
+    emitted_text: str
+    tts_flushed: list[str]
+    abort_tts: bool
+    steps_executed: int
+    tick_ms: float
+    wrote_slots: int = 0
+    max_beta: float = 0.0
+    emitted_audio_codes: list[int] | None = None
+
+
+class DuplexSession:
+    """Stateful O(1) incremental full-duplex session over Adhara-SRG + optional TTS sink / audio codec."""
+
+    def __init__(
+        self,
+        model: AdharaSRG,
+        tokenizer: ByteBPETokenizer,
+        *,
+        tts_sink: TTSStreamSink | None = None,
+        audio_codec: DuplexModalityCodec | None = None,
+        silence_write_patience: int = 2,
+    ) -> None:
+        if model.duplex is None:
+            raise ValueError("AdharaSRG must have duplex enabled (call model.enable_duplex() or set duplex_enabled=True)")
+        self.model = model
+        self.tokenizer = tokenizer
+        self.tts_sink = tts_sink if tts_sink is not None else SentenceChunkedTextSink()
+        self.audio_codec = audio_codec
+        self.silence_write_patience = max(1, int(silence_write_patience))
+        self.reset()
+
+    def reset(self) -> None:
+        self.kv_cache: dict[str, Any] | None = None
+        self.assistant_prev_id: int = DUPLEX_SILENCE_ID
+        self.assistant_prev_audio: list[int] | None = None
+        self.tick_index: int = 0
+        self.speaking: bool = False
+        self._user_turn_ids: list[int] = []
+        self._consec_user_silence: int = 0
+        self._pending_out_tokens: list[int] = []
+        self._decoded_prefix: str = ""
+        if isinstance(self.tts_sink, SentenceChunkedTextSink):
+            self.tts_sink._buf.clear()
+
+    def _decode_incremental_delta(self, tok_id: int) -> str:
+        """Decode UTF-8 multi-byte token streams incrementally without corrupting split characters."""
+        self._pending_out_tokens.append(int(tok_id))
+        full_text = self.tokenizer.decode(self._pending_out_tokens, skip_special=True)
+        # Wait if trailing replacement char indicates an incomplete UTF-8 byte sequence.
+        if full_text.endswith("\ufffd"):
+            return ""
+        if full_text.startswith(self._decoded_prefix):
+            delta = full_text[len(self._decoded_prefix) :]
+        else:
+            delta = full_text
+        self._decoded_prefix = full_text
+        return delta
+
+    def _reset_decoder_buffer(self) -> None:
+        self._pending_out_tokens.clear()
+        self._decoded_prefix = ""
+
+    @torch.no_grad()
+    def step(
+        self,
+        user_token_id: int = DUPLEX_SILENCE_ID,
+        *,
+        user_audio_codes: list[int] | None = None,
+        raw_audio_chunk: Any | None = None,
+        temperature: float = 0.0,
+        top_k: int = 40,
+        steps_override: int | None = None,
+        adaptive_halt: bool = False,
+        allow_write: bool = False,
+        force_interrupt: bool = False,
+        action_override: DuplexAction | None = None,
+    ) -> DuplexTickResult:
+        """Advance the full-duplex stream by one O(1) tick."""
+        t0 = time.perf_counter()
+        was_training = self.model.training
+        self.model.eval()
+        device = self.model.tok_emb.weight.device
+
+        if user_audio_codes is None and raw_audio_chunk is not None and self.audio_codec is not None:
+            user_audio_codes = list(self.audio_codec.encode_chunk(raw_audio_chunk))
+
+        u_t = torch.tensor([[int(user_token_id)]], device=device, dtype=torch.long)
+        a_t = torch.tensor([[int(self.assistant_prev_id)]], device=device, dtype=torch.long)
+        u_aud_t = (
+            torch.tensor([[user_audio_codes]], device=device, dtype=torch.long)
+            if user_audio_codes is not None
+            else None
+        )
+        a_aud_t = (
+            torch.tensor([[self.assistant_prev_audio]], device=device, dtype=torch.long)
+            if self.assistant_prev_audio is not None
+            else None
+        )
+
+        # Keep one continuous document stream across ticks within a duplex session.
+        doc_t = torch.zeros((1, 1), device=device, dtype=torch.long)
+        out = self.model.forward_duplex(
+            u_t,
+            a_t,
+            user_audio_codes=u_aud_t,
+            assistant_prev_audio_codes=a_aud_t,
+            doc_ids=doc_t,
+            steps_override=steps_override,
+            kv_cache=self.kv_cache,
+            use_cache=True,
+            adaptive_halt=adaptive_halt,
+            update_stats=False,
+        )
+        self.kv_cache = out["kv_cache"]
+
+        ctrl_logits = out["control_logits"][0, -1].float()
+        ctrl_probs_t = F.softmax(ctrl_logits, dim=-1)
+        ctrl_probs = {name: round(float(ctrl_probs_t[idx].item()), 4) for idx, name in enumerate(ACTION_NAMES)}
+
+        if force_interrupt and self.speaking:
+            action = DuplexAction.YIELD
+        elif action_override is not None:
+            action = DuplexAction(int(action_override))
+        else:
+            action = DuplexAction(int(torch.argmax(ctrl_logits).item()))
+
+        emitted_id = DUPLEX_SILENCE_ID
+        emitted_text = ""
+        tts_flushed: list[str] = []
+        abort_tts = False
+        emitted_audio: list[int] | None = None
+
+        if action == DuplexAction.YIELD:
+            abort_tts = True
+            self.speaking = False
+            self.assistant_prev_id = DUPLEX_SILENCE_ID
+            self.assistant_prev_audio = None
+            self._reset_decoder_buffer()
+            self.tts_sink.on_abort("user_barge_in")
+        elif action == DuplexAction.LISTEN:
+            if self.speaking and isinstance(self.tts_sink, SentenceChunkedTextSink):
+                tts_flushed.extend(self.tts_sink.flush_remaining())
+            self.speaking = False
+            self.assistant_prev_id = DUPLEX_SILENCE_ID
+            self.assistant_prev_audio = None
+            self._reset_decoder_buffer()
+        else:
+            text_logits = out["logits"][0, -1].float().clone()
+            # Never emit PAD_ID (silence) when floor controller chose SPEAK or BACKCHANNEL.
+            text_logits[DUPLEX_SILENCE_ID] = float("-inf")
+            if temperature <= 0.0:
+                next_id = int(torch.argmax(text_logits).item())
+            else:
+                scaled = text_logits / float(temperature)
+                if 0 < top_k < scaled.shape[-1]:
+                    v, _ = torch.topk(scaled, k=top_k)
+                    scaled = scaled.masked_fill(scaled < v[-1], float("-inf"))
+                next_id = int(torch.multinomial(F.softmax(scaled, dim=-1), num_samples=1).item())
+
+            if next_id == EOS_ID:
+                if isinstance(self.tts_sink, SentenceChunkedTextSink):
+                    tts_flushed.extend(self.tts_sink.flush_remaining())
+                self.speaking = False
+                self.assistant_prev_id = DUPLEX_SILENCE_ID
+                self.assistant_prev_audio = None
+                self._reset_decoder_buffer()
+                emitted_id = EOS_ID
+            else:
+                emitted_id = next_id
+                self.speaking = action == DuplexAction.SPEAK
+                self.assistant_prev_id = next_id
+                emitted_text = self._decode_incremental_delta(next_id)
+                if emitted_text:
+                    tts_flushed.extend(self.tts_sink.on_token(emitted_text))
+
+            if out.get("audio_logits") is not None:
+                emitted_audio = [int(torch.argmax(al[0, -1]).item()) for al in out["audio_logits"]]
+                self.assistant_prev_audio = emitted_audio
+
+        # Strict user-only online episodic write on end-of-user-utterance silence boundary.
+        wrote_slots = 0
+        max_beta = 0.0
+        if int(user_token_id) != DUPLEX_SILENCE_ID:
+            self._user_turn_ids.append(int(user_token_id))
+            self._consec_user_silence = 0
+        else:
+            self._consec_user_silence += 1
+            if (
+                allow_write
+                and self._user_turn_ids
+                and self._consec_user_silence == self.silence_write_patience
+            ):
+                user_only = torch.tensor([[BOS_ID, *self._user_turn_ids]], device=device, dtype=torch.long)
+                obs = self.model.observe_user_turn(user_only, allow_write=True, differentiable=False, commit=True)
+                wrote_slots = int(obs.get("committed", 0))
+                max_beta = float(obs.get("max_beta", 0.0))
+                self._user_turn_ids.clear()
+
+        self.tick_index += 1
+        tick_ms = (time.perf_counter() - t0) * 1000.0
+        if was_training:
+            self.model.train()
+
+        return DuplexTickResult(
+            tick_index=self.tick_index - 1,
+            action=action,
+            action_name=ACTION_NAMES[int(action)],
+            action_probs=ctrl_probs,
+            emitted_token_id=emitted_id,
+            emitted_text=emitted_text,
+            tts_flushed=tts_flushed,
+            abort_tts=abort_tts,
+            steps_executed=int(out["steps_executed"]),
+            tick_ms=round(tick_ms, 3),
+            wrote_slots=wrote_slots,
+            max_beta=max_beta,
+            emitted_audio_codes=emitted_audio,
+        )
+
+    def step_text_chunk(
+        self,
+        user_text: str = "",
+        *,
+        temperature: float = 0.0,
+        top_k: int = 40,
+        steps_override: int | None = None,
+        adaptive_halt: bool = False,
+        allow_write: bool = False,
+        force_interrupt: bool = False,
+    ) -> list[DuplexTickResult]:
+        """Feed an incremental user text chunk (or empty silence tick) into the full-duplex stream."""
+        ids = self.tokenizer.encode(user_text, allow_special=False) if user_text else [DUPLEX_SILENCE_ID]
+        results: list[DuplexTickResult] = []
+        for idx, tok_id in enumerate(ids):
+            results.append(
+                self.step(
+                    tok_id,
+                    temperature=temperature,
+                    top_k=top_k,
+                    steps_override=steps_override,
+                    adaptive_halt=adaptive_halt,
+                    allow_write=allow_write,
+                    force_interrupt=force_interrupt and idx == 0 and bool(user_text),
+                    action_override=DuplexAction.LISTEN if (force_interrupt and idx > 0 and bool(user_text)) else None,
+                )
+            )
+        return results
+
+    def drain_speaking(
+        self,
+        *,
+        max_ticks: int = 64,
+        temperature: float = 0.0,
+        top_k: int = 40,
+        steps_override: int | None = None,
+        adaptive_halt: bool = False,
+        allow_write: bool = False,
+    ) -> list[DuplexTickResult]:
+        """Run silence ticks until assistant finishes speaking or yields."""
+        results: list[DuplexTickResult] = []
+        for _ in range(max(1, int(max_ticks))):
+            r = self.step(
+                DUPLEX_SILENCE_ID,
+                temperature=temperature,
+                top_k=top_k,
+                steps_override=steps_override,
+                adaptive_halt=adaptive_halt,
+                allow_write=allow_write,
+            )
+            results.append(r)
+            if r.emitted_token_id == EOS_ID or r.action in (DuplexAction.LISTEN, DuplexAction.YIELD):
+                break
+        return results
+
+
+# ============================================================================
+# 5. Supervised Full-Duplex Timeline Builder & Training Loop
+# ============================================================================
+
+
+@dataclass
+class DuplexSample:
+    """One dual-stream conversational episode supporting overlap barge-in and backchannels."""
+
+    user_text: str
+    assistant_text: str
+    interrupt_text: str = ""
+    interrupt_after_tokens: int = 0
+    post_interrupt_text: str = ""
+    backchannel_text: str = ""
+    backchannel_at_user_token: int = 0
+    lead_silence: int = 1
+    tail_silence: int = 1
+
+
+def build_duplex_timeline(
+    tokenizer: ByteBPETokenizer,
+    sample: DuplexSample,
+    *,
+    max_seq_len: int | None = None,
+) -> dict[str, torch.Tensor]:
+    """Encode a DuplexSample into aligned dual-stream tensors for parallel teacher-forced training."""
+    u_tokens = tokenizer.encode(sample.user_text, allow_special=False)
+    a_tokens = tokenizer.encode(sample.assistant_text, allow_special=False) + [EOS_ID]
+    bc_tokens = tokenizer.encode(sample.backchannel_text, allow_special=False) if sample.backchannel_text else []
+    int_tokens = tokenizer.encode(sample.interrupt_text, allow_special=False) if sample.interrupt_text else []
+    post_tokens = (
+        tokenizer.encode(sample.post_interrupt_text, allow_special=False) + [EOS_ID]
+        if sample.post_interrupt_text
+        else []
+    )
+
+    user_ids: list[int] = []
+    ai_prev_ids: list[int] = []
+    tgt_text: list[int] = []
+    tgt_action: list[int] = []
+
+    def _append(u_id: int, a_prev: int, t_id: int, act: DuplexAction) -> None:
+        user_ids.append(int(u_id))
+        ai_prev_ids.append(int(a_prev))
+        tgt_text.append(int(t_id))
+        tgt_action.append(int(act))
+
+    # 1. Optional lead-in idle ticks
+    for _ in range(max(0, int(sample.lead_silence))):
+        _append(DUPLEX_SILENCE_ID, DUPLEX_SILENCE_ID, -100, DuplexAction.LISTEN)
+
+    # 2. User speaks while assistant listens (with optional non-interrupting backchannel)
+    prev_ai = DUPLEX_SILENCE_ID
+    bc_start = max(0, int(sample.backchannel_at_user_token))
+    for i, u_tok in enumerate(u_tokens):
+        bc_offset = i - bc_start
+        if bc_tokens and 0 <= bc_offset < len(bc_tokens):
+            tok_out = bc_tokens[bc_offset]
+            _append(u_tok, prev_ai, tok_out, DuplexAction.BACKCHANNEL)
+            prev_ai = tok_out
+        else:
+            _append(u_tok, prev_ai, -100, DuplexAction.LISTEN)
+            prev_ai = DUPLEX_SILENCE_ID
+
+    # 3. Assistant speaks (optionally interrupted mid-utterance by user barge-in)
+    prev_ai = DUPLEX_SILENCE_ID
+    has_interrupt = bool(int_tokens) and len(a_tokens) > 1
+    cut_at = (
+        max(1, min(len(a_tokens) - 1, int(sample.interrupt_after_tokens)))
+        if has_interrupt
+        else len(a_tokens)
+    )
+    for tok_out in a_tokens[:cut_at]:
+        _append(DUPLEX_SILENCE_ID, prev_ai, tok_out, DuplexAction.SPEAK)
+        prev_ai = DUPLEX_SILENCE_ID if tok_out == EOS_ID else tok_out
+
+    if has_interrupt:
+        # First tick of barge-in: user token overlaps with assistant's active speech -> YIELD!
+        _append(int_tokens[0], prev_ai, -100, DuplexAction.YIELD)
+        prev_ai = DUPLEX_SILENCE_ID
+        for u_tok in int_tokens[1:]:
+            _append(u_tok, DUPLEX_SILENCE_ID, -100, DuplexAction.LISTEN)
+        # Pivot reply addressing the interruption
+        for tok_out in post_tokens:
+            _append(DUPLEX_SILENCE_ID, prev_ai, tok_out, DuplexAction.SPEAK)
+            prev_ai = DUPLEX_SILENCE_ID if tok_out == EOS_ID else tok_out
+
+    # 4. Trailing silence ticks
+    for _ in range(max(0, int(sample.tail_silence))):
+        _append(DUPLEX_SILENCE_ID, DUPLEX_SILENCE_ID, -100, DuplexAction.LISTEN)
+
+    if max_seq_len is not None and len(user_ids) > max_seq_len:
+        user_ids = user_ids[:max_seq_len]
+        ai_prev_ids = ai_prev_ids[:max_seq_len]
+        tgt_text = tgt_text[:max_seq_len]
+        tgt_action = tgt_action[:max_seq_len]
+
+    return {
+        "user_ids": torch.tensor(user_ids, dtype=torch.long),
+        "assistant_prev_ids": torch.tensor(ai_prev_ids, dtype=torch.long),
+        "target_text_ids": torch.tensor(tgt_text, dtype=torch.long),
+        "target_actions": torch.tensor(tgt_action, dtype=torch.long),
+    }
+
+
+@dataclass
+class DuplexTrainConfig:
+    steps: int = 80
+    batch_size: int = 8
+    lr: float = 3e-4
+    control_loss_weight: float = 1.0
+    yield_class_weight: float = 2.0
+    audio_loss_weight: float = 1.0
+    halt_loss_weight: float = 0.0
+    freeze_backbone: bool = False
+    device: str = "auto"
+    seed: int = 42
+
+
+@dataclass
+class DuplexTrainReport:
+    steps_run: int
+    initial_loss: float
+    final_loss: float
+    final_text_loss: float
+    final_control_loss: float
+    control_accuracy: float
+    yield_accuracy: float | None
+    loss_history: list[float] = field(default_factory=list)
+
+
+def train_duplex(
+    model: AdharaSRG,
+    tokenizer: ByteBPETokenizer,
+    samples: list[DuplexSample],
+    cfg: DuplexTrainConfig,
+) -> DuplexTrainReport:
+    """Train Adhara-SRG's dual-stream text full-duplex bridge and floor controller."""
+    if not samples:
+        raise ValueError("train_duplex requires at least one DuplexSample")
+    if model.duplex is None:
+        model.enable_duplex()
+
+    device = resolve_device(cfg.device)
+    model.to(device)
+    torch.manual_seed(cfg.seed)
+    rng = random.Random(cfg.seed)
+
+    timelines = [build_duplex_timeline(tokenizer, s, max_seq_len=model.config.max_seq_len) for s in samples]
+
+    orig_req_grad = {name: p.requires_grad for name, p in model.named_parameters()}
+    if cfg.freeze_backbone:
+        for name, p in model.named_parameters():
+            p.requires_grad_(name.startswith("duplex.") or name.startswith("halt_head."))
+    params = [p for p in model.parameters() if p.requires_grad]
+    if not params:
+        raise ValueError("no trainable parameters found for train_duplex")
+
+    opt = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=1e-2)
+    action_weights = torch.tensor(
+        [1.0, 1.0, 1.2, float(cfg.yield_class_weight)],
+        device=device,
+        dtype=torch.float32,
+    )
+
+    loss_history: list[float] = []
+    last_text_loss = 0.0
+    last_ctrl_loss = 0.0
+    model.train()
+
+    try:
+        for _ in range(max(1, int(cfg.steps))):
+            batch_items = [timelines[rng.randrange(len(timelines))] for _ in range(max(1, int(cfg.batch_size)))]
+            max_t = max(int(item["user_ids"].shape[0]) for item in batch_items)
+            bsz = len(batch_items)
+
+            u_b = torch.full((bsz, max_t), DUPLEX_SILENCE_ID, device=device, dtype=torch.long)
+            a_b = torch.full((bsz, max_t), DUPLEX_SILENCE_ID, device=device, dtype=torch.long)
+            t_b = torch.full((bsz, max_t), -100, device=device, dtype=torch.long)
+            c_b = torch.full((bsz, max_t), -100, device=device, dtype=torch.long)
+
+            for i, item in enumerate(batch_items):
+                t_len = int(item["user_ids"].shape[0])
+                u_b[i, :t_len] = item["user_ids"].to(device)
+                a_b[i, :t_len] = item["assistant_prev_ids"].to(device)
+                t_b[i, :t_len] = item["target_text_ids"].to(device)
+                c_b[i, :t_len] = item["target_actions"].to(device)
+
+            opt.zero_grad(set_to_none=True)
+            out = model.forward_duplex(
+                u_b,
+                a_b,
+                target_text_ids=t_b,
+                target_actions=c_b,
+                control_loss_weight=cfg.control_loss_weight,
+                action_class_weights=action_weights,
+                halt_loss_weight=cfg.halt_loss_weight,
+                doc_ids=torch.zeros((bsz, max_t), device=device, dtype=torch.long),
+            )
+            loss = out["loss"]
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step()
+
+            loss_val = float(loss.detach().item())
+            loss_history.append(loss_val)
+            last_text_loss = float(out["text_loss"].detach().item()) if out["text_loss"] is not None else 0.0
+            last_ctrl_loss = float(out["control_loss"].detach().item()) if out["control_loss"] is not None else 0.0
+    finally:
+        for name, p in model.named_parameters():
+            if name in orig_req_grad:
+                p.requires_grad_(orig_req_grad[name])
+
+    # Evaluate floor-control accuracy and barge-in YIELD recall on training timelines.
+    model.eval()
+    ctrl_correct = 0
+    ctrl_total = 0
+    yield_correct = 0
+    yield_total = 0
+    with torch.no_grad():
+        for item in timelines:
+            u_t = item["user_ids"].unsqueeze(0).to(device)
+            a_t = item["assistant_prev_ids"].unsqueeze(0).to(device)
+            c_t = item["target_actions"].to(device)
+            out = model.forward_duplex(
+                u_t,
+                a_t,
+                doc_ids=torch.zeros_like(u_t),
+                update_stats=False,
+            )
+            pred = out["control_logits"][0].argmax(dim=-1)
+            ctrl_correct += int((pred == c_t).sum().item())
+            ctrl_total += int(c_t.numel())
+            y_mask = c_t == int(DuplexAction.YIELD)
+            if bool(y_mask.any().item()):
+                yield_correct += int((pred[y_mask] == int(DuplexAction.YIELD)).sum().item())
+                yield_total += int(y_mask.sum().item())
+
+    return DuplexTrainReport(
+        steps_run=len(loss_history),
+        initial_loss=loss_history[0],
+        final_loss=loss_history[-1],
+        final_text_loss=last_text_loss,
+        final_control_loss=last_ctrl_loss,
+        control_accuracy=ctrl_correct / float(max(1, ctrl_total)),
+        yield_accuracy=(yield_correct / float(yield_total)) if yield_total else None,
+        loss_history=loss_history,
+    )

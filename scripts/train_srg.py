@@ -21,6 +21,7 @@ if _ROOT not in sys.path:
 from adhara_core.audit import anatomy_report
 from adhara_core.config import BOS_ID, EOS_ID, SRGConfig
 from adhara_core.corpus import iter_corpus_samples
+from adhara_core.duplex import DuplexSample, DuplexTrainConfig, train_duplex
 from adhara_core.model import AdharaSRG
 from adhara_core.streaming import TokenShards
 from adhara_core.device_utils import configure_accelerator, distributed_backend, resolve_device
@@ -110,8 +111,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--checkpoint-segment", type=int)
     parser.add_argument("--diverse", action="store_true", help="Increase penalties for repeating a unit")
     parser.add_argument("--corpus", type=str, nargs="+", help="Corpus files or directories")
-    parser.add_argument("--stage", choices=("all", "pretrain", "sft", "meta"), default="all")
-    parser.add_argument("--model-dir", type=Path, help="Pretrained input checkpoint for --stage sft or meta")
+    parser.add_argument("--stage", choices=("all", "pretrain", "sft", "meta", "duplex"), default="all")
+    parser.add_argument("--model-dir", type=Path, help="Pretrained input checkpoint for --stage sft, meta, or duplex")
+    parser.add_argument("--duplex-file", type=Path, help="JSONL full-duplex episodes (user_text, assistant_text, optional interrupt/backchannel)")
+    parser.add_argument("--duplex-tick-ms", type=int, default=80)
+    parser.add_argument("--duplex-audio-codebooks", type=int, default=0)
+    parser.add_argument("--duplex-audio-vocab-size", type=int, default=0)
+    parser.add_argument("--duplex-freeze-backbone", action="store_true")
+    parser.add_argument("--duplex-control-weight", type=float, default=1.0)
+    parser.add_argument("--duplex-yield-weight", type=float, default=2.0)
     parser.add_argument("--meta-file", type=Path, help="JSONL training episodes with teach/query/answer")
     parser.add_argument("--meta-steps", type=int, default=8)
     parser.add_argument("--meta-lr", type=float, default=1e-4)
@@ -158,24 +166,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.vary_context:
         args.align_writer = True
     world = int(os.environ.get("WORLD_SIZE", "1"))
-    if world > 1 and args.stage == "meta":
-        parser.error("run the separate meta stage in a single process")
+    if world > 1 and args.stage in ("meta", "duplex"):
+        parser.error("run the separate meta/duplex stage in a single process")
     if args.shards and args.stage == "sft" and (args.tokenizer or args.corpus):
         parser.error("--stage sft inherits tokenizer from --model-dir and cannot mix --shards with --corpus")
-    if args.shards and args.stage != "sft" and (not args.tokenizer or args.corpus or args.stage == "meta"):
+    if args.shards and args.stage != "sft" and (not args.tokenizer or args.corpus or args.stage in ("meta", "duplex")):
         parser.error("use --shards with --tokenizer for pretraining")
     if args.shards and args.stage == "all" and not args.meta_file:
         parser.error("use --stage pretrain or supply explicit --meta-file with packed shards")
-    if args.stage in ("meta", "sft") and (args.resume or args.training_state or args.save_every):
+    if args.stage in ("meta", "sft", "duplex") and (args.resume or args.training_state or args.save_every):
         parser.error("training state is for pretraining only")
     if args.stop_after is not None and (not args.training_state or args.stage != "pretrain"):
         parser.error("use --training-state and --stage pretrain for a planned interruption")
-    if args.stage in ("meta", "sft"):
+    if args.stage in ("meta", "sft", "duplex"):
         if args.span_top_k or args.contextual_routing or args.span_interaction or args.gated_context or args.write_context_gate or args.competitive_read:
-            parser.error("meta and sft training inherit routing and writer architecture from --model-dir")
+            parser.error("meta, sft, and duplex training inherit routing and writer architecture from --model-dir")
     if args.stage == "meta":
         if not args.model_dir or not (args.corpus or args.meta_file):
             parser.error("--stage meta requires --model-dir and either --meta-file or --corpus")
+    elif args.stage == "duplex":
+        if not args.model_dir or not args.duplex_file:
+            parser.error("--stage duplex requires --model-dir and --duplex-file")
     elif args.stage == "sft":
         if not args.model_dir or not (args.corpus or args.shards):
             parser.error("--stage sft requires --model-dir and either --corpus or --shards")
@@ -199,6 +210,59 @@ def main(argv: list[str] | None = None) -> int:
     if args.stage == "meta":
         model, tokenizer = AdharaSRG.load_checkpoint(args.model_dir)
         cfg = model.config
+    elif args.stage == "duplex":
+        model, tokenizer = AdharaSRG.load_checkpoint(args.model_dir)
+        model.enable_duplex(
+            tick_ms=args.duplex_tick_ms,
+            audio_codebooks=args.duplex_audio_codebooks if args.duplex_audio_codebooks > 0 else None,
+            audio_vocab_size=args.duplex_audio_vocab_size if args.duplex_audio_vocab_size > 0 else None,
+        )
+        cfg = model.config
+        duplex_samples: list[DuplexSample] = []
+        with args.duplex_file.open(encoding="utf-8") as src:
+            for line in src:
+                if line.strip():
+                    row = json.loads(line)
+                    duplex_samples.append(
+                        DuplexSample(
+                            user_text=str(row["user_text"]),
+                            assistant_text=str(row["assistant_text"]),
+                            interrupt_text=str(row.get("interrupt_text", "")),
+                            interrupt_after_tokens=int(row.get("interrupt_after_tokens", 0)),
+                            post_interrupt_text=str(row.get("post_interrupt_text", "")),
+                            backchannel_text=str(row.get("backchannel_text", "")),
+                            backchannel_at_user_token=int(row.get("backchannel_at_user_token", 0)),
+                            lead_silence=int(row.get("lead_silence", 1)),
+                            tail_silence=int(row.get("tail_silence", 1)),
+                        )
+                    )
+        start = time.monotonic()
+        d_report = train_duplex(
+            model,
+            tokenizer,
+            duplex_samples,
+            DuplexTrainConfig(
+                steps=args.steps,
+                batch_size=args.batch_size,
+                lr=args.lr,
+                control_loss_weight=args.duplex_control_weight,
+                yield_class_weight=args.duplex_yield_weight,
+                halt_loss_weight=args.halt_loss_weight,
+                freeze_backbone=args.duplex_freeze_backbone,
+                device=args.device,
+                seed=args.seed,
+            ),
+        )
+        summary["duplex"] = {
+            "seconds": round(time.monotonic() - start, 3),
+            "steps_run": d_report.steps_run,
+            "initial_loss": d_report.initial_loss,
+            "final_loss": d_report.final_loss,
+            "final_text_loss": d_report.final_text_loss,
+            "final_control_loss": d_report.final_control_loss,
+            "control_accuracy": d_report.control_accuracy,
+            "yield_accuracy": d_report.yield_accuracy,
+        }
     elif args.stage == "sft":
         model, tokenizer = AdharaSRG.load_checkpoint(args.model_dir)
         cfg = model.config

@@ -17,11 +17,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from .audit import anatomy_report
 from .config import EOS_ID, SRGConfig
+from .duplex import DUPLEX_SILENCE_ID, DuplexAction, DuplexSession, SentenceChunkedTextSink
 from .model import AdharaSRG
 from .tokenizer import ByteBPETokenizer
 from .updater import OfflineUpdater, Pairs
@@ -41,6 +42,19 @@ class ChatRequest(BaseModel):
 class Feedback(BaseModel):
     question: str = Field(min_length=1)
     answer: str = Field(min_length=1)
+
+
+class DuplexTickRequest(BaseModel):
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+    text: str = ""
+    audio_codes: list[int] | None = None
+    reset: bool = False
+    drain: bool = False
+    max_drain_ticks: int = 32
+    temperature: float = 0.0
+    allow_write: bool = False
+    force_interrupt: bool = False
+    steps_override: int | None = None
 
 
 @dataclass(frozen=True)
@@ -248,6 +262,7 @@ class SRGRuntime:
             raise ValueError("session capacity must be nonnegative")
         self.session_capacity = session_capacity
         self.sessions = OrderedDict()
+        self.duplex_sessions: OrderedDict[str, DuplexSession] = OrderedDict()
         self.auto_consolidate = auto_consolidate
         if auto_consolidate and (not model.online_write_trained or not model.config.span_top_k):
             raise ValueError("automatic consolidation requires a trained paged writer")
@@ -307,16 +322,94 @@ class SRGRuntime:
             self.offline.buffer.confirm(item)
             self.last_activity = time.monotonic()
 
+    def _get_duplex_session(self, session_id: str, *, reset: bool = False) -> DuplexSession:
+        if self.model.duplex is None:
+            raise ValueError("duplex is not enabled on this checkpoint")
+        if reset:
+            self.duplex_sessions.pop(session_id, None)
+        sess = self.duplex_sessions.get(session_id)
+        if sess is None:
+            sess = DuplexSession(self.model, self.tokenizer, tts_sink=SentenceChunkedTextSink())
+            self.duplex_sessions[session_id] = sess
+        self.duplex_sessions.move_to_end(session_id)
+        cap = max(8, self.session_capacity)
+        while len(self.duplex_sessions) > cap:
+            self.duplex_sessions.popitem(last=False)
+        return sess
+
+    def duplex_tick(self, req: DuplexTickRequest) -> dict[str, Any]:
+        with self.lock:
+            sess = self._get_duplex_session(req.session_id, reset=req.reset)
+            allow_w = bool(req.allow_write and self.online_write_enabled)
+            if req.audio_codes is not None:
+                ticks = [
+                    sess.step(
+                        DUPLEX_SILENCE_ID,
+                        user_audio_codes=req.audio_codes,
+                        temperature=req.temperature,
+                        steps_override=req.steps_override,
+                        allow_write=allow_w,
+                        force_interrupt=req.force_interrupt,
+                    )
+                ]
+            elif req.drain and not req.text:
+                ticks = sess.drain_speaking(
+                    max_ticks=req.max_drain_ticks,
+                    temperature=req.temperature,
+                    steps_override=req.steps_override,
+                    allow_write=allow_w,
+                )
+            else:
+                ticks = sess.step_text_chunk(
+                    req.text,
+                    temperature=req.temperature,
+                    steps_override=req.steps_override,
+                    allow_write=allow_w,
+                    force_interrupt=req.force_interrupt,
+                )
+            wrote_total = sum(t.wrote_slots for t in ticks)
+            if wrote_total:
+                self.revision += 1
+            self.last_activity = time.monotonic()
+            return {
+                "session_id": req.session_id,
+                "speaking": sess.speaking,
+                "emitted_text": "".join(t.emitted_text for t in ticks),
+                "tts_flushed": [p for t in ticks for p in t.tts_flushed],
+                "abort_tts": any(t.abort_tts for t in ticks),
+                "last_action": ticks[-1].action_name if ticks else "listen",
+                "wrote_slots": wrote_total,
+                "total_ms": round(sum(t.tick_ms for t in ticks), 3),
+                "ticks": [
+                    {
+                        "tick_index": t.tick_index,
+                        "action": t.action_name,
+                        "emitted_token_id": t.emitted_token_id,
+                        "emitted_text": t.emitted_text,
+                        "tts_flushed": t.tts_flushed,
+                        "abort_tts": t.abort_tts,
+                        "steps_executed": t.steps_executed,
+                        "tick_ms": t.tick_ms,
+                        "emitted_audio_codes": t.emitted_audio_codes,
+                    }
+                    for t in ticks
+                ],
+            }
+
     def status(self):
         with self.lock:
             return {
                 "architecture": "Adhara-SRG (Self-Routing Graph)",
                 "preset": self.model.config.preset_name,
+                "duplex_enabled": self.model.duplex is not None,
+                "duplex_tick_ms": self.model.config.duplex_tick_ms,
+                "duplex_audio_codebooks": self.model.config.duplex_audio_codebooks,
                 "online_write_trained": self.model.online_write_trained,
                 "online_write_enabled": self.online_write_enabled,
                 "anatomy": anatomy_report(self.model),
                 "revision": self.revision,
                 "sessions": len(self.sessions),
+                "duplex_sessions": len(self.duplex_sessions),
                 "session_capacity": self.session_capacity,
                 "auto_consolidate": self.auto_consolidate,
                 "offline": {**self.offline.buffer.counts(), "interval": self.offline.interval,
@@ -354,6 +447,41 @@ def create_app(runtime: SRGRuntime) -> FastAPI:
     @app.post("/v1/update/run")
     def update(autonomous: bool = False):
         return runtime.offline.run(autonomous=autonomous)
+
+    @app.post("/v1/duplex/tick")
+    def post_duplex_tick(req: DuplexTickRequest):
+        try:
+            return runtime.duplex_tick(req)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.websocket("/ws/duplex")
+    async def ws_duplex(websocket: WebSocket):
+        await websocket.accept()
+        session_id = websocket.query_params.get("session_id", "ws_default")
+        try:
+            while True:
+                raw = await websocket.receive_json()
+                req = DuplexTickRequest(
+                    session_id=str(raw.get("session_id", session_id)),
+                    text=str(raw.get("text", "")),
+                    audio_codes=raw.get("audio_codes"),
+                    reset=bool(raw.get("reset", False)),
+                    drain=bool(raw.get("drain", False)),
+                    max_drain_ticks=int(raw.get("max_drain_ticks", 32)),
+                    temperature=float(raw.get("temperature", 0.0)),
+                    allow_write=bool(raw.get("allow_write", False)),
+                    force_interrupt=bool(raw.get("force_interrupt", False)),
+                    steps_override=raw.get("steps_override"),
+                )
+                try:
+                    payload = runtime.duplex_tick(req)
+                except ValueError as exc:
+                    await websocket.send_json({"error": str(exc)})
+                    continue
+                await websocket.send_json(payload)
+        except WebSocketDisconnect:
+            return
 
     return app
 
