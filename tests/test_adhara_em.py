@@ -618,11 +618,14 @@ def test_em_qwen3_4b_preset_generic_lm_head_and_update_only(tmp_path):
     repo_root = Path(__file__).resolve().parents[1]
     cfg_35b_json = EMConfig.load(repo_root / "config" / "em_presets" / "35b_a3b_qwen4.json")
     cfg_4b_json = EMConfig.load(repo_root / "config" / "em_presets" / "4b_qwen3_1k_mem.json")
+    cfg_4b35_json = EMConfig.load(repo_root / "config" / "em_presets" / "4b_qwen35_1k_mem.json")
     assert cfg_35b_json.writable_slots == 128 and cfg_35b_json.memory_key_dim == 256
     assert cfg_35b_json.span_hybrid_lexical_weight == 0.0 and cfg_35b_json.span_candidate_top_k == 0
     assert cfg_4b_json.writable_slots == 1024 and cfg_4b_json.memory_slots == 2048
     assert cfg_4b_json.memory_key_dim == 512 and cfg_4b_json.span_candidate_top_k == 16
     assert cfg_4b_json.span_hybrid_lexical_weight == 0.25
+    assert cfg_4b35_json.base_model_id == "Qwen/Qwen3.5-4B" and cfg_4b35_json.num_layers == 32
+    assert cfg_4b35_json.writable_slots == 1024 and cfg_4b35_json.memory_key_dim == 512
     assert "qwen4_moe" in list_backbones() and "generic_causal_lm" in list_backbones()
 
     # Synthetic dense Qwen3-like CausalLM with final norm before lm_head (non-qwen4 model_type)
