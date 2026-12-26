@@ -27,6 +27,7 @@ from adhara_em import (
     compute_conflict_score,
     find_decoder_layers,
     load_hf_base,
+    resolve_backbone,
 )
 
 
@@ -41,23 +42,8 @@ def _read_jsonl(path: Path | None) -> list[dict[str, Any]]:
 
 
 def _candidate_expert_paths(model: torch.nn.Module, tap_layers: tuple[int, ...], limit: int = 16) -> list[str]:
-    """Discover individual MoE experts, falling back to layer MLP blocks for fused 3D MoEs."""
-    individual: list[str] = []
-    mlp_blocks: list[str] = []
-    tap_set = set(tap_layers)
-    for name, mod in model.named_modules():
-        parts = name.split(".")
-        if len(parts) >= 2 and parts[-2] == "experts" and parts[-1].isdigit():
-            individual.append(name)
-        elif len(parts) >= 3 and parts[-1] == "mlp" and parts[-2].isdigit():
-            if int(parts[-2]) in tap_set:
-                mlp_blocks.append(name)
-    if individual:
-        return individual[-limit:]
-    if mlp_blocks:
-        return mlp_blocks[-limit:]
-    all_mlps = [name for name, _ in model.named_modules() if name.endswith(".mlp")]
-    return all_mlps[-limit:]
+    """Delegate candidate expert / MLP discovery to the resolved backbone adapter."""
+    return resolve_backbone(model).candidate_bifurcation_paths(model, tap_layers, limit=limit)
 
 
 def _text_nll(
@@ -409,6 +395,18 @@ def _eval_span_router_dev(
         metrics["update_tpr"] = round(update_tpr, 4)
         metrics["update_fpr"] = round(update_fpr, 4)
         metrics["dev_false_overwrite_rate"] = round(false_overwrite_rate, 4)
+    if len(order) >= 64:
+        g64 = torch.tensor(order[:64], device=device, dtype=torch.long)
+        cm64 = q_all[g64] @ k_all[g64].T
+        lb64 = log_b[g64]
+        top4_c, top4_i = torch.topk(cm64, k=4, dim=-1)
+        top4_b = lb64.index_select(0, top4_i.reshape(-1)).view(64, 4)
+        wm64 = F.softmax(torch.cat([top4_c * 12.0 + top4_b, torch.full((64, 1), null_val, device=device)], dim=-1), dim=-1)[:, :-1]
+        diag64 = torch.arange(64, device=device)
+        t1_hit = (top4_i[:, 0] == diag64) & (wm64[:, 0] >= w_thr) & (top4_c[:, 0] >= c_thr)
+        t4_hit = ((top4_i == diag64.unsqueeze(-1)) & (wm64 >= w_thr) & (top4_c >= c_thr)).any(dim=-1)
+        metrics["dev_bank64_top1"] = round(float(t1_hit.float().mean().item()), 4)
+        metrics["dev_bank64_top4"] = round(float(t4_hit.float().mean().item()), 4)
     return metrics
 
 
@@ -423,6 +421,9 @@ def _train_span_router(
     batch_size: int,
     lr: float,
     gate_weight: float,
+    repel_weight: float = 0.5,
+    update_weight: float = 0.6,
+    queue_size: int = 0,
     dropout: float = 0.2,
     max_null_logit: float = 2.4,
     feature_cache: Path | None = None,
@@ -589,6 +590,9 @@ def _train_span_router(
     best_epoch = 0
     best_state: tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]] | None = None
     step_idx = 0
+    q_max = max(0, int(queue_size))
+    key_queue: deque[tuple[torch.Tensor, torch.Tensor, list[str]]] = deque()
+    queued_count = 0
 
     for ep in range(max(1, int(epochs))):
         graft.memory.train()
@@ -649,11 +653,22 @@ def _train_span_router(
             targets_pos = torch.arange(b_cur, device=device, dtype=torch.long)
             null_col_pos = graft.memory.null_logit.float().expand(b_cur, 1)
             cos_mat = q_batch @ k_batch.T
-            # Symmetric InfoNCE (q->k with null sink + k->q anti-hubness) in shared Layer-40 space.
-            logits_q2k = torch.cat(
-                [(cos_mat * 12.0 + log_beta.unsqueeze(0)).masked_fill(collision_mask, -1e9), null_col_pos],
-                dim=-1,
-            )
+            # Symmetric InfoNCE (q->k with optional large historical key queue + null sink, and k->q anti-hubness).
+            q2k_inbatch = (cos_mat * 12.0 + log_beta.unsqueeze(0)).masked_fill(collision_mask, -1e9)
+            if q_max > 0 and key_queue:
+                q_keys_cat = torch.cat([item[0] for item in key_queue], dim=0)
+                q_logb_cat = torch.cat([item[1] for item in key_queue], dim=0)
+                q_lbls_cat = [lbl for item in key_queue for lbl in item[2]]
+                q_cos_hist = q_batch @ q_keys_cat.T
+                hist_coll = torch.zeros((b_cur, q_keys_cat.shape[0]), device=device, dtype=torch.bool)
+                for row_i, ql in enumerate(q_labels):
+                    for col_j, hl in enumerate(q_lbls_cat):
+                        if ql == hl:
+                            hist_coll[row_i, col_j] = True
+                q2k_hist = (q_cos_hist * 12.0 + q_logb_cat.unsqueeze(0)).masked_fill(hist_coll, -1e9)
+                logits_q2k = torch.cat([q2k_inbatch, q2k_hist, null_col_pos], dim=-1)
+            else:
+                logits_q2k = torch.cat([q2k_inbatch, null_col_pos], dim=-1)
             logits_k2q = (cos_mat.T * 12.0).masked_fill(collision_mask, -1e9)
             nce_loss = 0.65 * F.cross_entropy(logits_q2k, targets_pos) + 0.35 * F.cross_entropy(logits_k2q, targets_pos)
 
@@ -696,12 +711,25 @@ def _train_span_router(
                 # Class-weighted BCE (2x on corrections) protects overwrite recall without relaxing new-fact separation.
                 update_loss = -(2.0 * upd_tgt * torch.log(upd_probs) + (1.0 - upd_tgt) * torch.log(1.0 - upd_probs)).mean()
 
-            loss = gate_weight * gate_loss + nce_loss + null_loss + 0.5 * align_loss + 0.5 * kk_repel + 0.6 * update_loss
+            loss = (
+                gate_weight * gate_loss
+                + nce_loss
+                + null_loss
+                + 0.5 * align_loss
+                + float(repel_weight) * kk_repel
+                + float(update_weight) * update_loss
+            )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(train_params, 1.0)
             opt.step()
             with torch.no_grad():
                 graft.memory.null_logit.clamp_(0.5, float(max_null_logit))
+                if q_max > 0:
+                    key_queue.append((k_batch.detach().clone(), log_beta.detach().clone(), list(q_labels)))
+                    queued_count += b_cur
+                    while queued_count > q_max and len(key_queue) > 1:
+                        popped = key_queue.popleft()
+                        queued_count -= int(popped[0].shape[0])
             val = float(loss.detach().item())
             loss_history.append(val)
             ep_losses.append(val)
@@ -805,8 +833,9 @@ def _collect_dual_grads_and_states(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Audit and train Adhara-EM adapters on a frozen MoE backbone")
-    parser.add_argument("--preset", choices=("35b_a3b", "35b_a3b_q36", "tiny_test"), default="35b_a3b")
+    parser = argparse.ArgumentParser(description="Audit and train Adhara-EM adapters on a frozen MoE/CausalLM backbone")
+    parser.add_argument("--config", type=Path, default=None, help="JSON EMConfig file (e.g. config/em_presets/4b_qwen3_1k_mem.json)")
+    parser.add_argument("--preset", choices=("35b_a3b", "35b_a3b_q36", "4b_qwen3", "4b_qwen3_1k", "tiny_test"), default="35b_a3b")
     parser.add_argument("--base-model", type=str, default="", help="Override HuggingFace model ID or local path")
     parser.add_argument("--mode", choices=("audit", "write-head", "span-router", "skill-evolve", "eval"), required=True)
     parser.add_argument("--brain-in", type=Path, default=None)
@@ -818,6 +847,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expert-paths", type=str, nargs="*", default=None)
     parser.add_argument("--top-experts", type=int, default=4)
     parser.add_argument("--gate-weight", type=float, default=1.0)
+    parser.add_argument("--repel-weight", type=float, default=0.5)
+    parser.add_argument("--update-weight", type=float, default=0.6)
+    parser.add_argument("--queue-size", type=int, default=0, help="FIFO historical key queue size for high-density InfoNCE (e.g. 1024)")
     parser.add_argument("--kl-weight", type=float, default=0.5)
     parser.add_argument("--max-anchor-degradation", type=float, default=0.03)
     parser.add_argument("--max-gpu-gb", type=int, default=36)
@@ -842,18 +874,33 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--steps must be positive for training")
 
     torch.manual_seed(args.seed)
-    overrides: dict[str, Any] = {"load_in_4bit": not args.no_4bit}
-    if args.base_model:
-        overrides["base_model_id"] = args.base_model
-    if args.memory_value_rank is not None:
-        overrides["memory_value_rank"] = int(args.memory_value_rank)
-    if args.write_slot_dim is not None:
-        overrides["write_slot_dim"] = int(args.write_slot_dim)
-    if args.memory_read_mode is not None:
-        overrides["memory_read_mode"] = str(args.memory_read_mode)
-    if args.span_query_source is not None:
-        overrides["span_query_source"] = str(args.span_query_source)
-    cfg = EMConfig.from_preset(args.preset, **overrides)
+    if args.config is not None:
+        cfg = EMConfig.load(args.config)
+        if args.no_4bit:
+            cfg.load_in_4bit = False
+        if args.base_model:
+            cfg.base_model_id = args.base_model
+        if args.memory_value_rank is not None:
+            cfg.memory_value_rank = int(args.memory_value_rank)
+        if args.write_slot_dim is not None:
+            cfg.write_slot_dim = int(args.write_slot_dim)
+        if args.memory_read_mode is not None:
+            cfg.memory_read_mode = str(args.memory_read_mode)
+        if args.span_query_source is not None:
+            cfg.span_query_source = str(args.span_query_source)
+    else:
+        overrides: dict[str, Any] = {"load_in_4bit": not args.no_4bit}
+        if args.base_model:
+            overrides["base_model_id"] = args.base_model
+        if args.memory_value_rank is not None:
+            overrides["memory_value_rank"] = int(args.memory_value_rank)
+        if args.write_slot_dim is not None:
+            overrides["write_slot_dim"] = int(args.write_slot_dim)
+        if args.memory_read_mode is not None:
+            overrides["memory_read_mode"] = str(args.memory_read_mode)
+        if args.span_query_source is not None:
+            overrides["span_query_source"] = str(args.span_query_source)
+        cfg = EMConfig.from_preset(args.preset, **overrides)
     device = torch.device(args.device)
 
     base_model, tokenizer = load_hf_base(
@@ -973,6 +1020,9 @@ def main(argv: list[str] | None = None) -> int:
             batch_size=args.batch_size,
             lr=args.lr,
             gate_weight=args.gate_weight,
+            repel_weight=args.repel_weight,
+            update_weight=args.update_weight,
+            queue_size=args.queue_size,
             dropout=args.router_dropout,
             max_null_logit=args.max_null_logit,
             feature_cache=args.feature_cache,

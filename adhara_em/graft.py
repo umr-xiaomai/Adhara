@@ -4,92 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
-from copy import deepcopy
 from pathlib import Path
 from typing import Any, Iterator
 
 import torch
 import torch.nn as nn
 
+from .backbones import BackboneAdapter, find_decoder_layers, resolve_backbone
 from .bifurcation import ResidualBifurcationAdapter
 from .config import EMConfig
 from .memory import EMOnlineWriteHead, SharedPagedMemoryBank
-
-
-def find_decoder_layers(base_model: nn.Module) -> nn.ModuleList:
-    """Locate the decoder layer ModuleList across common HuggingFace and synthetic LM layouts."""
-    candidates = (
-        ("model", "layers"),
-        ("model", "language_model", "layers"),
-        ("model", "language_model", "model", "layers"),
-        ("language_model", "model", "layers"),
-        ("layers",),
-        ("transformer", "h"),
-    )
-    for chain in candidates:
-        obj: Any = base_model
-        ok = True
-        for attr in chain:
-            obj = getattr(obj, attr, None)
-            if obj is None:
-                ok = False
-                break
-        if ok and isinstance(obj, nn.ModuleList):
-            return obj
-    raise ValueError("could not locate decoder layer ModuleList on base_model")
-
-
-def _qwen4_fp8_device_map(
-    loader: Any,
-    model_config: Any,
-    tap_layers: tuple[int, ...],
-    max_gpu_gb: int,
-    max_cpu_gb: int,
-) -> dict[str, int | str] | None:
-    """Keep the CPU-capable n-gram lookup resident on the host."""
-    from transformers.integrations.accelerate import compute_module_sizes
-    from transformers.quantizers.auto import AutoHfQuantizer
-
-    with torch.device("meta"):
-        model = loader.from_config(deepcopy(model_config), trust_remote_code=False, dtype=torch.bfloat16)
-        quantizer = AutoHfQuantizer.from_config(model.config.quantization_config, pre_quantized=True)
-        quantizer.preprocess_model(model=model, dtype=torch.bfloat16, device_map="auto", checkpoint_files=None)
-    sizes, _ = compute_module_sizes(model, hf_quantizer=quantizer, only_modules=False)
-    ngram_tables = tuple(name for name, _ in model.named_modules() if name.endswith(".ngram_embedding"))
-    if not ngram_tables:
-        return None
-
-    placement: dict[str, int | str] = {}
-
-    def place(module: nn.Module, name: str) -> None:
-        if name in ngram_tables:
-            # Native Qwen4 moves lookup indices and selected rows; omitting the table
-            # keeps it on CPU without an Accelerate hook staging the entire table.
-            return
-        if name and not any(table.startswith(name + ".") for table in ngram_tables):
-            placement[name] = "cpu" if name.endswith(".visual") else 0
-            return
-        for tensor, _ in (*module.named_parameters(recurse=False), *module.named_buffers(recurse=False)):
-            placement[f"{name}.{tensor}" if name else tensor] = 0
-        for child, child_module in module.named_children():
-            place(child_module, f"{name}.{child}" if name else child)
-
-    place(model, "")
-    gib = 1024**3
-    gpu_budget = (max_gpu_gb - 2) * gib
-    gpu_bytes = sum(sizes[name] for name, device in placement.items() if device == 0)
-    layers = find_decoder_layers(model)
-    module_names = {id(module): name for name, module in model.named_modules()}
-    offload_order = [module_names[id(layer)] for idx, layer in enumerate(layers) if idx not in tap_layers]
-    for name in reversed(offload_order):
-        if gpu_bytes <= gpu_budget:
-            break
-        if placement.get(name) == 0:
-            placement[name] = "cpu"
-            gpu_bytes -= sizes[name]
-    if gpu_bytes > gpu_budget or sizes[""] - gpu_bytes > max_cpu_gb * gib:
-        raise ValueError("Qwen4 FP8 does not fit the given memory limits with its memory taps on GPU")
-    return placement
 
 
 def load_hf_base(
@@ -99,7 +23,7 @@ def load_hf_base(
     max_gpu_gb: int = 36,
     max_cpu_gb: int = 80,
 ) -> tuple[nn.Module, Any]:
-    """Lazily import transformers and load a frozen HuggingFace MoE base model."""
+    """Lazily import transformers and load a frozen HuggingFace MoE/CausalLM base model."""
     import transformers
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
@@ -128,12 +52,9 @@ def load_hf_base(
     if device_map == "auto" and torch.cuda.is_available():
         kwargs["max_memory"] = {0: f"{int(max_gpu_gb)}GiB", "cpu": f"{int(max_cpu_gb)}GiB"}
 
-    qwen4_fp8_config = None
-    if not cfg.load_in_4bit and device_map == "auto" and torch.cuda.is_available():
-        model_config = AutoConfig.from_pretrained(cfg.base_model_id, trust_remote_code=True)
-        quantization = getattr(model_config, "quantization_config", {})
-        if model_config.model_type == "qwen4_moe" and quantization.get("quant_method") == "fp8":
-            qwen4_fp8_config = model_config
+    model_config = AutoConfig.from_pretrained(cfg.base_model_id, trust_remote_code=True)
+    adapter = resolve_backbone(model_config)
+    use_custom_placement = device_map == "auto" and torch.cuda.is_available()
 
     tokenizer = AutoTokenizer.from_pretrained(cfg.base_model_id, trust_remote_code=True)
     model = None
@@ -146,15 +67,25 @@ def load_hf_base(
     for loader in loaders:
         try:
             loader_kwargs = dict(kwargs)
-            if qwen4_fp8_config is not None:
-                loader_kwargs["use_kernels"] = False
-                placement = _qwen4_fp8_device_map(loader, qwen4_fp8_config, cfg.tap_layers, max_gpu_gb, max_cpu_gb)
-                if placement is not None:
-                    loader_kwargs["device_map"] = placement
+            extra = adapter.extra_from_pretrained_kwargs(model_config, cfg)
+            loader_kwargs.update(extra)
+            placement = (
+                adapter.build_device_map(
+                    loader,
+                    model_config,
+                    cfg,
+                    max_gpu_gb=max_gpu_gb,
+                    max_cpu_gb=max_cpu_gb,
+                )
+                if use_custom_placement
+                else None
+            )
+            if placement is not None:
+                loader_kwargs["device_map"] = placement
             model = loader.from_pretrained(cfg.base_model_id, **loader_kwargs)
             break
         except ValueError as exc:
-            if qwen4_fp8_config is not None:
+            if extra:
                 raise
             last_error = str(exc)
             continue
@@ -177,7 +108,7 @@ def load_hf_base(
     for p in model.parameters():
         p.requires_grad_(False)
     model.eval()
-    if qwen4_fp8_config is not None:
+    if use_custom_placement and adapter.name == "qwen4_moe":
         torch.cuda.empty_cache()
     return model, tokenizer
 
@@ -212,10 +143,11 @@ def _set_child(parent: nn.Module, attr: str, module: nn.Module) -> None:
 class AdharaEMGraft(nn.Module):
     """Lightweight continual-learning cortex attached to a frozen external MoE backbone."""
 
-    def __init__(self, base_model: nn.Module, cfg: EMConfig) -> None:
+    def __init__(self, base_model: nn.Module, cfg: EMConfig, *, backbone_adapter: BackboneAdapter | None = None) -> None:
         super().__init__()
         self.config = cfg
         self.base_model = base_model
+        self.backbone_adapter = backbone_adapter if backbone_adapter is not None else resolve_backbone(base_model)
         for p in self.base_model.parameters():
             p.requires_grad_(False)
 
@@ -230,17 +162,12 @@ class AdharaEMGraft(nn.Module):
         self._should_capture = False
         self._active_overrides: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
-        layers = find_decoder_layers(self.base_model)
+        layers = self.backbone_adapter.find_decoder_layers(self.base_model)
         if max(cfg.tap_layers) >= len(layers):
             raise ValueError(f"tap_layers {cfg.tap_layers} exceed base_model layer count {len(layers)}")
 
-        model_config = getattr(base_model, "config", None)
-        text_config = getattr(model_config, "text_config", model_config)
-        is_qwen4 = (
-            getattr(model_config, "model_type", None) == "qwen4_moe"
-            or getattr(text_config, "model_type", None) == "qwen4_moe_text"
-        )
         last_tap = max(cfg.tap_layers)
+        track_mlp = self.backbone_adapter.uses_mlp_hook_tracking()
         for tap_idx, layer_idx in enumerate(cfg.tap_layers):
             is_last = layer_idx == last_tap
 
@@ -249,7 +176,7 @@ class AdharaEMGraft(nn.Module):
                     return out
                 is_tuple = isinstance(out, tuple)
                 hidden = out[0] if is_tuple else out
-                query = args[0] if is_qwen4 else hidden
+                query = self.backbone_adapter.extract_tap_query(args, hidden)
                 if self._should_capture and _cap:
                     self._capture_hidden = query.detach()
                 if self._capture_tap_queries is not None:
@@ -262,21 +189,21 @@ class AdharaEMGraft(nn.Module):
                 result = hidden + delta
                 return (result, *out[1:]) if is_tuple else result
 
-            layer = layers[layer_idx]
-            if is_qwen4:
-                self._mlp_hooks[layer.mlp] = (layer.mlp.register_forward_hook(_hook), _hook)
+            target_mod = self.backbone_adapter.tap_target(layers[layer_idx])
+            handle = target_mod.register_forward_hook(_hook)
+            if track_mlp:
+                self._mlp_hooks[target_mod] = (handle, _hook)
             else:
-                self._handles.append(layer.register_forward_hook(_hook))
+                self._handles.append(handle)
 
         lm_head = getattr(base_model, "lm_head", None)
-        if is_qwen4 and isinstance(lm_head, nn.Module):
+        if isinstance(lm_head, nn.Module):
             def _capture_lm_input(_module: nn.Module, args: tuple[Any, ...]) -> None:
                 if (
                     self._should_capture
-                    and self._capture_hidden is not None
                     and args
                     and isinstance(args[0], torch.Tensor)
-                    and args[0].shape == self._capture_hidden.shape
+                    and args[0].ndim == 3
                     and args[0].shape[-1] == self.config.hidden_size
                 ):
                     self._capture_hidden = args[0].detach()
@@ -508,21 +435,18 @@ class AdharaEMGraft(nn.Module):
             if h_seq is None:
                 return []
             q_vec = self.memory.encode_query_seq(h_seq, token_mask=attention_mask)
-            ranked_final: list[dict[str, Any]] = []
-            for sid, w, cos in self.memory.query_slots_from_vector(q_vec, top_k=k_req):
-                if sid not in self.memory.slot_spans:
-                    continue
-                if w >= w_thr and cos >= c_thr:
-                    ranked_final.append(
-                        {
-                            "slot_id": sid,
-                            "weight": w,
-                            "cosine": cos,
-                            "token_ids": list(self.memory.slot_spans[sid]),
-                        }
-                    )
-            ranked_final.sort(key=lambda item: (item["weight"], item["cosine"]), reverse=True)
-            return ranked_final[: max(1, k_req)]
+            if attention_mask is not None:
+                mask0 = attention_mask[0].bool().tolist()
+                q_tok_ids = [int(tok) for tok, keep in zip(query_ids[0].tolist(), mask0) if keep]
+            else:
+                q_tok_ids = [int(tok) for tok in query_ids[0].tolist()]
+            return self.memory.retrieve_from_vector(
+                q_vec,
+                query_token_ids=q_tok_ids,
+                top_k=k_req,
+                min_weight=w_thr,
+                min_cosine=c_thr,
+            )
 
         self._capture_tap_queries = {}
         try:

@@ -119,6 +119,120 @@ class SharedPagedMemoryBank(nn.Module):
             for idx_t, w_t, c_t in zip(top_idx[0].tolist(), weights[0].tolist(), top_cos[0].tolist())
         ]
 
+    @staticmethod
+    def _token_features(token_ids: list[int]) -> set[tuple[int, ...]]:
+        """Build unigram + adjacent bigram token-ID features without requiring a tokenizer."""
+        feats: set[tuple[int, ...]] = {(int(t),) for t in token_ids}
+        for i in range(len(token_ids) - 1):
+            feats.add((int(token_ids[i]), int(token_ids[i + 1])))
+        return feats
+
+    def _lexical_overlap_scores(self, query_token_ids: list[int], candidate_sids: list[int]) -> dict[int, float]:
+        """Compute IDF-weighted token/bigram overlap in [0, 1] over stored integer slot_spans."""
+        if not query_token_ids or not candidate_sids or not self.slot_spans:
+            return {}
+        q_feats = self._token_features(query_token_ids)
+        if not q_feats:
+            return {}
+        n_docs = len(self.slot_spans)
+        df: dict[tuple[int, ...], int] = {f: 0 for f in q_feats}
+        cand_feats: dict[int, set[tuple[int, ...]]] = {}
+        cand_set = set(candidate_sids)
+        for sid, span in self.slot_spans.items():
+            s_feats = self._token_features(span)
+            hit = q_feats & s_feats
+            for f in hit:
+                df[f] += 1
+            if sid in cand_set:
+                cand_feats[sid] = hit
+        idf = {f: math.log(1.0 + (n_docs - c + 0.5) / (c + 0.5)) for f, c in df.items()}
+        denom = sum(idf.values())
+        if denom <= 1e-8:
+            return {}
+        return {sid: sum(idf[f] for f in cand_feats.get(sid, ())) / denom for sid in candidate_sids}
+
+    @torch.no_grad()
+    def retrieve_from_vector(
+        self,
+        q_vec: torch.Tensor,
+        *,
+        query_token_ids: list[int] | None = None,
+        top_k: int | None = None,
+        min_weight: float | None = None,
+        min_cosine: float | None = None,
+    ) -> list[dict[str, object]]:
+        """Retrieve ranked verbatim spans with optional coarse-to-fine neural-gated lexical rerank."""
+        k_req = self.top_k if top_k is None else int(top_k)
+        w_thr = self.cfg.span_retrieve_min_weight if min_weight is None else float(min_weight)
+        c_thr = self.cfg.span_retrieve_min_cosine if min_cosine is None else float(min_cosine)
+        lex_alpha = float(self.cfg.span_hybrid_lexical_weight)
+        k_cand = max(k_req, int(self.cfg.span_candidate_top_k))
+
+        # Preserve exact legacy pure-neural behavior when coarse window and lexical bonus are disabled.
+        if lex_alpha <= 0.0 and k_cand <= k_req:
+            ranked_legacy: list[dict[str, object]] = []
+            for sid, w, cos in self.query_slots_from_vector(q_vec, top_k=k_req):
+                if sid not in self.slot_spans:
+                    continue
+                if w >= w_thr and cos >= c_thr:
+                    ranked_legacy.append(
+                        {
+                            "slot_id": sid,
+                            "weight": w,
+                            "cosine": cos,
+                            "token_ids": list(self.slot_spans[sid]),
+                        }
+                    )
+            ranked_legacy.sort(key=lambda item: (float(item["weight"]), float(item["cosine"])), reverse=True)
+            return ranked_legacy[: max(1, k_req)]
+
+        # Coarse-to-fine high-density retrieval: neural cosine floor gates out unrelated queries first.
+        raw_cands = [
+            (sid, cos)
+            for sid, _w, cos in self.query_slots_from_vector(q_vec, top_k=k_cand)
+            if sid in self.slot_spans and cos >= c_thr
+        ]
+        if not raw_cands:
+            return []
+
+        lex_map = (
+            self._lexical_overlap_scores(query_token_ids, [sid for sid, _ in raw_cands])
+            if (lex_alpha > 0.0 and query_token_ids)
+            else {}
+        )
+        scored = []
+        for sid, cos in raw_cands:
+            lex = float(lex_map.get(sid, 0.0))
+            eff_cos = cos + lex_alpha * lex
+            scored.append((eff_cos, cos, lex, sid))
+        scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        top_scored = scored[: max(1, k_req)]
+
+        # Compute final null-sink softmax over the top-K reranked candidates (prevents high-N dilution).
+        null_val = float(self.null_logit.detach().float().item())
+        logits_list = []
+        for eff_cos, _cos, _lex, sid in top_scored:
+            beta_s = max(1e-4, min(1.0, float(self.slot_betas[sid].detach().float().item())))
+            logits_list.append(eff_cos * _MEMORY_LOGIT_SCALE + math.log(beta_s))
+        logits_t = torch.tensor(logits_list + [null_val], dtype=torch.float32)
+        weights = F.softmax(logits_t, dim=-1)[:-1].tolist()
+
+        results: list[dict[str, object]] = []
+        for (eff_cos, cos, lex, sid), w in zip(top_scored, weights):
+            if w >= w_thr:
+                results.append(
+                    {
+                        "slot_id": sid,
+                        "weight": float(w),
+                        "cosine": float(cos),
+                        "lexical": float(lex),
+                        "hybrid_score": float(eff_cos),
+                        "token_ids": list(self.slot_spans[sid]),
+                    }
+                )
+        results.sort(key=lambda item: (float(item["weight"]), float(item["cosine"])), reverse=True)
+        return results[: max(1, k_req)]
+
     @torch.no_grad()
     def query_slots(
         self,

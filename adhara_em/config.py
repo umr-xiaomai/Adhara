@@ -27,6 +27,8 @@ class EMConfig:
     max_span_tokens: int = 64
     span_retrieve_min_weight: float = 0.25
     span_retrieve_min_cosine: float = 0.20
+    span_candidate_top_k: int = 0
+    span_hybrid_lexical_weight: float = 0.0
     write_slots: int = 4
     write_slot_dim: int = 128
     write_gate_threshold: float = 0.5
@@ -58,6 +60,10 @@ class EMConfig:
             raise ValueError("span_query_source must be 'final' or 'taps'")
         if self.max_span_tokens < 1:
             raise ValueError("max_span_tokens must be positive")
+        if self.span_candidate_top_k < 0:
+            raise ValueError("span_candidate_top_k must be non-negative")
+        if self.span_hybrid_lexical_weight < 0.0:
+            raise ValueError("span_hybrid_lexical_weight must be non-negative")
         if not -1.0 < self.overwrite_cosine_threshold < 1.0:
             raise ValueError("overwrite_cosine_threshold must be in (-1, 1)")
         if not -1.0 < self.new_fact_overwrite_cosine <= 1.0:
@@ -102,6 +108,42 @@ class EMConfig:
                 bifurcation_rank=64,
                 max_bifurcation_children=128,
                 load_in_4bit=True,
+            ),
+            "4b_qwen3": dict(
+                em_name="Adhara-EM-4B-Qwen3",
+                base_model_id="Qwen/Qwen3-4B-Instruct-2507",
+                hidden_size=2560,
+                num_layers=36,
+                tap_layers=(11, 15, 19, 23, 27, 31),
+                memory_slots=1024,
+                writable_slots=128,
+                memory_top_k=4,
+                memory_key_dim=256,
+                memory_value_rank=256,
+                write_slots=4,
+                write_slot_dim=128,
+                bifurcation_rank=64,
+                max_bifurcation_children=128,
+                load_in_4bit=False,
+            ),
+            "4b_qwen3_1k": dict(
+                em_name="Adhara3-EM-4B-Qwen3",
+                base_model_id="Qwen/Qwen3-4B-Instruct-2507",
+                hidden_size=2560,
+                num_layers=36,
+                tap_layers=(11, 15, 19, 23, 27, 31),
+                memory_slots=2048,
+                writable_slots=1024,
+                memory_top_k=4,
+                memory_key_dim=512,
+                memory_value_rank=256,
+                span_candidate_top_k=16,
+                span_hybrid_lexical_weight=0.25,
+                write_slots=4,
+                write_slot_dim=128,
+                bifurcation_rank=64,
+                max_bifurcation_children=128,
+                load_in_4bit=False,
             ),
             "tiny_test": dict(
                 em_name="Adhara-EM-tiny-test",

@@ -601,3 +601,163 @@ def test_gen_em_data_disjoint_and_anti_shortcut(tmp_path):
     # Anti-shortcut checks: positives include punctuation-free lines; negatives include period-ended lines
     assert any(not r["teach"].endswith(("。", ".")) for r in train_rows if r["should_write"])
     assert any(r["teach"].endswith(("。", ".")) for r in train_rows if not r["should_write"])
+
+
+def test_em_qwen3_4b_preset_generic_lm_head_and_update_only(tmp_path):
+    from pathlib import Path
+    from adhara_em import list_backbones, resolve_backbone
+    from scripts.train_adhara_em import _candidate_expert_paths, _train_span_router
+
+    cfg4 = EMConfig.from_preset("4b_qwen3")
+    assert cfg4.em_name == "Adhara-EM-4B-Qwen3"
+    assert cfg4.base_model_id == "Qwen/Qwen3-4B-Instruct-2507"
+    assert cfg4.hidden_size == 2560 and cfg4.num_layers == 36
+    assert cfg4.tap_layers == (11, 15, 19, 23, 27, 31) and cfg4.load_in_4bit is False
+
+    # Verify JSON presets load cleanly and backbone plugin registry resolves properly
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg_35b_json = EMConfig.load(repo_root / "config" / "em_presets" / "35b_a3b_qwen4.json")
+    cfg_4b_json = EMConfig.load(repo_root / "config" / "em_presets" / "4b_qwen3_1k_mem.json")
+    assert cfg_35b_json.writable_slots == 128 and cfg_35b_json.memory_key_dim == 256
+    assert cfg_35b_json.span_hybrid_lexical_weight == 0.0 and cfg_35b_json.span_candidate_top_k == 0
+    assert cfg_4b_json.writable_slots == 1024 and cfg_4b_json.memory_slots == 2048
+    assert cfg_4b_json.memory_key_dim == 512 and cfg_4b_json.span_candidate_top_k == 16
+    assert cfg_4b_json.span_hybrid_lexical_weight == 0.25
+    assert "qwen4_moe" in list_backbones() and "generic_causal_lm" in list_backbones()
+
+    # Synthetic dense Qwen3-like CausalLM with final norm before lm_head (non-qwen4 model_type)
+    class _DenseLayer(nn.Module):
+        def __init__(self, hidden: int) -> None:
+            super().__init__()
+            self.mlp = _TinyExpert(hidden, hidden)
+
+        def forward(self, h: torch.Tensor) -> torch.Tensor:
+            return h + self.mlp(h)
+
+    class _Qwen3Inner(nn.Module):
+        def __init__(self, vocab: int, hidden: int, layers: int) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(vocab, hidden)
+            self.layers = nn.ModuleList([_DenseLayer(hidden) for _ in range(layers)])
+            self.norm = nn.LayerNorm(hidden)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            h = self.emb(ids)
+            for layer in self.layers:
+                h = layer(h)
+            return self.norm(h)
+
+    class _Qwen3Cfg:
+        model_type = "qwen3"
+
+    class _Qwen3LM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = _Qwen3Cfg()
+            self.model = _Qwen3Inner(64, 32, 4)
+            self.lm_head = nn.Linear(32, 64, bias=False)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(self.model(ids))
+
+    torch.manual_seed(91)
+    q3 = _Qwen3LM()
+    assert resolve_backbone(q3).name == "generic_causal_lm"
+    cfg = EMConfig.from_preset("tiny_test", tap_layers=(1, 2))
+    graft = AdharaEMGraft(q3, cfg)
+    ids = torch.randint(0, 64, (1, 5))
+    assert graft.verify_zero_step_identity(ids) == 0.0
+
+    # Verify _capture_lm_input captures the EXACT post-norm final hidden state, NOT intermediate tap layer 2.
+    graft._capture_hidden = None
+    graft._should_capture = True
+    try:
+        with graft._pure_base_mode(), torch.no_grad():
+            _ = graft._forward_logits(ids)
+        captured = graft._capture_hidden
+    finally:
+        graft._should_capture = False
+        graft._capture_hidden = None
+    with torch.no_grad():
+        expected_final = q3.model(ids)
+    assert captured is not None and torch.equal(captured, expected_final)
+
+    # Verify dense .mlp candidate discovery via BackboneAdapter
+    cands = _candidate_expert_paths(q3, cfg.tap_layers)
+    assert cands == ["model.layers.1.mlp", "model.layers.2.mlp"]
+
+    # Verify Update-Only span-router with FIFO historical key queue (queue_size=16, repel_weight=0.0)
+    class _Tok:
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            return [1 + (ord(ch) % 60) for ch in text[:12]]
+
+    eps = [
+        {"teach": "alpha_one_1", "query": "q_one", "answer": "a1", "should_write": True, "topic": "people"},
+        {"teach": "alpha_fix_2", "query": "q_one", "answer": "a2", "should_write": True, "topic": "correction"},
+        {"teach": "beta_two_3", "query": "q_two", "answer": "b1", "should_write": True, "topic": "project"},
+        {"teach": "gamma_three_4", "query": "q_three", "answer": "g1", "should_write": True, "topic": "schedule"},
+        {"teach": "chitchat_5", "query": "", "answer": "", "should_write": False, "topic": "neg_chitchat"},
+    ]
+    anc = [{"prompt": "capital_q", "answer": "paris"}]
+    stats = _train_span_router(
+        graft, _Tok(), eps, anc, torch.device("cpu"),
+        epochs=12, batch_size=2, lr=5e-3, gate_weight=1.0, repel_weight=0.0, update_weight=0.6,
+        queue_size=16, dropout=0.0, feature_cache=tmp_path / "q3_cache.pt", seed=91,
+    )
+    assert stats["optimizer_steps"] > 0 and stats["final_loss"] < stats["initial_loss"]
+    graft.remove_hooks()
+
+
+def test_em_coarse_to_fine_hybrid_rerank_boosts_dense_bank_and_keeps_null_abstention():
+    from adhara_em import SharedPagedMemoryBank
+
+    cfg_pure = EMConfig.from_preset(
+        "tiny_test",
+        memory_slots=32,
+        writable_slots=16,
+        memory_top_k=4,
+        span_candidate_top_k=0,
+        span_hybrid_lexical_weight=0.0,
+    )
+    cfg_hyb = EMConfig.from_preset(
+        "tiny_test",
+        memory_slots=32,
+        writable_slots=16,
+        memory_top_k=4,
+        span_candidate_top_k=16,
+        span_hybrid_lexical_weight=0.30,
+    )
+
+    def _populate(bank: SharedPagedMemoryBank) -> torch.Tensor:
+        with torch.no_grad():
+            bank.null_logit.fill_(2.0)
+            q_vec = torch.zeros(bank.key_dim)
+            q_vec[0] = 1.0
+            v_zero = torch.zeros(bank.value_rank)
+            # 5 distractors at higher neural cosine 0.36 sharing only common stopword token [1]
+            for sid in range(5):
+                k = torch.zeros(bank.key_dim)
+                k[0] = 0.36
+                k[1 + sid] = (1.0 - 0.36**2) ** 0.5
+                bank.commit_candidate({sid: (k, v_zero, 0.99)}, span_token_ids=[1, 100 + sid, 200 + sid])
+            # Gold slot at neural rank #6 (cosine 0.28) sharing rare entity tokens [77, 88]
+            k_gold = torch.zeros(bank.key_dim)
+            k_gold[0] = 0.28
+            k_gold[10] = (1.0 - 0.28**2) ** 0.5
+            bank.commit_candidate({5: (k_gold, v_zero, 0.99)}, span_token_ids=[1, 77, 88, 99])
+        return q_vec
+
+    bank_pure = SharedPagedMemoryBank(cfg_pure)
+    q_vec = _populate(bank_pure)
+    pure_res = bank_pure.retrieve_from_vector(q_vec, query_token_ids=[1, 77, 88])
+    assert all(r["slot_id"] != 5 for r in pure_res)
+
+    bank_hyb = SharedPagedMemoryBank(cfg_hyb)
+    q_vec_h = _populate(bank_hyb)
+    hyb_res = bank_hyb.retrieve_from_vector(q_vec_h, query_token_ids=[1, 77, 88])
+    assert hyb_res and hyb_res[0]["slot_id"] == 5 and hyb_res[0]["lexical"] > 0.5
+
+    # Orthogonal unrelated query (cosine 0.0 < min_cosine 0.20) MUST still abstain even if it shares tokens!
+    q_unrel = torch.zeros(bank_hyb.key_dim)
+    q_unrel[15] = 1.0
+    assert bank_hyb.retrieve_from_vector(q_unrel, query_token_ids=[1, 77, 88]) == []
