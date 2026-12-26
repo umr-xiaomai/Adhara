@@ -17,7 +17,7 @@ Adhara-SRG 是用 PyTorch 从零训练的自回归语言模型。每个 Token �
 |---|---|---|
 | 命名规则 | `Adhara-<数字>` | `Adhara-EM-<模型参数>` |
 | 基座来源 | 从零自研预训练 | 冻结开源 MoE（仅在 `load_hf_base()` 内惰性导入 `transformers`） |
-| **EM 多了什么** | — | 用约 1% 算力直接获得强双语/代码/推理底座与长上下文；第 0 步 **0.00% PPL 退化**；单用户独立可携带小脑文件 `brain.pt`（约 100–300 MB，天然物理防污染） |
+| **EM 多了什么** | — | 用约 1% 算力直接获得强双语/代码/推理底座与长上下文；第 0 步 **0.00% 漂移**；单用户独立可携带小脑文件 `brain.pt`（仅 **22.1 MiB**，天然物理防污染） |
 | **EM 少了什么** | — | 失去无固定层自路由图（退回固定 `L` 层堆叠）、失去逐 Token 动态深度与 `halt_head` 自适应早停、不再拥有从零训练的独立权重与词表 |
 
 ```bash
@@ -29,6 +29,15 @@ python scripts/train_adhara_em.py --preset 35b_a3b --mode audit
 python scripts/train_adhara_em.py --preset 35b_a3b --mode write-head --episodes episodes.jsonl --brain-out work/em_brain
 python scripts/train_adhara_em.py --preset 35b_a3b --mode skill-evolve --brain-in work/em_brain --skills skills.jsonl --anchors anchors.jsonl --brain-out work/em_brain_v2
 ```
+
+### 开源权重发布：`Adhara3-EM-35B-A3B-Qwen4`
+
+基于 `V3.5-ACL B42` 脑包（`22.1 MiB`，SHA-256：`82798643bcc8d835113b6e8aac9b64b3785e1f224cd85d73ef62d996c1692e85`）与冻结 Apache-2.0 `Qwen/Qwen4-35B-A3B-FP8` 构建（支持 `trust_remote_code=True` 自动挂载），已在 Hugging Face 与魔搭社区同步发布：
+
+| 发布形态 | Hugging Face | ModelScope（魔搭） |
+|---|---|---|
+| **完整自动挂载主仓**（冻结 FP8 + 22.1 MiB 脑包） | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4) |
+| **22.1 MiB 轻量插件脑包**（适合本地已有 Qwen4 基座） | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack) |
 
 ## 安装和运行
 

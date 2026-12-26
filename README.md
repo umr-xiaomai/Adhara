@@ -17,7 +17,7 @@ This repository hosts two clearly separated tracks:
 |---|---|---|
 | Naming | `Adhara-<number>` | `Adhara-EM-<params>` |
 | Pretrained base | None (trained from scratch) | Frozen open-source MoE (lazy `transformers` import) |
-| What EM gains | — | Strong bilingual/code/reasoning & long context at ~1% compute; exact `0.00%` step-0 PPL degradation; portable ~100–300 MB per-user `brain.pt` |
+| What EM gains | — | Strong bilingual/code/reasoning & long context at ~1% compute; exact `0.00%` step-0 drift; portable **22.1 MiB** per-user `brain.pt` |
 | What EM loses | — | Layerless self-routing graph (fixed `L`-layer stack), per-token dynamic depth / `halt_head` early exit, scratch-owned weights/tokenizer |
 
 ```bash
@@ -29,6 +29,15 @@ python scripts/train_adhara_em.py --preset 35b_a3b --mode audit
 python scripts/train_adhara_em.py --preset 35b_a3b --mode write-head --episodes episodes.jsonl --brain-out work/em_brain
 python scripts/train_adhara_em.py --preset 35b_a3b --mode skill-evolve --brain-in work/em_brain --skills skills.jsonl --anchors anchors.jsonl --brain-out work/em_brain_v2
 ```
+
+### Open-Weight Release: `Adhara3-EM-35B-A3B-Qwen4`
+
+The verified `V3.5-ACL B42` 22.1 MiB Brain Pack (`SHA-256: 82798643bcc8d835113b6e8aac9b64b3785e1f224cd85d73ef62d996c1692e85`) grafted onto frozen Apache-2.0 `Qwen/Qwen4-35B-A3B-FP8` (with `trust_remote_code=True` auto-mount) is available on both Hugging Face and ModelScope:
+
+| Distribution | Hugging Face | ModelScope |
+|---|---|---|
+| **Full Auto-Mount Model** (frozen FP8 + 22.1 MiB Brain Pack) | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4) |
+| **Lightweight 22.1 MiB Brain Pack** (for existing local Qwen4) | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack) |
 
 ## Run locally
 
