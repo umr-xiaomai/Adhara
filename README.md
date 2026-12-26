@@ -10,24 +10,29 @@ By default, generation uses the current prompt and model weights. Optional bound
 
 This repository hosts two clearly separated tracks:
 
-- **Native `Adhara-SRG` (`adhara_core/`, named `Adhara-<number>`)**: Pure PyTorch layerless self-routing architecture trained from scratch with zero external LLM, tokenizer, or database libraries.
-- **Pragmatic `Adhara-EM` (`adhara_em/`, named `Adhara-EM-<params>`)**: Low-compute compromise that grafts Adhara's continual-learning cortex (zero-initialized cross-layer `SharedPagedMemoryBank`, user-only `EMOnlineWriteHead`, and zero-initialized `ResidualBifurcationAdapter` expert branches) onto a frozen open-source MoE backbone (default: `Qwen/Qwen4-35B-A3B` → `Adhara-EM-35B-A3B`; fallback for ≤48 GB RAM hosts: `Qwen/Qwen3.6-35B-A3B`).
+- **Native `Adhara-SRG` (`adhara_core/`, named `Adhara-<number>`)**: Pure PyTorch layerless self-routing architecture trained from scratch with zero external LLM, tokenizer, or database libraries. Supports pretraining, SFT (`--stage sft`), episodic meta-writing (`--stage meta`), local skill bifurcation, and opt-in text full-duplex (`--stage duplex`, with reserved voice codebook hooks).
+- **Pragmatic `Adhara-EM` (`adhara_em/`, named `Adhara-EM-<params>` / `Adhara3-EM-*`)**: Low-compute graft that attaches Adhara's continual-learning cortex (zero-initialized cross-layer `SharedPagedMemoryBank` with dual-gate write/update-intent routing and optional coarse-to-fine neural-gated IDF lexical reranking, user-only `EMOnlineWriteHead`, and zero-initialized `ResidualBifurcationAdapter` expert branches) onto frozen open-source **MoE or dense CausalLM/VLM** backbones via the modular `adhara_em/backbones/` plugin registry (`Qwen4MoeBackboneAdapter` + generic `BackboneAdapter`). Model-family presets live under `config/em_presets/` (`35b_a3b_qwen4.json`, `4b_qwen3_1k_mem.json`, `4b_qwen35_1k_mem.json`), alongside built-in `--preset` shortcuts (`35b_a3b`, `35b_a3b_q36`, `4b_qwen3`, `4b_qwen3_1k`, `tiny_test`).
 
 | Dimension | Native `Adhara-SRG` (`adhara_core/`) | Pragmatic `Adhara-EM` (`adhara_em/`) |
 |---|---|---|
-| Naming | `Adhara-<number>` | `Adhara-EM-<params>` |
-| Pretrained base | None (trained from scratch) | Frozen open-source MoE (lazy `transformers` import) |
-| What EM gains | — | Strong bilingual/code/reasoning & long context at ~1% compute; exact `0.00%` step-0 drift; portable **22.1 MiB** per-user `brain.pt` |
+| Naming | `Adhara-<number>` | `Adhara-EM-<params>` / `Adhara3-EM-*` |
+| Pretrained base | None (trained from scratch) | Frozen open-source MoE / CausalLM / VLM (lazy `transformers` import inside `load_hf_base()`) |
+| What EM gains | — | Strong bilingual/code/reasoning & long context at ~1% compute; exact `0.00%` step-0 drift; portable per-user `brain.pt` (**22.1 MiB** on 35B-A3B, scalable to 1K writable slots via `4b_qwen35_1k_mem.json` / `4b_qwen3_1k_mem.json`) |
 | What EM loses | — | Layerless self-routing graph (fixed `L`-layer stack), per-token dynamic depth / `halt_head` early exit, scratch-owned weights/tokenizer |
 
 ```bash
 # Native SRG SFT (with <MEM> thinking masking, WSD LR, optional FSDP / halt training)
 python scripts/train_srg.py --stage sft --model-dir work/base --corpus sft.jsonl --out-dir work/sft --lr-schedule wsd --halt-loss-weight 0.2
 
-# Adhara-EM-35B-A3B (single 48 GB GPU + >=64 GB RAM recommended for Qwen4 N-gram table)
-python scripts/train_adhara_em.py --preset 35b_a3b --mode audit
-python scripts/train_adhara_em.py --preset 35b_a3b --mode write-head --episodes episodes.jsonl --brain-out work/em_brain
-python scripts/train_adhara_em.py --preset 35b_a3b --mode skill-evolve --brain-in work/em_brain --skills skills.jsonl --anchors anchors.jsonl --brain-out work/em_brain_v2
+# Native SRG Text Full-Duplex (dual-stream floor control + TTS barge-in)
+python scripts/train_srg.py --stage duplex --model-dir work/sft --duplex-file duplex.jsonl --out-dir work/duplex --steps 200 --duplex-freeze-backbone
+
+# Adhara-EM via JSON preset (35B-A3B MoE or 4B dense/VLM 1K-slot memory)
+python scripts/gen_em_data.py --out-dir work/em_data
+python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode audit
+python scripts/train_adhara_em.py --config config/em_presets/4b_qwen35_1k_mem.json --mode span-router --episodes work/em_data/episodes_train.jsonl --eval-episodes work/em_data/episodes_eval.jsonl --feature-cache work/em_cache.pt --queue-size 1024 --update-weight 0.6 --repel-weight 0.0 --brain-out work/em_brain
+python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode skill-evolve --brain-in work/em_brain --skills skills.jsonl --anchors anchors.jsonl --brain-out work/em_brain_v2
+python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode eval --brain-in work/em_brain_v2 --eval-episodes work/em_data/episodes_eval.jsonl
 ```
 
 ### Open-Weight Release: `Adhara3-EM-35B-A3B-Qwen4`
@@ -59,8 +64,10 @@ python scripts/train_srg.py --preset tiny --corpus corpus.txt --stage pretrain -
 python scripts/train_srg.py --stage meta --model-dir work/base --meta-file episodes.jsonl --meta-steps 80 --out-dir work/adapted
 ```
 
-- `--stage all` defaults to pretraining followed by eight meta steps. `--stage pretrain` learns next-token prediction and leaves the online writer disabled. `--stage meta` reuses a saved model and tokenizer.
-- For explicit supervision, supply `--meta-file` with one JSON object per line. Without it, the script builds reconstruction episodes from training turns or text prefixes and continuations. This fallback exercises the write path. Robust fact selection and rejection of hypothetical statements require separate evaluation.
+- `--stage` accepts `all | pretrain | sft | meta | duplex`. `--stage all` defaults to pretraining followed by eight meta steps. `--stage pretrain` learns next-token prediction and leaves the online writer disabled. `--stage sft`, `--stage meta`, and `--stage duplex` reuse a saved model and tokenizer from `--model-dir`.
+- `--stage sft` trains assistant replies (plus optional `<MEM>` thinking spans via `--think-loss-weight` / `--no-supervise-thinking`), supports `--lr-schedule cosine|wsd`, `--halt-loss-weight`, and multi-GPU `--parallelism ddp|fsdp_zero2|fsdp_zero3` (also available in pretraining alongside `--resume-weights-only`).
+- `--stage duplex` attaches a zero-initialized `DuplexBridge` (`duplex_enabled=True`) for simultaneous dual-stream text full-duplex (`LISTEN` / `SPEAK` / `BACKCHANNEL` / `YIELD`). Supply `--duplex-file` with JSONL episodes (`user_text`, `assistant_text`, optional `interrupt_text`, `interrupt_after_tokens`, `post_interrupt_text`, `backchannel_text`), and configure `--duplex-tick-ms` (default `80`), `--duplex-freeze-backbone`, `--duplex-control-weight`, `--duplex-yield-weight`, or reserved audio codebook sizes (`--duplex-audio-codebooks`, `--duplex-audio-vocab-size`).
+- For explicit writer supervision, supply `--meta-file` with one JSON object per line. Without it, the script builds reconstruction episodes from training turns or text prefixes and continuations. This fallback exercises the write path. Robust fact selection and rejection of hypothetical statements require separate evaluation.
 - `--meta-lr` defaults to `0.0001` and `--meta-seq-len` to 128. Both stages use the same batch size. The legacy path can train both the model and writer. Paged meta-training updates only the writer. Keep validation examples out of both stages.
 
 ```jsonl
@@ -116,6 +123,14 @@ python -m adhara_core.serve --model-dir work/model --checkpoint-dir work/offline
 - One instance shares one model and binds to loopback. A chat that actually writes records the user text, peak gate and slot count. Separate in-process queues hold signals and confirmed corrections. Neither queue is available to model generation.
 - `/v1/feedback` supplies an operator-confirmed answer. Each manual run consumes one correction. The optional scheduler checks for idle time at the configured interval in seconds. It defaults to off. `GET /api/status` exposes queue counts, revision and last result. Pending items are volatile.
 - A private copy restores the last committed slots before training. Publication requires lower correction loss, validation within tolerance, exact correction decoding and preservation of previously correct holdout responses. Publication resets transient slots. A rejected correction leaves the live instance unchanged. Exceptions and conflicting online writes leave the item pending. To resume, set `--model-dir` to the published directory.
+
+### Text full-duplex and reserved voice hooks
+
+When serving a checkpoint trained with `--stage duplex` (`duplex_enabled=True`), `adhara_core/serve.py` exposes two streaming endpoints alongside `/api/chat`:
+
+- `POST /v1/duplex/tick`: Advances a persistent `DuplexSession` (keyed by `session_id`) by incoming user text chunks, silence/drain ticks (`drain=true`), or optional `audio_codes`, returning per-tick floor-control actions (`listen`, `speak`, `backchannel`, `yield`), incremental decoded text, sentence-chunked `tts_flushed` phrases from `SentenceChunkedTextSink`, and immediate `abort_tts` signals on user barge-in.
+- `WS /ws/duplex`: Full-duplex JSON WebSocket streaming over the same `DuplexSession` state and strict user-only online write boundary (only user tokens committed after silence patience; assistant speech never enters the write head).
+- `GET /api/status` reports `duplex_enabled`, `duplex_tick_ms`, `duplex_audio_codebooks`, and `duplex_sessions`. Future native voice codecs can plug directly into `DuplexModalityCodec` and `AudioCodebookBridge` in [adhara_core/duplex.py](adhara_core/duplex.py) without modifying the SRG backbone.
 
 ## Sprint 5 · Joint evaluation and pretraining readiness
 
@@ -385,24 +400,32 @@ Earlier RTX 3080 Ti measurements are preserved in [ARCHITECTURE.md](ARCHITECTURE
 | [adhara_core/config.py](adhara_core/config.py) | `SRGConfig`, special tokens, presets (`tiny`, `small`, `verify_0.1b`, `assistant_1.5b_128k`, `scale_10b`), parameter accounting |
 | [adhara_core/sequence_ops.py](adhara_core/sequence_ops.py) | `RMSNorm`, 3D `M-RoPE`, `LatentAttnOp`, `DeltaRecurrentOp`, `SequenceOpPool`, `SharedLatentKV` |
 | [adhara_core/unit_pool.py](adhara_core/unit_pool.py) | `UnitPage`, `PagedUnitPool`, Bucketed Grouped-BMM, Vectorized `Paired Exclusion`, Dual-State quota, SSE & INT8 freeze |
-| [adhara_core/model.py](adhara_core/model.py) | `AdharaSRG`, `ResidualCore`, `OnlineSlotWriteHead`, deferred checkpoint stats, history-free decode & portable checkpoint I/O |
+| [adhara_core/model.py](adhara_core/model.py) | `AdharaSRG`, `ResidualCore`, `OnlineSlotWriteHead`, `halt_head`, deferred checkpoint stats, history-free decode & portable checkpoint I/O (`adhara_srg_v3`/`v4`) |
+| [adhara_core/duplex.py](adhara_core/duplex.py) | Text full-duplex `DuplexBridge`, `DuplexSession`, `SentenceChunkedTextSink` (barge-in TTS abort), `train_duplex`, plus reserved voice hooks (`AudioCodebookBridge`, `DuplexModalityCodec`) |
+| [adhara_core/bifurcation.py](adhara_core/bifurcation.py) | Flat local bifurcation child rows (`BifurcationChildren`) with ancestry validation |
+| [adhara_core/skill_location.py](adhara_core/skill_location.py), [skill_training.py](adhara_core/skill_training.py) & [skill_eval.py](adhara_core/skill_eval.py) | Isolated local-split skill planning, low-rank/local-row training, and cold subprocess guard |
 | [adhara_core/contextual.py](adhara_core/contextual.py) | Continuous span prediction, role-conditioned addresses and causal readout |
 | [adhara_core/updater.py](adhara_core/updater.py) | `OfflineUpdater`, `UpdateReport`, batched `_sequence_loss`, low-rank span updates, targeted SSE & atomic `RetentionGuard` |
-| [adhara_core/training_state.py](adhara_core/training_state.py) and [streaming.py](adhara_core/streaming.py) | DDP synchronization, pretraining state and mapped shards |
-| [scripts/bench_skill_learning.py](scripts/bench_skill_learning.py) and [bench_collisions.py](scripts/bench_collisions.py) | Blind rule generalization and repeated edits at reduced capacity |
-| [scripts/bench_training.py](scripts/bench_training.py) and [summarize_joint.py](scripts/summarize_joint.py) | Training costs and same-checkpoint validation |
-| [adhara_core/trainer.py](adhara_core/trainer.py) | `train_with_expansion`, `sync_optimizer_after_expansion`, `train_episodic_correction_meta`, checkpoint export |
+| [adhara_core/training_state.py](adhara_core/training_state.py) and [streaming.py](adhara_core/streaming.py) | DDP / FSDP (`fsdp_zero2`, `fsdp_zero3`) synchronization, pretraining state and mapped shards |
+| [adhara_core/trainer.py](adhara_core/trainer.py) | `train_with_expansion`, `train_sft` (`<MEM>` masking, WSD LR, FSDP, `halt_loss_weight`), `sync_optimizer_after_expansion`, `train_episodic_correction_meta` |
+| [adhara_core/replay.py](adhara_core/replay.py) | Research-only training error replay memory (isolated from default trainer by `tests/test_gwt_research_isolation.py`) |
 | [adhara_core/audit.py](adhara_core/audit.py) | `anatomy_report`, `transition_ablation_report`, `topology_report`, `cold_subprocess_eval` |
 | [adhara_core/baselines.py](adhara_core/baselines.py) | `BaselineDenseTransformer` and `BaselineLayeredMoE` for held-out comparisons |
 | [adhara_core/tokenizer.py](adhara_core/tokenizer.py) & [adhara_core/corpus.py](adhara_core/corpus.py) | From-scratch zero-regex `ByteBPETokenizer` and packed corpus loader |
-| [adhara_core/serve.py](adhara_core/serve.py) | Single-turn serving, confirmed feedback, idle updates and atomic publication |
+| [adhara_core/serve.py](adhara_core/serve.py) | Single-turn serving, text full-duplex HTTP/WS endpoints (`/v1/duplex/tick`, `/ws/duplex`), confirmed feedback, idle updates and atomic publication |
 | [adhara_core/device_utils.py](adhara_core/device_utils.py) & [adhara_core/numerics.py](adhara_core/numerics.py) | Accelerator abstraction (CUDA/CPU/NPU), autocast, AdamW helpers, and numerical utilities |
-| [scripts/train_srg.py](scripts/train_srg.py) & [scripts/run_0.1b_to_0.3b.sh](scripts/run_0.1b_to_0.3b.sh) | Pretraining and meta-training entrypoints |
+| [adhara_em/](adhara_em/) & [adhara_em/backbones/](adhara_em/backbones/) | Pragmatic `Adhara-EM` track: `EMConfig`, `SharedPagedMemoryBank` (dual-gate & hybrid lexical reranker), `EMOnlineWriteHead`, `ResidualBifurcationAdapter`, `AdharaEMGraft`, and modular backbone plugins (`BackboneAdapter`, `Qwen4MoeBackboneAdapter`) |
+| [config/corpus_roles.json](config/corpus_roles.json) & [config/em_presets/](config/em_presets/) | Localized corpus role markers and `Adhara-EM` JSON presets (`35b_a3b_qwen4.json`, `4b_qwen3_1k_mem.json`, `4b_qwen35_1k_mem.json`) |
+| [scripts/train_srg.py](scripts/train_srg.py) & [scripts/run_0.1b_to_0.3b.sh](scripts/run_0.1b_to_0.3b.sh) | Native SRG pretraining, SFT, meta-writer, and full-duplex training entrypoints |
+| [scripts/train_adhara_em.py](scripts/train_adhara_em.py) & [scripts/gen_em_data.py](scripts/gen_em_data.py) | `Adhara-EM` audit, span-router/write-head/skill-evolve training, evaluation, and bilingual data generation |
+| [scripts/bench_skill_learning.py](scripts/bench_skill_learning.py) and [bench_collisions.py](scripts/bench_collisions.py) | Blind rule generalization and repeated edits at reduced capacity |
+| [scripts/bench_training.py](scripts/bench_training.py) and [summarize_joint.py](scripts/summarize_joint.py) | Training costs and same-checkpoint validation |
 | [scripts/verify_audit.py](scripts/verify_audit.py) | Inspect route traces and activation counts |
 | [scripts/bench_transfer.py](scripts/bench_transfer.py) | Protocol selection and cold premise-edit benchmarks |
 | [scripts/bench_three_arm.py](scripts/bench_three_arm.py) | Held-out comparison with optional live expansion |
 | [scripts/multi_rel.py](scripts/multi_rel.py) · [scripts/writer_eval.py](scripts/writer_eval.py) | Multi-relation training, repeated revisions and service evaluation |
 | [scripts/probe_transition.py](scripts/probe_transition.py) | Cold intermediate-span substitution and sequence-output ablation |
 | [scripts/bench_implicit.py](scripts/bench_implicit.py) | Implicit relation questions and a training-family adaptation control |
-| [tests/](tests/) | Regression tests for routing, updates, training, benchmarks and source policy |
+| [docs/gwt_reuse_research.md](docs/gwt_reuse_research.md) | Isolated research record of GWT/Eden reuse experiments (Rounds 1–4; kept out of default training) |
+| [tests/](tests/) | Regression suites & firewalls (`test_source_policy.py`, `test_srg_core.py`, `test_srg_duplex.py`, `test_adhara_em.py`, `test_sft_fsdp_halt.py`, `test_sprint6a.py`, `test_gwt_research_isolation.py`, etc.) |
 | [LICENSE](LICENSE) | Project license |

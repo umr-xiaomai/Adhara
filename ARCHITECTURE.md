@@ -2,7 +2,7 @@
 
 [English](README.md) · [中文](README_ZH.md) · [Contributing](CONTRIBUTING.md)
 
-[Sprint 4 measurements and reproduction](#10-paged-phrase-transitions) cover the joint checkpoint, language modeling, writing and cold transfer.
+[Sprint 4 measurements and reproduction](#10-paged-phrase-transitions) cover the joint checkpoint, language modeling, writing and cold transfer. [Sprint 5 experiments](#11-sprint-5-experiments) record paired language/transfer evaluations and throughput envelopes. [Section 12](#12-post-sprint-5-extensions-and-adhara-em) documents subsequent SFT/FSDP, local bifurcation, text full-duplex, and modular `Adhara-EM` additions.
 
 ## 1. Execution and state
 
@@ -11,7 +11,7 @@
 - [SequenceOpPool](adhara_core/sequence_ops.py) shares a latent KV projection within a routing step. Causal attention uses M-RoPE. Gated DeltaNet uses a recurrent state and short convolution. Packed documents use `<BOS>` boundaries. Decode retains per-step attention and recurrent states within one generation.
 - [PagedUnitPool](adhara_core/unit_pool.py) uses normalized SwiGLU activations. It gathers selected weights by page and groups tokens by unit. Each unit contains a routing key, `U/G` inputs, a content matrix `V` and a routing matrix `E`. Paired units compete for a seat until their keys diverge. The output gate normalizes over the chosen units.
 - [Audit](adhara_core/audit.py) records selected operator and unit IDs. `ablate_transitions=True` disables both unit and sequence transitions. The reported change rate compares ranked positions and can include reordering.
-- [Runtime](adhara_core/serve.py) accepts one user message. The write head sees user tokens only. A permitted candidate updates writable phrase keys and values in paged mode or `k_in`, `V` and `E` on the original path after generation. The request cannot enable writes on an untrained runtime. The CLI operator can set `--force-online-write`. Training metadata defaults to false for older checkpoints.
+- [Runtime](adhara_core/serve.py) accepts one user message on `/api/chat`, or dual-stream streaming chunks on `POST /v1/duplex/tick` and `WS /ws/duplex` when `duplex_enabled=True` ([adhara_core/duplex.py](adhara_core/duplex.py)). The write head sees user tokens only. A permitted candidate updates writable phrase keys and values in paged mode or `k_in`, `V` and `E` on the original path after generation. The request cannot enable writes on an untrained runtime. The CLI operator can set `--force-online-write`. Training metadata defaults to false for older checkpoints.
 
 ## 2. Default layerless execution graph
 
@@ -54,13 +54,13 @@ flowchart TD
 
 ### 3.1 Depth and checkpoint statistics
 
-`verify_0.1b` uses width 512, routing and latent widths 64, 16 steps, six attention operators, two recurrent operators, one sequence choice and 32 compute seats including two writable seats per step. `--randomized-steps` varies training depth. `steps_override` changes the requested inference budget. Optional `adaptive_halt` is confined to uncached evaluation. Normal generation uses the step budget.
+`verify_0.1b` uses width 512, routing and latent widths 64, 16 steps, six attention operators, two recurrent operators, one sequence choice and 32 compute seats including two writable seats per step. `--randomized-steps` varies training depth. `steps_override` changes the requested inference budget. `--halt-loss-weight` supervises `halt_head` during pretraining, SFT, and duplex training; optional `adaptive_halt` early stopping remains confined to uncached evaluation (`not use_cache`), while normal cached generation uses the configured step budget. Portable checkpoints are saved as `adhara_srg_v3`, or `adhara_srg_v4` when local `bifurcation_children` are attached.
 
 Each non-reentrant checkpoint segment binds its own first-entry flag. Only the original forward queues detached pre-selection routes and IDs. Backward recomputation reads unchanged routing biases. `train_with_expansion` flushes after each backward, before the optimizer step. For direct calls, flush after backward or let the next forward drain the queue. The buffers are `usage_ema`, `balance_bias`, `variance_ema` and `variance_axis`. Inline and deferred paths each account for one observation per step. Deferred updates can produce different within-forward routes.
 
 ### 3.2 Supervised writer training
 
-`scripts/train_srg.py --stage all` runs language pretraining and `train_episodic_correction_meta`. `--stage pretrain` skips the latter. `--stage meta --model-dir PATH` loads an existing portable checkpoint. Explicit `--meta-file` rows contain `teach`, `query`, `answer` and optional `distractor`, `category` and `should_write`. A teaching turn produces a differentiable slot overlay. The answer loss is computed on a separate prompt without history. A negative episode penalizes the write gates. Categories balance the batch sampler. `--gate-weight` adds BCE on the peak slot gate. `--writer-only` selects the writer parameters. Legacy training updates all trainable parameters by default. The paged writer trains only the write head as described in section 10. It sets `online_write_trained` only after supervised writer gradients. `model.pt` carries this flag. The in-memory update path and the writer training path are tested separately.
+`scripts/train_srg.py --stage` supports five modes: `all`, `pretrain`, `sft`, `meta`, and `duplex`. `--stage all` runs language pretraining and `train_episodic_correction_meta`. `--stage pretrain` skips the latter. `--stage sft`, `--stage meta`, and `--stage duplex` load an existing portable checkpoint from `--model-dir` (see [Section 12](#12-post-sprint-5-extensions-and-adhara-em) for SFT/FSDP and full-duplex details). Explicit `--meta-file` rows contain `teach`, `query`, `answer` and optional `distractor`, `category` and `should_write`. A teaching turn produces a differentiable slot overlay. The answer loss is computed on a separate prompt without history. A negative episode penalizes the write gates. Categories balance the batch sampler. `--gate-weight` adds BCE on the peak slot gate. `--writer-only` selects the writer parameters. Legacy training updates all trainable parameters by default. The paged writer trains only the write head as described in section 10. It sets `online_write_trained` only after supervised writer gradients. `model.pt` carries this flag. The in-memory update path and the writer training path are tested separately.
 
 ### 3.3 Bounded growth and activation accounting
 
@@ -282,6 +282,8 @@ The worker snapshots the live revision under a lock and trains a private model o
 Publication under the lock stages files next to the destination. The first publication renames the new directory. For subsequent publications the configuration and tokenizer must match and only `model.pt` is atomically replaced. The in-memory reference changes after successful publication. Restart with the published directory. A single worker owns the directory. Queues are volatile, and the service supplies neither authentication nor per-user weight isolation.
 
 The service regression covers a byte-level multi-token edit, a held-out prompt and an independent CPU reload. Three additional runs started from the aligned pre-edit checkpoints for seeds 42–44, explicitly enabled the experimental writer, supplied one confirmed premise, used idle publication and reloaded all three checkpoints in fresh CPU processes. Each produced 8/8 correct answers across the edited and control families. The supplied label drives durable learning. These runs check orchestration with a forced writer and do not measure unassisted truth selection.
+
+When serving a checkpoint with `duplex_enabled=True`, `SRGRuntime` also manages bounded `duplex_sessions` (at least 8 slots, or `--session-capacity` if larger) exposed via `POST /v1/duplex/tick` and `WS /ws/duplex`. Each `DuplexSession` attaches a `SentenceChunkedTextSink` to flush low-latency TTS chunks, emits `abort_tts=True` immediately on user barge-in (`YIELD`), and restricts optional online slot writes to buffered user tokens after consecutive silence ticks. `GET /api/status` reports `duplex_enabled`, `duplex_tick_ms`, `duplex_audio_codebooks`, and `duplex_sessions`.
 
 ## 8. Multi-relation transfer
 
@@ -1136,3 +1138,33 @@ done
 The performance commands require a training-split byte BPE tokenizer with exactly 32,768 entries. It is separate from the 1,536-entry vocabulary of the joint model.
 
 The final server run of `python -B -m pytest -q -p no:cacheprovider tests` passed all 117 tests in 146.50 seconds with one Starlette TestClient deprecation warning. The suite includes CPU, two-process Gloo and device-selected cases. Numeric thresholds in the empirical summary are separate from the implementation tests.
+
+## 12. Post-Sprint-5 extensions and Adhara-EM
+
+### 12.1 SFT, WSD schedule, FSDP, and `halt_head` training
+
+- [train_sft](adhara_core/trainer.py) (`scripts/train_srg.py --stage sft`) masks prompts via `mask_assistant_targets()` so loss applies only to assistant replies and optional `<MEM>` thinking spans (`--think-loss-weight`, `--no-supervise-thinking`, `--fallback-unmarked-prose`).
+- Both `train_with_expansion` and `train_sft` support `--lr-schedule cosine|wsd` (warmup-stable-decay with `--decay-steps`), `--halt-loss-weight` for supervising `halt_head`, `--resume-weights-only` for portable checkpoint warm-start, and multi-accelerator `--parallelism ddp|fsdp_zero2|fsdp_zero3` via [training_state.py](adhara_core/training_state.py) (wrapping `FullyShardedDataParallel` with `use_orig_params=True`, full-state checkpointing, and unwrap/rewrap across SSE growth). Covered by [tests/test_sft_fsdp_halt.py](tests/test_sft_fsdp_halt.py).
+
+### 12.2 Local bifurcation and isolated skill updates
+
+- [BifurcationChildren](adhara_core/bifurcation.py) stores flat local compute rows indexed by negative member IDs (preventing collisions with growing pages) and validates root/child ancestry before routing; checkpoints with local children export as `adhara_srg_v4`.
+- [skill_location.py](adhara_core/skill_location.py), [skill_training.py](adhara_core/skill_training.py), and [skill_eval.py](adhara_core/skill_eval.py) implement training-only local split selection (`SkillData`, `SkillOptions`, `SkillPlan`), isolated low-rank/local-row updates (`LowRank`, `trainable`), and fresh-subprocess cold guarding (`cold_guard`). Covered by [tests/test_sprint6a.py](tests/test_sprint6a.py).
+
+### 12.3 Text full-duplex and reserved voice hooks
+
+- [adhara_core/duplex.py](adhara_core/duplex.py) introduces an opt-in dual-stream full-duplex layer (`SRGConfig.duplex_enabled=True`, default `duplex_tick_ms=80`) with zero-initialized `DuplexBridge` fusion into `AdharaSRG.forward_duplex()` so step-0 text logits and `verify_0.1b` default parameter counts remain unchanged when disabled.
+- `DuplexBridge` predicts per-tick floor-control actions (`DuplexAction`: `LISTEN`, `SPEAK`, `BACKCHANNEL`, `YIELD`) while `DuplexSession` + `SentenceChunkedTextSink` handle incremental text streaming, instant TTS barge-in cancellation (`abort_tts`), and strict user-only online episodic writes on silence boundaries.
+- `AudioCodebookBridge` (zero-initialized parallel multi-codebook residual bridge) and the `DuplexModalityCodec` protocol reserve the native streaming voice interface without altering SRG or `DuplexSession`. Trained via `scripts/train_srg.py --stage duplex` and served over `POST /v1/duplex/tick` and `WS /ws/duplex`. Covered by [tests/test_srg_duplex.py](tests/test_srg_duplex.py).
+
+### 12.4 Pragmatic `Adhara-EM` track and backbone plugins
+
+- [adhara_em/](adhara_em/) grafts Adhara's continual-learning adapters onto frozen open-source MoE, dense CausalLM, or VLM backbones while keeping `transformers` imports strictly lazy inside `load_hf_base()`:
+  - [adhara_em/backbones/](adhara_em/backbones/): `BackboneAdapter` (generic decoder-layer & pre-`lm_head` tap capture for Qwen3 / Qwen3.5 / LLaMA / Mistral / VLM text towers) and `Qwen4MoeBackboneAdapter` (handling Qwen4's 4-stream `mHC` residuals and FP8 MLP hooks), resolved via `resolve_backbone()` and extensible via `register_backbone()`.
+  - [adhara_em/memory.py](adhara_em/memory.py): `SharedPagedMemoryBank` (strict occupied masking, dual-gate `write_beta`/`update_beta` overwrite routing, null abstention, and optional coarse-to-fine neural-gated IDF token/bigram lexical reranking via `span_candidate_top_k` & `span_hybrid_lexical_weight` for 1K-slot capacity) and user-only `EMOnlineWriteHead`.
+  - [adhara_em/bifurcation.py](adhara_em/bifurcation.py): zero-initialized `ResidualBifurcationAdapter` with conflict scoring and joint threshold calibration.
+  - [config/em_presets/](config/em_presets/) & [scripts/train_adhara_em.py](scripts/train_adhara_em.py): declarative JSON configs (`35b_a3b_qwen4.json`, `4b_qwen3_1k_mem.json`, `4b_qwen35_1k_mem.json`), `--mode audit|write-head|span-router|skill-evolve|eval`, FIFO hard-negative `--queue-size`, `--update-weight`, `--repel-weight`, and `--feature-cache`. Covered by [tests/test_adhara_em.py](tests/test_adhara_em.py).
+
+### 12.5 Isolated research records
+
+- [docs/gwt_reuse_research.md](docs/gwt_reuse_research.md) archives four rounds of GWT/Eden reuse experiments (rehearsal, symbolic transfer, sparse/inheritance gates, and int8 delta packaging). None of these mechanisms earned inclusion in default training; [adhara_core/replay.py](adhara_core/replay.py) and `scripts/*gwt*` remain strictly isolated from `adhara_core/`, `adhara_em/`, and default training entrypoints under [tests/test_gwt_research_isolation.py](tests/test_gwt_research_isolation.py).

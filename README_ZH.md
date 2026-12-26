@@ -10,24 +10,29 @@ Adhara-SRG 是用 PyTorch 从零训练的自回归语言模型。每个 Token �
 
 本仓库同时维护两条**职责严格隔离**的技术路线：
 
-- **原生路线 `Adhara-SRG`（`adhara_core/`，命名 `Adhara-<数字>`）**：从零训练的纯 PyTorch 无固定层自路由架构，严格保持零外部 LLM、分词器与数据库依赖。
-- **妥协嫁接路线 `Adhara-EM`（`adhara_em/`，命名 `Adhara-EM-<模型参数>`）**：在算力受限时，不占用原生 `Adhara-<数字>` 编号，直接将 Adhara 的持续学习皮层（零初始化跨层共享 `SharedPagedMemoryBank`、仅看用户输入的 `EMOnlineWriteHead`、零初始化专家残差局部分流 `ResidualBifurcationAdapter`）挂载到**冻结的开源 MoE 基座**上（默认 **`Qwen/Qwen4-35B-A3B` → `Adhara-EM-35B-A3B`**；内存 ≤48 GB 可选兜底 `--preset 35b_a3b_q36` 即 `Qwen/Qwen3.6-35B-A3B`）。
+- **原生路线 `Adhara-SRG`（`adhara_core/`，命名 `Adhara-<数字>`）**：从零训练的纯 PyTorch 无固定层自路由架构，严格保持零外部 LLM、分词器与数据库依赖；现已覆盖预训练、SFT（`--stage sft`）、情景写入元训练（`--stage meta`）、局部技能分叉与可选文本全双工（`--stage duplex`，并预留原生语音多码本接口）。
+- **开源嫁接路线 `Adhara-EM`（`adhara_em/`，命名 `Adhara-EM-<模型参数>` / `Adhara3-EM-*`）**：在算力受限时，直接将 Adhara 的持续学习皮层（零初始化跨层共享 `SharedPagedMemoryBank`，支持双门写入/改口覆写及面向千槽容量的神经门控 IDF 词法混合重排；仅看用户输入的 `EMOnlineWriteHead`；零初始化专家残差局部分流 `ResidualBifurcationAdapter`）挂载到**冻结的开源 MoE 或稠密 CausalLM/VLM 基座**上。通过 `adhara_em/backbones/` 模块化插件注册表（`Qwen4MoeBackboneAdapter` + 通用 `BackboneAdapter`）自动适配不同模型家族；支持通过 `--config config/em_presets/*.json`（`35b_a3b_qwen4.json`、`4b_qwen3_1k_mem.json`、`4b_qwen35_1k_mem.json`）或内置 `--preset`（`35b_a3b`、`35b_a3b_q36`、`4b_qwen3`、`4b_qwen3_1k`、`tiny_test`）切换配置。
 
 | 对比项 | 原生 `Adhara-SRG` (`adhara_core/`) | 开源嫁接 `Adhara-EM` (`adhara_em/`) |
 |---|---|---|
-| 命名规则 | `Adhara-<数字>` | `Adhara-EM-<模型参数>` |
-| 基座来源 | 从零自研预训练 | 冻结开源 MoE（仅在 `load_hf_base()` 内惰性导入 `transformers`） |
-| **EM 多了什么** | — | 用约 1% 算力直接获得强双语/代码/推理底座与长上下文；第 0 步 **0.00% 漂移**；单用户独立可携带小脑文件 `brain.pt`（仅 **22.1 MiB**，天然物理防污染） |
+| 命名规则 | `Adhara-<数字>` | `Adhara-EM-<模型参数>` / `Adhara3-EM-*` |
+| 基座来源 | 从零自研预训练 | 冻结开源 MoE / CausalLM / VLM（仅在 `load_hf_base()` 内惰性导入 `transformers`） |
+| **EM 多了什么** | — | 用约 1% 算力直接获得强双语/代码/推理底座与长上下文；第 0 步 **0.00% 漂移**；单用户独立可携带小脑文件 `brain.pt`（35B-A3B 仅 **22.1 MiB**，4B 预设可扩展至 1,024 可写槽位） |
 | **EM 少了什么** | — | 失去无固定层自路由图（退回固定 `L` 层堆叠）、失去逐 Token 动态深度与 `halt_head` 自适应早停、不再拥有从零训练的独立权重与词表 |
 
 ```bash
 # 原生 SRG 官方 SFT（支持 <MEM> 思考掩码、WSD 学习率、可选 FSDP 与 halt_head 训练）
 python scripts/train_srg.py --stage sft --model-dir work/base --corpus sft.jsonl --out-dir work/sft --lr-schedule wsd --halt-loss-weight 0.2
 
-# Adhara-EM-35B-A3B（单卡 L40S 48GB 推荐配合 ≥64 GB 主机内存存放 Qwen4 N-gram 表）
-python scripts/train_adhara_em.py --preset 35b_a3b --mode audit
-python scripts/train_adhara_em.py --preset 35b_a3b --mode write-head --episodes episodes.jsonl --brain-out work/em_brain
-python scripts/train_adhara_em.py --preset 35b_a3b --mode skill-evolve --brain-in work/em_brain --skills skills.jsonl --anchors anchors.jsonl --brain-out work/em_brain_v2
+# 原生 SRG 文本全双工训练（双流话权控制 + TTS 实时打断）
+python scripts/train_srg.py --stage duplex --model-dir work/sft --duplex-file duplex.jsonl --out-dir work/duplex --steps 200 --duplex-freeze-backbone
+
+# Adhara-EM：通过 JSON 预设适配 35B-A3B MoE 或 4B 千槽记忆模型
+python scripts/gen_em_data.py --out-dir work/em_data
+python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode audit
+python scripts/train_adhara_em.py --config config/em_presets/4b_qwen35_1k_mem.json --mode span-router --episodes work/em_data/episodes_train.jsonl --eval-episodes work/em_data/episodes_eval.jsonl --feature-cache work/em_cache.pt --queue-size 1024 --update-weight 0.6 --repel-weight 0.0 --brain-out work/em_brain
+python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode skill-evolve --brain-in work/em_brain --skills skills.jsonl --anchors anchors.jsonl --brain-out work/em_brain_v2
+python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode eval --brain-in work/em_brain_v2 --eval-episodes work/em_data/episodes_eval.jsonl
 ```
 
 ### 开源权重发布：`Adhara3-EM-35B-A3B-Qwen4`
@@ -59,7 +64,9 @@ python scripts/train_srg.py --preset tiny --corpus corpus.txt --stage pretrain -
 python scripts/train_srg.py --stage meta --model-dir work/base --meta-file episodes.jsonl --meta-steps 80 --out-dir work/adapted
 ```
 
-- `--stage all` 默认先做语言建模，再做 8 步元训练。`--stage pretrain` 只预训练。`--stage meta` 从 `--model-dir` 读取原权重和分词器。
+- `--stage` 支持 `all | pretrain | sft | meta | duplex`。`--stage all` 默认先做语言建模，再做 8 步元训练；`--stage pretrain` 只预训练；`--stage sft`、`--stage meta` 与 `--stage duplex` 均从 `--model-dir` 读取原权重和分词器。
+- `--stage sft` 只监督助手回复（并可通过 `--think-loss-weight` / `--no-supervise-thinking` 控制 `<MEM>` 思考段权重），支持 `--lr-schedule cosine|wsd`、`--halt-loss-weight` 与多卡 `--parallelism ddp|fsdp_zero2|fsdp_zero3`（预训练同样支持 FSDP 与 `--resume-weights-only`）。
+- `--stage duplex` 为已有 SRG 挂载零初始化的 `DuplexBridge`（`duplex_enabled=True`），训练双流文本全双工与四类话权动作（`LISTEN` / `SPEAK` / `BACKCHANNEL` / `YIELD`）。`--duplex-file` 接受每行一条 JSONL（含 `user_text`、`assistant_text`，可选 `interrupt_text`、`interrupt_after_tokens`、`post_interrupt_text`、`backchannel_text`），支持 `--duplex-tick-ms`（默认 `80`）、`--duplex-freeze-backbone`、`--duplex-control-weight`、`--duplex-yield-weight`，以及为未来原生语音预留的 `--duplex-audio-codebooks` 与 `--duplex-audio-vocab-size`。
 - `--meta-file` 接受 JSONL，每行一条教学样本。省略时，脚本用训练问答或原文前后段构造重建任务。默认任务能训练写入链路，判断事实、假设和闲聊的能力仍需单独测量。
 - `--meta-lr` 默认 0.0001，`--meta-seq-len` 默认 128，两个阶段共用批大小。旧路径可同时训练写入头和其他可训练参数。分页路径的元训练只更新写入头。留出题不得用于两个阶段的训练。
 
@@ -118,6 +125,14 @@ python -m adhara_core.serve --model-dir work/model --checkpoint-dir work/offline
 - 服务监听本机 8000 端口，一个实例共享一套权重。普通聊天只在允许写入且实际写槽时记录用户输入、写入强度和槽数。候选和已确认纠错各有独立的内存队列。模型生成时无法访问这两个队列。
 - `/v1/feedback` 表示操作者明确确认答案。手动触发一次处理一条。闲置调度默认关闭，开启后每隔指定秒数检查一次。队列不会跨进程保存。用 `GET /api/status` 查看数量、版本和最近结果。
 - 后台从上次提交的可写槽状态开始，在副本上更新。验收同时检查损失、纠错的完整生成结果和原来答对的保留题。通过后原子发布并切换模型。确认反馈路径会丢弃未确认的临时槽。拒绝时丢弃该次纠错，遇到并发写入或运行异常时保留队首待重试。重启时把 `--model-dir` 指向已发布目录。
+
+### 文本全双工与预留语音接口
+
+加载经过 `--stage duplex` 训练的权重（`duplex_enabled=True`）时，`adhara_core/serve.py` 在 `/api/chat` 之外同步提供两套实时全双工接口：
+
+- `POST /v1/duplex/tick`：按 `session_id` 驱动持久 `DuplexSession`，接收增量用户输入文本、静默/吐字排空（`drain=true`）或可选 `audio_codes`，按步返回话权动作（`listen`、`speak`、`backchannel`、`yield`）、增量输出文本、由 `SentenceChunkedTextSink` 切分好的低延迟 `tts_flushed` 短语，以及用户插话时的即时 `abort_tts` 信号。
+- `WS /ws/duplex`：基于同一 `DuplexSession` 的 JSON 全双工 WebSocket 通道；在线记忆写入仍严格限定在用户发言结束后的静默边界，且只读取用户侧 Token，助手发言绝不回流写入头。
+- `GET /api/status` 返回 `duplex_enabled`、`duplex_tick_ms`、`duplex_audio_codebooks` 和 `duplex_sessions`。后续接入流式语音 RVQ 编解码器时，可直接实现 [adhara_core/duplex.py](adhara_core/duplex.py) 中预留的 `DuplexModalityCodec` 协议与 `AudioCodebookBridge`，无需改动 SRG 主干。
 
 ## Sprint 5 · 同权重验证与预训练准备
 
@@ -397,19 +412,32 @@ $$r_t^{(s+1)} = \operatorname{Norm}\!\Big(\alpha_r r_t^{(s)} + \Delta r_{t,\text
 | [adhara_core/config.py](adhara_core/config.py) | `SRGConfig`、结构特殊 Token 与预设规模（`tiny` / `small` / `verify_0.1b` / `assistant_1.5b_128k` / `scale_10b`） |
 | [adhara_core/sequence_ops.py](adhara_core/sequence_ops.py) | `SequenceOpPool`、`LatentAttnOp`（3D M-RoPE + `SharedLatentKV`）、`DeltaRecurrentOp`（WY Gated DeltaNet） |
 | [adhara_core/unit_pool.py](adhara_core/unit_pool.py) | `PagedUnitPool`、`UnitPage`、1/2 桶分组 BMM、向量化 `Paired Exclusion`、`split_expand` / `grow_page`、`freeze_page_int8`、双态槽位操作 |
-| [adhara_core/model.py](adhara_core/model.py) | `AdharaSRG`、`ResidualCore`、`OnlineSlotWriteHead`、延迟检查点统计、零历史生成与便携权重 I/O |
+| [adhara_core/model.py](adhara_core/model.py) | `AdharaSRG`、`ResidualCore`、`OnlineSlotWriteHead`、`halt_head`、延迟检查点统计、零历史生成与便携权重 I/O（`adhara_srg_v3`/`v4`） |
+| [adhara_core/duplex.py](adhara_core/duplex.py) | 文本全双工 `DuplexBridge`、`DuplexSession`、`SentenceChunkedTextSink`（打断停播）、`train_duplex`，以及预留语音接口（`AudioCodebookBridge`、`DuplexModalityCodec`） |
+| [adhara_core/bifurcation.py](adhara_core/bifurcation.py) | 扁平局部技能分叉子单元表（`BifurcationChildren`）与血统合法性校验 |
+| [adhara_core/skill_location.py](adhara_core/skill_location.py)、[skill_training.py](adhara_core/skill_training.py) 与 [skill_eval.py](adhara_core/skill_eval.py) | 局部分叉技能定位、低秩/局部行隔离训练与冷启子进程验收 |
 | [adhara_core/contextual.py](adhara_core/contextual.py) | 连续短语预测、关系条件化地址与因果读出 |
 | [adhara_core/updater.py](adhara_core/updater.py) | `OfflineUpdater`、`UpdateReport`、低秩短语更新、定向 SSE、两次验收与原子回滚 |
-| [adhara_core/training_state.py](adhara_core/training_state.py) 和 [streaming.py](adhara_core/streaming.py) | DDP 同步、预训练状态和分片读取 |
-| [scripts/bench_skill_learning.py](scripts/bench_skill_learning.py) 和 [bench_collisions.py](scripts/bench_collisions.py) | 新规则泛化与高密度连续编辑 |
-| [scripts/bench_training.py](scripts/bench_training.py) 和 [summarize_joint.py](scripts/summarize_joint.py) | 吞吐测量与同权重验收 |
-| [adhara_core/trainer.py](adhara_core/trainer.py) | `train_with_expansion`、`sync_optimizer_after_expansion`、`train_episodic_correction_meta` |
+| [adhara_core/training_state.py](adhara_core/training_state.py) 和 [streaming.py](adhara_core/streaming.py) | DDP / FSDP（`fsdp_zero2`、`fsdp_zero3`）同步、预训练状态和分片读取 |
+| [adhara_core/trainer.py](adhara_core/trainer.py) | `train_with_expansion`、`train_sft`（`<MEM>` 掩码、WSD、FSDP、`halt_loss_weight`）、`sync_optimizer_after_expansion`、`train_episodic_correction_meta` |
+| [adhara_core/replay.py](adhara_core/replay.py) | 研究专用训练误差重放内存（已由 `tests/test_gwt_research_isolation.py` 与默认训练隔离） |
 | [adhara_core/audit.py](adhara_core/audit.py) | `anatomy_report`、`transition_ablation_report`、`topology_report`、`cold_subprocess_eval` |
 | [adhara_core/baselines.py](adhara_core/baselines.py) | 同 Token 预算对照组 `BaselineDenseTransformer` 与 `BaselineLayeredMoE` |
-| [adhara_core/serve.py](adhara_core/serve.py) | 单轮推理、确认反馈、后台更新和原子发布 |
+| [adhara_core/tokenizer.py](adhara_core/tokenizer.py) 与 [adhara_core/corpus.py](adhara_core/corpus.py) | 零正则字节级 `ByteBPETokenizer` 与打包语料加载器 |
+| [adhara_core/serve.py](adhara_core/serve.py) | 单轮推理、文本全双工 HTTP/WS 接口（`/v1/duplex/tick`、`/ws/duplex`）、确认反馈、后台更新和原子发布 |
+| [adhara_core/device_utils.py](adhara_core/device_utils.py) 与 [adhara_core/numerics.py](adhara_core/numerics.py) | 计算后端抽象（CUDA/CPU/NPU）、自动混合精度、AdamW 辅助与数值工具 |
+| [adhara_em/](adhara_em/) 与 [adhara_em/backbones/](adhara_em/backbones/) | 开源嫁接 `Adhara-EM`：`EMConfig`、`SharedPagedMemoryBank`（双门写入与混合词法重排）、`EMOnlineWriteHead`、`ResidualBifurcationAdapter`、`AdharaEMGraft` 及模块化基座插件（`BackboneAdapter`、`Qwen4MoeBackboneAdapter`） |
+| [config/corpus_roles.json](config/corpus_roles.json) 与 [config/em_presets/](config/em_presets/) | 多语种语料角色标记与 `Adhara-EM` JSON 预设（`35b_a3b_qwen4.json`、`4b_qwen3_1k_mem.json`、`4b_qwen35_1k_mem.json`） |
+| [scripts/train_srg.py](scripts/train_srg.py) 与 [scripts/run_0.1b_to_0.3b.sh](scripts/run_0.1b_to_0.3b.sh) | 原生 SRG 预训练、SFT、元写入与全双工训练入口 |
+| [scripts/train_adhara_em.py](scripts/train_adhara_em.py) 与 [scripts/gen_em_data.py](scripts/gen_em_data.py) | `Adhara-EM` 审计、路由/写入/技能进化训练、评测与双语数据生成 |
+| [scripts/bench_skill_learning.py](scripts/bench_skill_learning.py) 和 [bench_collisions.py](scripts/bench_collisions.py) | 新规则泛化与高密度连续编辑 |
+| [scripts/bench_training.py](scripts/bench_training.py) 和 [summarize_joint.py](scripts/summarize_joint.py) | 吞吐测量与同权重验收 |
+| [scripts/verify_audit.py](scripts/verify_audit.py) | 路由轨迹与激活参数审计 |
 | [scripts/bench_transfer.py](scripts/bench_transfer.py) | 迁移协议选择与前提修改盲测 |
 | [scripts/bench_three_arm.py](scripts/bench_three_arm.py) | 留出集三模型对比与可选动态扩容组 |
 | [scripts/multi_rel.py](scripts/multi_rel.py) · [scripts/writer_eval.py](scripts/writer_eval.py) | 多关系训练、反复纠错与服务端实测 |
 | [scripts/probe_transition.py](scripts/probe_transition.py) | 冷启动中间向量替换与序列算子消融 |
 | [scripts/bench_implicit.py](scripts/bench_implicit.py) | 省略中间关系的问法与训练人物补充训练对照 |
-| [tests/](tests/) | 路由、训练、更新、基准和源码约束测试 |
+| [docs/gwt_reuse_research.md](docs/gwt_reuse_research.md) | GWT/Eden 复用试验隔离记录（1–4 轮，不进入默认训练） |
+| [tests/](tests/) | 回归测试与防火墙（`test_source_policy.py`、`test_srg_core.py`、`test_srg_duplex.py`、`test_adhara_em.py`、`test_sft_fsdp_halt.py`、`test_sprint6a.py`、`test_gwt_research_isolation.py` 等） |
+| [LICENSE](LICENSE) | 开源协议 |
