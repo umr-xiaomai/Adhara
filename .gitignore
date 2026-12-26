@@ -31,6 +31,8 @@ runs/
 *.safetensors
 
 # Local review copies, experiment artifacts & logs
+# GWT/Eden research runs (raw runs, checkpoints, merged summaries, audit JSONs, probes) live
+# under work/ and stay out of git on purpose; see docs/gwt_reuse_research.md section 15.
 work/
 tmp/
 *.log
