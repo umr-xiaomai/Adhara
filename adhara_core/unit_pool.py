@@ -687,20 +687,16 @@ class PagedUnitPool(nn.Module):
             else x_sample.dtype
         )
         all_keys = torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0)
-        ug_all = torch.cat([torch.cat([p.U, p.G], dim=1) for p in self.pages], dim=0).to(matmul_dtype).contiguous()
-        v_all = torch.cat([p.V for p in self.pages], dim=0).to(matmul_dtype).contiguous()
-        e_all = (
-            None
-            if ablate_transitions
-            else torch.cat([p.E for p in self.pages], dim=0).to(matmul_dtype).contiguous()
-        )
+        ug_all = torch.cat([torch.cat((p.U.to(matmul_dtype), p.G.to(matmul_dtype)), dim=1) for p in self.pages], dim=0)
+        v_all = torch.cat([p.V.to(matmul_dtype) for p in self.pages], dim=0)
+        e_all = None if ablate_transitions else torch.cat([p.E.to(matmul_dtype) for p in self.pages], dim=0)
         return all_keys, ug_all, v_all, e_all
 
     def _zero_sync_kernel_dispatch(self, x, ids, gates, ablate, *, packed_weights=None):
-        """Zero-CPU-sync grouped unit execution via CUTLASS torch._grouped_mm or Triton Grouped GEMM."""
+        """Zero-CPU-sync grouped unit execution via Triton Grouped GEMM or native torch._grouped_mm."""
         n, k = ids.shape
         flat = ids.flatten()
-        order = flat.argsort()
+        order = flat.to(torch.int32).argsort() if x.is_cuda else flat.argsort()
         counts = flat.new_zeros(self.total_slots).scatter_add_(0, flat, torch.ones_like(flat))
         offs = counts.cumsum(0).to(torch.int32)
         tokens = order // k
@@ -718,7 +714,9 @@ class PagedUnitPool(nn.Module):
             ug_all, v_all, e_all = packed_weights
             ug_out = grouped_linear_packed(x_sorted, offs, ug_all, backend=backend)
             a1, a2 = ug_out.chunk(2, dim=-1)
-            h = F.normalize(F.silu(a2) * a1, dim=-1, eps=1e-6) * g_sorted
+            # Keep normalized activation in matmul_dtype (BF16/FP16) so V and E run on Tensor Cores
+            # without upcasting v_all/e_all back to FP32 on every step.
+            h = F.normalize(F.silu(a2.float()) * a1.float(), dim=-1, eps=1e-6).to(matmul_dtype) * g_sorted
             values = grouped_linear_packed(h, offs, v_all, backend=backend)
             dx = torch.zeros((n, self.d_model), device=x.device, dtype=acc_dtype)
             dx.index_add_(0, tokens, values.to(acc_dtype))
@@ -734,7 +732,7 @@ class PagedUnitPool(nn.Module):
 
         a1 = grouped_linear_pages(x_sorted, offs, u_pages, backend=backend)
         a2 = grouped_linear_pages(x_sorted, offs, g_pages, backend=backend)
-        h = F.normalize(F.silu(a2) * a1, dim=-1, eps=1e-6) * g_sorted
+        h = F.normalize(F.silu(a2.float()) * a1.float(), dim=-1, eps=1e-6).to(matmul_dtype) * g_sorted
 
         values = grouped_linear_pages(h, offs, v_pages, backend=backend)
         dx = torch.zeros((n, self.d_model), device=x.device, dtype=acc_dtype)

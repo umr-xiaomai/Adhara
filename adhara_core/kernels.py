@@ -227,11 +227,13 @@ def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
-def _choose_block_sizes(n_dim: int, k_dim: int) -> tuple[int, int, int]:
-    block_m = 32
+def _choose_block_sizes(n_dim: int, k_dim: int, dtype: torch.dtype) -> tuple[int, int, int, int]:
+    is_lowp = dtype in (torch.bfloat16, torch.float16)
+    block_m = 64 if is_lowp else 32
     block_n = 64 if n_dim >= 64 else (32 if n_dim >= 32 else 16)
     block_k = 64 if k_dim >= 64 else (32 if k_dim >= 32 else 16)
-    return block_m, block_n, block_k
+    num_stages = 3 if is_lowp else 2
+    return block_m, block_n, block_k, num_stages
 
 
 def _triton_ab_launch(
@@ -245,7 +247,7 @@ def _triton_ab_launch(
     assert kernels is not None
     ab_kernel, _ = kernels
     e_cnt, k_dim, n_dim = b.shape
-    block_m, block_n, block_k = _choose_block_sizes(n_dim, k_dim)
+    block_m, block_n, block_k, num_stages = _choose_block_sizes(n_dim, k_dim, a.dtype)
     grid = (e_cnt, _cdiv(n_dim, block_n))
     ab_kernel[grid](
         a,
@@ -266,6 +268,7 @@ def _triton_ab_launch(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         num_warps=4,
+        num_stages=num_stages,
     )
 
 
@@ -280,7 +283,7 @@ def _triton_atb_launch(
     assert kernels is not None
     _, atb_kernel = kernels
     e_cnt, n_dim, k_dim = dw.shape
-    block_m, block_n, block_k = _choose_block_sizes(n_dim, k_dim)
+    block_m, block_n, block_k, num_stages = _choose_block_sizes(n_dim, k_dim, x.dtype)
     grid = (e_cnt, _cdiv(n_dim, block_n), _cdiv(k_dim, block_k))
     atb_kernel[grid](
         dy,
@@ -301,6 +304,7 @@ def _triton_atb_launch(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         num_warps=4,
+        num_stages=num_stages,
     )
 
 
@@ -408,6 +412,8 @@ def grouped_linear_packed(
 
     Designed for zero-redundancy multi-step reuse across recurrent SRG steps:
     ``w_all`` is cast/concatenated once per forward pass and reused across all steps.
+    Prefers single-launch Triton Grouped GEMM in ``auto`` mode because PyTorch's
+    ``torch._grouped_mm`` falls back to per-group kernel launches on SM89 (L40S).
     """
     if x.shape[0] == 0:
         return x.new_empty((0, w_all.shape[1]))
@@ -416,7 +422,7 @@ def grouped_linear_packed(
     det = torch.are_deterministic_algorithms_enabled()
     on_cuda = x.is_cuda and not det
 
-    if on_cuda and backend in ("auto", "grouped_mm"):
+    if on_cuda and backend == "grouped_mm":
         if (
             x.dtype in (torch.bfloat16, torch.float16)
             and n_dim % 8 == 0
@@ -424,10 +430,22 @@ def grouped_linear_packed(
             and has_native_grouped_mm(x.device, x.dtype)
         ):
             return _NativeGroupedMMLinear.apply(x, offs, w_all)
+        # Never fall back to O(E) Python loop on CUDA when Triton is available.
+        if n_dim >= 16 and k_dim >= 16 and _get_triton_grouped_kernels() is not None:
+            return _TritonMultiPageGroupedLinear.apply(x, offs, w_all)
 
     if on_cuda and backend in ("auto", "triton"):
         if n_dim >= 16 and k_dim >= 16 and _get_triton_grouped_kernels() is not None:
             return _TritonMultiPageGroupedLinear.apply(x, offs, w_all)
+
+    if on_cuda and backend == "auto":
+        if (
+            x.dtype in (torch.bfloat16, torch.float16)
+            and n_dim % 8 == 0
+            and k_dim % 8 == 0
+            and has_native_grouped_mm(x.device, x.dtype)
+        ):
+            return _NativeGroupedMMLinear.apply(x, offs, w_all)
 
     return _pytorch_grouped_linear(x, offs, (w_all,))
 
@@ -450,7 +468,7 @@ def grouped_linear_pages(
     weights:
         Per-page weight tensors each shaped ``[page_size, N, K]``.
     backend:
-        ``"auto" | "grouped_mm" | "triton" | "pytorch"``.
+        ``"auto" | "triton" | "grouped_mm" | "pytorch"``.
     """
     if x.shape[0] == 0:
         return x.new_empty((0, weights[0].shape[1]))
@@ -459,8 +477,7 @@ def grouped_linear_pages(
     det = torch.are_deterministic_algorithms_enabled()
     on_cuda = x.is_cuda and not det
 
-    if on_cuda and backend in ("auto", "grouped_mm"):
-        # CUTLASS grouped_mm requires BF16/FP16 and dimensions divisible by 8 (bit-exact SM89 Tensor Cores).
+    if on_cuda and backend == "grouped_mm":
         if (
             x.dtype in (torch.bfloat16, torch.float16)
             and n_dim % 8 == 0
@@ -469,10 +486,22 @@ def grouped_linear_pages(
         ):
             w_all = weights[0] if len(weights) == 1 else torch.cat(weights, dim=0)
             return _NativeGroupedMMLinear.apply(x, offs, w_all)
+        if n_dim >= 16 and k_dim >= 16 and _get_triton_grouped_kernels() is not None:
+            return _TritonMultiPageGroupedLinear.apply(x, offs, *weights)
 
     if on_cuda and backend in ("auto", "triton"):
         if n_dim >= 16 and k_dim >= 16 and _get_triton_grouped_kernels() is not None:
             return _TritonMultiPageGroupedLinear.apply(x, offs, *weights)
+
+    if on_cuda and backend == "auto":
+        if (
+            x.dtype in (torch.bfloat16, torch.float16)
+            and n_dim % 8 == 0
+            and k_dim % 8 == 0
+            and has_native_grouped_mm(x.device, x.dtype)
+        ):
+            w_all = weights[0] if len(weights) == 1 else torch.cat(weights, dim=0)
+            return _NativeGroupedMMLinear.apply(x, offs, w_all)
 
     return _pytorch_grouped_linear(x, offs, weights)
 
