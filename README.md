@@ -35,14 +35,16 @@ python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json 
 python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode eval --brain-in work/em_brain_v2 --eval-episodes work/em_data/episodes_eval.jsonl
 ```
 
-### Open-Weight Release: `Adhara3-EM-35B-A3B-Qwen4`
+### Open-Weight Releases: `Adhara3-EM-35B-A3B-Qwen4` & `Adhara3-EM-4B-Qwen3.5`
 
-The verified `V3.5-ACL B42` 22.1 MiB Brain Pack (`SHA-256: 82798643bcc8d835113b6e8aac9b64b3785e1f224cd85d73ef62d996c1692e85`) grafted onto frozen Apache-2.0 `Qwen/Qwen4-35B-A3B-FP8` (with `trust_remote_code=True` auto-mount) is available on both Hugging Face and ModelScope:
+Both verified Adhara-EM releases (with `trust_remote_code=True` auto-mount) are available on Hugging Face and ModelScope under Apache-2.0:
 
-| Distribution | Hugging Face | ModelScope |
-|---|---|---|
-| **Full Auto-Mount Model** (frozen FP8 + 22.1 MiB Brain Pack) | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4) |
-| **Lightweight 22.1 MiB Brain Pack** (for existing local Qwen4) | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack) |
+| Distribution | Spec / Brain Pack SHA-256 | Hugging Face | ModelScope |
+|---|---|---|---|
+| **`Adhara3-EM-35B-A3B-Qwen4`** (Full Auto-Mount) | Frozen `Qwen4-35B-A3B-FP8` + `22.1 MiB` V3.5-ACL `B42` (`82798643…`) | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4) |
+| **`Adhara3-EM-35B-A3B-Qwen4-BrainPack`** (22.1 MiB) | Plug-in Brain Pack for local `Qwen4-35B-A3B-FP8` | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack) |
+| **`Adhara3-EM-4B-Qwen3.5`** (Full Auto-Mount, ~8 GiB BF16) | Stage-1 BF16 `Qwen3.5-4B` (297/297 vision intact) + `33.86 MiB` V4.3 `Q0_s42` 2K-slot hybrid pack (`91673697…`) | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5) | [Hoilai/Adhara3-EM-4B-Qwen3.5](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5) |
+| **`Adhara3-EM-4B-Qwen3.5-BrainPack`** (33.86 MiB + LoRA) | Plug-in Brain Pack + Stage-1 Identity LoRA & deterministic `merge4.py` for local `Qwen3.5-4B` | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack) | [Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack) |
 
 ## Run locally
 

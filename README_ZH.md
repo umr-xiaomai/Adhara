@@ -35,14 +35,16 @@ python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json 
 python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode eval --brain-in work/em_brain_v2 --eval-episodes work/em_data/episodes_eval.jsonl
 ```
 
-### 开源权重发布：`Adhara3-EM-35B-A3B-Qwen4`
+### 开源权重发布：`Adhara3-EM-35B-A3B-Qwen4` 与 `Adhara3-EM-4B-Qwen3.5`
 
-基于 `V3.5-ACL B42` 脑包（`22.1 MiB`，SHA-256：`82798643bcc8d835113b6e8aac9b64b3785e1f224cd85d73ef62d996c1692e85`）与冻结 Apache-2.0 `Qwen/Qwen4-35B-A3B-FP8` 构建（支持 `trust_remote_code=True` 自动挂载），已在 Hugging Face 与魔搭社区同步发布：
+两款通过完整盲评与消融验收的 Adhara-EM 开源权重（均支持 `trust_remote_code=True` 自动挂载，Apache-2.0 协议）已同步发布至 Hugging Face 与魔搭社区：
 
-| 发布形态 | Hugging Face | ModelScope（魔搭） |
-|---|---|---|
-| **完整自动挂载主仓**（冻结 FP8 + 22.1 MiB 脑包） | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4) |
-| **22.1 MiB 轻量插件脑包**（适合本地已有 Qwen4 基座） | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack) |
+| 发布形态 | 规格与脑包 SHA-256 | Hugging Face | ModelScope（魔搭） |
+|---|---|---|---|
+| **`Adhara3-EM-35B-A3B-Qwen4`**（完整自动挂载主仓） | 冻结 `Qwen4-35B-A3B-FP8` + `22.1 MiB` V3.5-ACL `B42` 脑包（`82798643…`） | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4) |
+| **`Adhara3-EM-35B-A3B-Qwen4-BrainPack`**（22.1 MiB 脑包） | 适合本地已有 `Qwen4-35B-A3B-FP8` 的轻量插件脑包 | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack) |
+| **`Adhara3-EM-4B-Qwen3.5`**（完整自动挂载主仓，~8 GiB BF16） | 阶段一 BF16 `Qwen3.5-4B`（297/297 视觉张量零改动）+ `33.86 MiB` V4.3 千槽混合检索脑包（`91673697…`） | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5) | [Hoilai/Adhara3-EM-4B-Qwen3.5](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5) |
+| **`Adhara3-EM-4B-Qwen3.5-BrainPack`**（33.86 MiB 脑包 + 阶段一 LoRA） | 轻量脑包 + 阶段一身份 LoRA 与确定性合并脚本 `merge4.py`（适配本地 `Qwen3.5-4B`） | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack) | [Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack) |
 
 ## 安装和运行
 
