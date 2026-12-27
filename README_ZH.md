@@ -10,7 +10,7 @@ Adhara-SRG 是用 PyTorch 从零训练的自回归语言模型。每个 Token �
 
 本仓库同时维护两条**职责严格隔离**的技术路线：
 
-- **原生路线 `Adhara-SRG`（`adhara_core/`，命名 `Adhara-<数字>`）**：从零训练的纯 PyTorch 无固定层自路由架构，严格保持零外部 LLM、分词器与数据库依赖；现已覆盖预训练、SFT（`--stage sft`）、情景写入元训练（`--stage meta`）、局部技能分叉与可选文本全双工（`--stage duplex`，并预留原生语音多码本接口）。
+- **原生路线 `Adhara-SRG`（`adhara_core/`，命名 `Adhara-<数字>`）**：从零训练的纯 PyTorch 无固定层自路由架构，严格保持零外部 LLM、分词器与数据库依赖；现已覆盖预训练（含面向 L40S 的 v4 预设 `srg_v4_0.5b` / `srg_v4_1.5b`，支持 Huginn/LOOM 前后三明治与输入重注入、MoR 逐 Token 早退、可选 Triton/`torch._grouped_mm` 与 FLA Gated DeltaNet 加速、以及 2/3/4 卡 24h 弹性无缝续训）、SFT（`--stage sft`）、情景写入元训练（`--stage meta`）、原生 EM 双门控无损情节记忆（`--stage episodic`）、局部技能分叉与可选文本全双工（`--stage duplex`，并预留原生语音多码本接口）。
 - **开源嫁接路线 `Adhara-EM`（`adhara_em/`，命名 `Adhara-EM-<模型参数>` / `Adhara3-EM-*`）**：在算力受限时，直接将 Adhara 的持续学习皮层（零初始化跨层共享 `SharedPagedMemoryBank`，支持双门写入/改口覆写及面向千槽容量的神经门控 IDF 词法混合重排；仅看用户输入的 `EMOnlineWriteHead`；零初始化专家残差局部分流 `ResidualBifurcationAdapter`）挂载到**冻结的开源 MoE 或稠密 CausalLM/VLM 基座**上。通过 `adhara_em/backbones/` 模块化插件注册表（`Qwen4MoeBackboneAdapter` + 通用 `BackboneAdapter`）自动适配不同模型家族；支持通过 `--config config/em_presets/*.json`（`35b_a3b_qwen4.json`、`4b_qwen3_1k_mem.json`、`4b_qwen35_1k_mem.json`）或内置 `--preset`（`35b_a3b`、`35b_a3b_q36`、`4b_qwen3`、`4b_qwen3_1k`、`tiny_test`）切换配置。
 
 | 对比项 | 原生 `Adhara-SRG` (`adhara_core/`) | 开源嫁接 `Adhara-EM` (`adhara_em/`) |
@@ -66,7 +66,9 @@ python scripts/train_srg.py --preset tiny --corpus corpus.txt --stage pretrain -
 python scripts/train_srg.py --stage meta --model-dir work/base --meta-file episodes.jsonl --meta-steps 80 --out-dir work/adapted
 ```
 
-- `--stage` 支持 `all | pretrain | sft | meta | duplex`。`--stage all` 默认先做语言建模，再做 8 步元训练；`--stage pretrain` 只预训练；`--stage sft`、`--stage meta` 与 `--stage duplex` 均从 `--model-dir` 读取原权重和分词器。
+- `--stage` 支持 `all | pretrain | sft | meta | duplex | episodic`。`--stage all` 默认先做语言建模，再做 8 步元训练；`--stage pretrain` 只预训练；`--stage sft`、`--stage meta`、`--stage duplex` 与 `--stage episodic` 均从 `--model-dir` 读取原权重和分词器。
+- `--stage episodic` 在冻结 SRG 隐状态上训练原生 EM 风格 `SRGEpisodicMemoryBank`（对称双塔 + null 拒召 + 双门 `write_beta`/`update_beta` 非对称覆写阈值 `0.80/0.97` + 神经门控 IDF 词法混合重排），零基座漂移（`--episodic-file`、`--episodic-epochs`、`--episodic-lr`）。
+- **SRG v4 L40S 预训练与 2/3/4 卡弹性续训**：新增 `srg_v4_0.5b`（`499.66M → 811.24M`，计算激活 `166.05M`）与 `srg_v4_1.5b`（`1560.60M → 2724.84M`，计算激活 `415.26M`）预设，集成 Huginn/LOOM 前后三明治与输入重注入（`--prelude-steps`、`--coda-steps`、`--input-injection`）、MoR 逐 Token 早退（`--mor-token-exit`）、零同步 CUDA 分发后端（`--kernel-backend auto|triton|grouped_mm|pytorch` + 可选 `fla` Triton Gated DeltaNet + `--sparse-seq-dispatch`）、跨卡数弹性续训（`--elastic-resume`，在保持全局批大小不变的前提下跨 2/3/4 卡无损恢复 AdamW 动量，并支持 WSD 平台期动态调整总步数）及 24h 抢占前安全存盘（`--max-wall-minutes 1380` + `SIGUSR1`/`SIGTERM`）。配套测速与启动脚本见 `scripts/profile_srg_l40s.py` 与 `scripts/launch_srg_elastic.sh`。
 - `--stage sft` 只监督助手回复（并可通过 `--think-loss-weight` / `--no-supervise-thinking` 控制 `<MEM>` 思考段权重），支持 `--lr-schedule cosine|wsd`、`--halt-loss-weight` 与多卡 `--parallelism ddp|fsdp_zero2|fsdp_zero3`（预训练同样支持 FSDP 与 `--resume-weights-only`）。
 - `--stage duplex` 为已有 SRG 挂载零初始化的 `DuplexBridge`（`duplex_enabled=True`），训练双流文本全双工与四类话权动作（`LISTEN` / `SPEAK` / `BACKCHANNEL` / `YIELD`）。`--duplex-file` 接受每行一条 JSONL（含 `user_text`、`assistant_text`，可选 `interrupt_text`、`interrupt_after_tokens`、`post_interrupt_text`、`backchannel_text`），支持 `--duplex-tick-ms`（默认 `80`）、`--duplex-freeze-backbone`、`--duplex-control-weight`、`--duplex-yield-weight`，以及为未来原生语音预留的 `--duplex-audio-codebooks` 与 `--duplex-audio-vocab-size`。
 - `--meta-file` 接受 JSONL，每行一条教学样本。省略时，脚本用训练问答或原文前后段构造重建任务。默认任务能训练写入链路，判断事实、假设和闲聊的能力仍需单独测量。

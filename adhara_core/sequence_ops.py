@@ -22,6 +22,7 @@ import torch.nn.functional as F
 
 from .config import SRGConfig
 from .device_utils import autocast_disabled
+from .kernels import try_fla_gated_delta_recurrence
 
 
 class RMSNorm(nn.Module):
@@ -568,6 +569,7 @@ class DeltaRecurrentOp(nn.Module):
         self.chunk_size = int(config.delta_chunk_size)
         self.conv_kernel = max(0, int(config.delta_conv_kernel))
         self.norm_eps = float(config.norm_eps)
+        self.kernel_backend = str(config.kernel_backend)
 
         self.qkv_proj = nn.Linear(self.d_model, 3 * self.inner_dim, bias=False)
         self.g_proj = nn.Linear(self.d_model, self.inner_dim, bias=False)
@@ -741,7 +743,25 @@ class DeltaRecurrentOp(nn.Module):
             else:
                 s0 = prev_state.to(device=x_norm.device, dtype=torch.float32)
 
-            if seq_len < self.chunk_size or seq_len == 1:
+            fla_res = (
+                try_fla_gated_delta_recurrence(
+                    q,
+                    k,
+                    v,
+                    log_alpha,
+                    beta,
+                    s0,
+                    eff_doc_ids,
+                    need_final_state=need_cache,
+                    zero_initial_state=(prev_state is None),
+                    backend=getattr(self, "kernel_backend", "auto"),
+                )
+                if seq_len >= 16
+                else None
+            )
+            if fla_res is not None:
+                o_f, s_end = fla_res
+            elif seq_len < self.chunk_size or seq_len == 1:
                 o_f, s_end = self._recurrent_step(q, k, v, log_alpha, beta, s0, eff_doc_ids, prev_doc_id)
             else:
                 o_f, s_end = self._chunkwise_forward(q, k, v, log_alpha, beta, s0, eff_doc_ids, prev_doc_id)
@@ -932,7 +952,25 @@ class SequenceOpPool(nn.Module):
             beta = torch.sigmoid(beta_logit).transpose(1, 2) * g_exp.transpose(1, 2)
 
             s0 = torch.zeros((bsz, tot_h, d_h, d_h), device=x_norm.device, dtype=torch.float32)
-            if seq_len < first.chunk_size or seq_len == 1:
+            fla_res = (
+                try_fla_gated_delta_recurrence(
+                    q,
+                    k,
+                    v,
+                    log_alpha,
+                    beta,
+                    s0,
+                    eff_doc_ids,
+                    need_final_state=need_cache,
+                    zero_initial_state=True,
+                    backend=self.config.kernel_backend,
+                )
+                if seq_len >= 16
+                else None
+            )
+            if fla_res is not None:
+                o_f, s_end = fla_res
+            elif seq_len < first.chunk_size or seq_len == 1:
                 o_f, s_end = _recurrent_delta_step(q, k, v, log_alpha, beta, s0, eff_doc_ids, None)
             else:
                 o_f, s_end = _chunkwise_delta_recurrence(
@@ -1043,12 +1081,21 @@ class SequenceOpPool(nn.Module):
         dx_total = torch.zeros_like(x)
         dr_total = torch.zeros((bsz, seq_len, self.d_routing), device=x.device, dtype=x.dtype)
 
-        # BF16 and FP16 SDPA can round differently when changing the query
-        # grouping. A one-ULP change can change discrete choices downstream.
+        # BF16 and FP16 SDPA can round differently when changing the query grouping;
+        # enable BF16/FP16 grouped attention when sparse_seq_dispatch is opted-in and non-deterministic.
         eff_window = bool(self.config.attention_window and z_all.size(1) > self.config.attention_window)
-        grouped = (self.config.fast_dispatch and self.n_attn > 1 and not has_prior_cache
-                   and (not x.is_cuda or self.top_k == self.n_total)
-                   and not self.config.attention_decay and not eff_window and x.dtype == z_cur.dtype == torch.float32)
+        allow_amp_group = bool(
+            self.config.sparse_seq_dispatch and not torch.are_deterministic_algorithms_enabled()
+        )
+        grouped = (
+            self.config.fast_dispatch
+            and self.n_attn > 1
+            and not has_prior_cache
+            and (not x.is_cuda or self.top_k == self.n_total or allow_amp_group)
+            and not self.config.attention_decay
+            and not eff_window
+            and (allow_amp_group or x.dtype == z_cur.dtype == torch.float32)
+        )
         if grouped:
             dx_total, dr_total = self._attention_group(
                 x_norm, z_all, pos_coords, kv_pos, doc_ids, kv_doc, dense_gates, ablate_transitions)
@@ -1059,22 +1106,40 @@ class SequenceOpPool(nn.Module):
         )
         for idx, op in enumerate(() if grouped else self.attn_ops):
             gate_c = dense_gates[:, :, idx]
-            if not self.config.fast_dispatch and not bool((gate_c > 0).any()):
+            if (not self.config.fast_dispatch or (self.config.sparse_seq_dispatch and self.top_k < self.n_total)) and not bool((gate_c > 0).any()):
                 continue
-            dx_c, dr_c = op(
-                x_norm,
-                z_all,
-                pos_coords,
-                kv_pos,
-                q_doc_ids=doc_ids,
-                kv_doc_ids=kv_doc,
-                ablate_transitions=ablate_transitions,
-                token_gate=gate_c,
-                has_doc_split=has_doc_boundary if not has_prior_cache else None,
-                kv_cos_sin=kv_cs,
-            )
-            dx_total = dx_total + dx_c.to(dx_total.dtype)
-            dr_total = dr_total + dr_c.to(dr_total.dtype)
+            # When top_k == n_total, every token hits this op: bypass sparse-query .item() sync.
+            if self.config.sparse_seq_dispatch and self.top_k == self.n_total:
+                dx_c, dr_c = op(
+                    x_norm,
+                    z_all,
+                    pos_coords,
+                    kv_pos,
+                    q_doc_ids=doc_ids,
+                    kv_doc_ids=kv_doc,
+                    ablate_transitions=ablate_transitions,
+                    token_gate=None,
+                    has_doc_split=has_doc_boundary if not has_prior_cache else None,
+                    kv_cos_sin=kv_cs,
+                )
+                g_w = gate_c.to(dx_c.dtype).unsqueeze(-1)
+                dx_total = dx_total + (g_w * dx_c).to(dx_total.dtype)
+                dr_total = dr_total + (g_w * dr_c).to(dr_total.dtype)
+            else:
+                dx_c, dr_c = op(
+                    x_norm,
+                    z_all,
+                    pos_coords,
+                    kv_pos,
+                    q_doc_ids=doc_ids,
+                    kv_doc_ids=kv_doc,
+                    ablate_transitions=ablate_transitions,
+                    token_gate=gate_c,
+                    has_doc_split=has_doc_boundary if not has_prior_cache else None,
+                    kv_cos_sin=kv_cs,
+                )
+                dx_total = dx_total + dx_c.to(dx_total.dtype)
+                dr_total = dr_total + dr_c.to(dr_total.dtype)
 
         if self.config.fast_dispatch and self.n_delta > 1 and not has_prior_cache:
             dx_d, dr_d, new_delta_caches = self._delta_group(

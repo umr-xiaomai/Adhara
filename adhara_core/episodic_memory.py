@@ -1,0 +1,470 @@
+"""Native EM-style dual-gate lossless episodic memory for Adhara-SRG.
+
+Brings the verified V3.5-ACL / V4.3 Adhara-EM episodic memory mechanism directly
+into native Adhara-SRG without polluting language-model pretraining:
+- Exact step-0 identity (zero interference when the bank is empty).
+- Dual write_beta / update_beta gates with asymmetric overwrite thresholds
+  (0.80 for corrections vs 0.97 for new facts) eliminating cross-entity clobbering.
+- Symmetric bi-encoder with learnable null-sink abstention.
+- Coarse-to-fine neural-gated IDF token/bigram hybrid reranking for 1K+ slots.
+- Lossless writable->locked consolidation and pure-weight portable serialization.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass
+from typing import Any, Sequence
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .config import SRGConfig
+from .sequence_ops import RMSNorm
+
+_EPISODIC_LOGIT_SCALE = 12.0
+
+
+class SRGEpisodicMemoryBank(nn.Module):
+    """Dual-gate verbatim-span episodic memory bank attached to native Adhara-SRG."""
+
+    def __init__(self, config: SRGConfig) -> None:
+        super().__init__()
+        self.d_model = int(config.d_model)
+        self.n_slots = int(config.episodic_slots)
+        self.n_writable = int(config.episodic_writable_slots)
+        self.key_dim = int(config.episodic_key_dim)
+        self.top_k = int(config.episodic_top_k)
+        self.candidate_top_k = max(self.top_k, int(config.episodic_candidate_top_k))
+        self.hybrid_lexical_weight = float(config.episodic_hybrid_lexical_weight)
+        self.min_weight = float(config.episodic_min_weight)
+        self.min_cosine = float(config.episodic_min_cosine)
+        self.overwrite_cos_new = float(config.episodic_overwrite_cos_new)
+        self.overwrite_cos_update = float(config.episodic_overwrite_cos_update)
+        self.write_threshold = float(config.episodic_write_threshold)
+        self.update_threshold = float(config.episodic_update_threshold)
+        self.max_span_tokens = int(config.episodic_max_span_tokens)
+
+        # Symmetric bi-encoder query & write heads over final hidden states
+        self.in_norm = RMSNorm(self.d_model, eps=config.norm_eps)
+        self.query_attn = nn.Linear(self.d_model, 1, bias=True)
+        nn.init.zeros_(self.query_attn.weight)
+        nn.init.zeros_(self.query_attn.bias)
+        self.q_proj = nn.Linear(self.d_model, self.key_dim, bias=False)
+        nn.init.normal_(self.q_proj.weight, std=0.02)
+
+        self.write_attn = nn.Linear(self.d_model, 1, bias=True)
+        nn.init.zeros_(self.write_attn.weight)
+        nn.init.zeros_(self.write_attn.bias)
+        self.k_proj = nn.Linear(self.d_model, self.key_dim, bias=False)
+        nn.init.normal_(self.k_proj.weight, std=0.02)
+
+        gate_hidden = max(64, self.d_model // 4)
+        self.gate_trunk = nn.Sequential(
+            nn.Linear(self.d_model * 2, gate_hidden, bias=True),
+            nn.SiLU(),
+        )
+        self.write_gate = nn.Linear(gate_hidden, 1, bias=True)
+        self.update_gate = nn.Linear(gate_hidden, 1, bias=True)
+        nn.init.constant_(self.write_gate.bias, -1.0)
+        nn.init.constant_(self.update_gate.bias, -1.5)
+
+        self.keys = nn.Parameter(F.normalize(torch.randn(self.n_slots, self.key_dim), dim=-1))
+        self.null_logit = nn.Parameter(torch.tensor(2.0, dtype=torch.float32))
+
+        writable = torch.zeros(self.n_slots, dtype=torch.bool)
+        writable[: self.n_writable] = True
+        active = writable.clone()
+        occupied = torch.zeros(self.n_slots, dtype=torch.bool)
+        betas = torch.ones(self.n_slots, dtype=torch.float32)
+        self.register_buffer("writable_mask", writable)
+        self.register_buffer("active_mask", active)
+        self.register_buffer("slot_occupied", occupied)
+        self.register_buffer("slot_betas", betas)
+
+        # Verbatim token-ID spans keyed by integer slot ID
+        self.slot_spans: dict[int, list[int]] = {}
+
+    def occupied_count(self) -> int:
+        return len(self.slot_spans)
+
+    def clear_writable(self) -> None:
+        with torch.no_grad():
+            self.slot_occupied[self.writable_mask] = False
+            self.slot_betas[self.writable_mask] = 1.0
+        for sid in list(self.slot_spans):
+            if sid < self.n_writable:
+                del self.slot_spans[sid]
+
+    def export_spans(self) -> dict[int, list[int]]:
+        return {int(k): [int(t) for t in v] for k, v in self.slot_spans.items()}
+
+    def load_spans(self, spans: dict[int, list[int]] | None) -> None:
+        self.slot_spans = {}
+        if not spans:
+            return
+        for k, v in spans.items():
+            sid = int(k)
+            if 0 <= sid < self.n_slots:
+                self.slot_spans[sid] = [int(t) for t in v[: self.max_span_tokens]]
+
+    def _pool(self, h_seq: torch.Tensor, attn_proj: nn.Linear, token_mask: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
+        h_n = self.in_norm(h_seq)
+        logits = attn_proj(h_n).squeeze(-1).float()
+        if token_mask is not None:
+            valid = token_mask.to(device=logits.device, dtype=torch.bool)
+            logits = logits.masked_fill(~valid, -1e9)
+            lengths = valid.long().sum(dim=1).clamp(min=1) - 1
+        else:
+            lengths = torch.full((h_n.shape[0],), h_n.shape[1] - 1, device=h_n.device, dtype=torch.long)
+        w = F.softmax(logits, dim=-1).unsqueeze(-1)
+        pooled = (w * h_n.float()).sum(dim=1).to(h_n.dtype)
+        end_idx = lengths.view(-1, 1, 1).expand(-1, 1, self.d_model)
+        h_end = torch.gather(h_n, dim=1, index=end_idx).squeeze(1)
+        return pooled, h_end
+
+    def encode_query(self, h_seq: torch.Tensor, token_mask: torch.Tensor | None = None) -> torch.Tensor:
+        pooled, _ = self._pool(h_seq, self.query_attn, token_mask)
+        return F.normalize(self.q_proj(pooled).float(), dim=-1, eps=1e-6)
+
+    def propose_write(self, h_seq: torch.Tensor, token_mask: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        pooled, h_end = self._pool(h_seq, self.write_attn, token_mask)
+        key = F.normalize(self.k_proj(pooled).float(), dim=-1, eps=1e-6)
+        feat = self.gate_trunk(torch.cat([pooled, h_end], dim=-1))
+        w_logit = self.write_gate(feat).squeeze(-1).float()
+        u_logit = self.update_gate(feat).squeeze(-1).float()
+        return {
+            "key": key,
+            "write_logit": w_logit,
+            "write_beta": torch.sigmoid(w_logit),
+            "update_logit": u_logit,
+            "update_beta": torch.sigmoid(u_logit),
+        }
+
+    @torch.no_grad()
+    def commit_turn(
+        self,
+        h_seq: torch.Tensor,
+        span_token_ids: Sequence[int],
+        *,
+        token_mask: torch.Tensor | None = None,
+        allow_write: bool = True,
+        commit: bool = True,
+        force_write_scale: float | None = None,
+    ) -> dict[str, Any]:
+        """Apply dual-gate write/overwrite routing to writable memory slots."""
+        if not allow_write or not span_token_ids:
+            return {"wrote": False, "slot_id": -1, "overwrote": False, "write_beta": 0.0, "update_beta": 0.0}
+
+        prop = self.propose_write(h_seq, token_mask=token_mask)
+        key = prop["key"][0].to(device=self.keys.device, dtype=torch.float32)
+        w_beta = float(prop["write_beta"][0].item())
+        u_beta = float(prop["update_beta"][0].item())
+        if force_write_scale is not None:
+            w_beta = min(1.0, max(0.0, w_beta * float(force_write_scale)))
+
+        if w_beta < self.write_threshold:
+            return {
+                "wrote": False,
+                "slot_id": -1,
+                "overwrote": False,
+                "write_beta": w_beta,
+                "update_beta": u_beta,
+            }
+
+        is_update = u_beta >= self.update_threshold
+        ov_thr = self.overwrite_cos_update if is_update else self.overwrite_cos_new
+
+        w_occ = self.writable_mask & self.slot_occupied
+        occ_ids = torch.nonzero(w_occ, as_tuple=False).squeeze(-1)
+        chosen_sid = -1
+        overwrote = False
+        best_cos = -1.0
+
+        if occ_ids.numel() > 0:
+            k_occ = F.normalize(self.keys.index_select(0, occ_ids).float(), dim=-1, eps=1e-6)
+            sims = torch.matmul(k_occ, key)
+            best_val, best_pos = torch.max(sims, dim=0)
+            best_cos = float(best_val.item())
+            if best_cos >= ov_thr:
+                chosen_sid = int(occ_ids[int(best_pos.item())].item())
+                overwrote = True
+
+        if chosen_sid < 0:
+            w_free = self.writable_mask & (~self.slot_occupied)
+            free_ids = torch.nonzero(w_free, as_tuple=False).squeeze(-1)
+            if free_ids.numel() > 0:
+                chosen_sid = int(free_ids[0].item())
+            elif occ_ids.numel() > 0:
+                # Full writable bank: min-cosine eviction
+                k_occ = F.normalize(self.keys.index_select(0, occ_ids).float(), dim=-1, eps=1e-6)
+                sims = torch.matmul(k_occ, key)
+                min_pos = int(torch.argmin(sims).item())
+                chosen_sid = int(occ_ids[min_pos].item())
+                overwrote = True
+            else:
+                return {"wrote": False, "slot_id": -1, "overwrote": False, "write_beta": w_beta, "update_beta": u_beta}
+
+        if commit:
+            self.keys.data[chosen_sid].copy_(key.to(self.keys.dtype))
+            self.slot_occupied[chosen_sid] = True
+            self.active_mask[chosen_sid] = True
+            self.slot_betas[chosen_sid] = max(1e-4, min(1.0, w_beta))
+            self.slot_spans[chosen_sid] = [int(t) for t in list(span_token_ids)[: self.max_span_tokens]]
+
+        return {
+            "wrote": True,
+            "committed": 1 if commit else 0,
+            "slot_id": chosen_sid,
+            "overwrote": overwrote,
+            "best_cos": best_cos,
+            "write_beta": w_beta,
+            "update_beta": u_beta,
+        }
+
+    @staticmethod
+    def _token_features(token_ids: Sequence[int]) -> set[tuple[int, ...]]:
+        feats: set[tuple[int, ...]] = {(int(t),) for t in token_ids}
+        for i in range(len(token_ids) - 1):
+            feats.add((int(token_ids[i]), int(token_ids[i + 1])))
+        return feats
+
+    def _lexical_overlap_scores(self, query_token_ids: Sequence[int], candidate_sids: Sequence[int]) -> dict[int, float]:
+        if not query_token_ids or not candidate_sids or not self.slot_spans:
+            return {}
+        q_feats = self._token_features(query_token_ids)
+        if not q_feats:
+            return {}
+        n_docs = len(self.slot_spans)
+        df: dict[tuple[int, ...], int] = {f: 0 for f in q_feats}
+        cand_feats: dict[int, set[tuple[int, ...]]] = {}
+        cand_set = set(candidate_sids)
+        for sid, span in self.slot_spans.items():
+            s_feats = self._token_features(span)
+            hit = q_feats & s_feats
+            for f in hit:
+                df[f] += 1
+            if sid in cand_set:
+                cand_feats[sid] = hit
+        idf = {f: math.log(1.0 + (n_docs - c + 0.5) / (c + 0.5)) for f, c in df.items()}
+        denom = sum(idf.values())
+        if denom <= 1e-8:
+            return {}
+        return {sid: sum(idf[f] for f in cand_feats.get(sid, ())) / denom for sid in candidate_sids}
+
+    @torch.no_grad()
+    def retrieve_from_vector(
+        self,
+        q_vec: torch.Tensor,
+        *,
+        query_token_ids: Sequence[int] | None = None,
+        top_k: int | None = None,
+        min_weight: float | None = None,
+        min_cosine: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Coarse-to-fine neural-gated IDF hybrid retrieval with null-sink abstention."""
+        valid_mask = self.active_mask & self.slot_occupied
+        if not self.slot_spans or not bool(valid_mask.any().item()):
+            return []
+
+        k_req = self.top_k if top_k is None else int(top_k)
+        w_thr = self.min_weight if min_weight is None else float(min_weight)
+        c_thr = self.min_cosine if min_cosine is None else float(min_cosine)
+        lex_alpha = self.hybrid_lexical_weight
+        k_cand = min(int(valid_mask.sum().item()), max(k_req, self.candidate_top_k))
+
+        q_flat = F.normalize(q_vec.reshape(1, self.key_dim).to(self.keys.device, dtype=torch.float32), dim=-1, eps=1e-6)
+        k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
+        raw_cos = (q_flat @ k_norm.T).masked_fill(~valid_mask, -1e9)
+        top_cos, top_idx = torch.topk(raw_cos, k=k_cand, dim=-1)
+
+        raw_cands = [
+            (int(sid), float(cos))
+            for sid, cos in zip(top_idx[0].tolist(), top_cos[0].tolist())
+            if int(sid) in self.slot_spans and float(cos) >= c_thr
+        ]
+        if not raw_cands:
+            return []
+
+        lex_map = (
+            self._lexical_overlap_scores(query_token_ids, [sid for sid, _ in raw_cands])
+            if (lex_alpha > 0.0 and query_token_ids)
+            else {}
+        )
+        scored = []
+        for sid, cos in raw_cands:
+            lex = float(lex_map.get(sid, 0.0))
+            eff_cos = cos + lex_alpha * lex
+            scored.append((eff_cos, cos, lex, sid))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        top_scored = scored[: max(1, k_req)]
+
+        null_val = float(self.null_logit.detach().float().item())
+        logits_list = []
+        for eff_cos, _cos, _lex, sid in top_scored:
+            beta_s = max(1e-4, min(1.0, float(self.slot_betas[sid].detach().float().item())))
+            logits_list.append(eff_cos * _EPISODIC_LOGIT_SCALE + math.log(beta_s))
+        weights = F.softmax(torch.tensor(logits_list + [null_val], dtype=torch.float32), dim=-1)[:-1].tolist()
+
+        results: list[dict[str, Any]] = []
+        for (eff_cos, cos, lex, sid), w in zip(top_scored, weights):
+            if w >= w_thr:
+                results.append(
+                    {
+                        "slot_id": sid,
+                        "weight": float(w),
+                        "cosine": float(cos),
+                        "lexical": float(lex),
+                        "hybrid_score": float(eff_cos),
+                        "token_ids": list(self.slot_spans[sid]),
+                    }
+                )
+        results.sort(key=lambda item: (float(item["weight"]), float(item["cosine"])), reverse=True)
+        return results[: max(1, k_req)]
+
+    @torch.no_grad()
+    def retrieve(
+        self,
+        h_seq: torch.Tensor,
+        *,
+        query_token_ids: Sequence[int] | None = None,
+        token_mask: torch.Tensor | None = None,
+        top_k: int | None = None,
+    ) -> list[dict[str, Any]]:
+        q_vec = self.encode_query(h_seq, token_mask=token_mask)
+        return self.retrieve_from_vector(q_vec, query_token_ids=query_token_ids, top_k=top_k)
+
+    @torch.no_grad()
+    def consolidate_to_locked(self) -> dict[str, int]:
+        """Losslessly migrate occupied writable slots into locked bank slots."""
+        src_ids = torch.nonzero(self.writable_mask & self.slot_occupied, as_tuple=False).squeeze(-1).tolist()
+        locked_free = torch.nonzero((~self.writable_mask) & (~self.slot_occupied), as_tuple=False).squeeze(-1).tolist()
+        migrated = 0
+        for src, dst in zip(src_ids, locked_free):
+            self.keys.data[dst].copy_(self.keys.data[src])
+            self.slot_occupied[dst] = True
+            self.active_mask[dst] = True
+            self.slot_betas[dst] = self.slot_betas[src]
+            if src in self.slot_spans:
+                self.slot_spans[dst] = list(self.slot_spans.pop(src))
+            self.slot_occupied[src] = False
+            self.slot_betas[src] = 1.0
+            migrated += 1
+        return {"migrated": migrated, "remaining_writable_occupied": len(src_ids) - migrated}
+
+
+@dataclass
+class EpisodicTrainSample:
+    teach_ids: list[int]
+    query_ids: list[int]
+    should_write: bool = True
+    is_update: bool = False
+
+
+def train_srg_episodic_router(
+    model: Any,
+    samples: Sequence[EpisodicTrainSample],
+    *,
+    epochs: int = 8,
+    batch_size: int = 16,
+    lr: float = 1e-3,
+    write_weight: float = 1.0,
+    update_weight: float = 0.6,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Train native SRGEpisodicMemoryBank on frozen SRG hidden states (zero backbone drift).
+
+    Extracts pure-base final hidden states once, then trains the symmetric bi-encoder
+    (InfoNCE + null sink) and dual write_beta / update_beta gates in seconds.
+    """
+    if model.episodic_memory is None:
+        raise ValueError("model does not have episodic_memory enabled")
+    if not samples:
+        raise ValueError("expected non-empty episodic training samples")
+
+    bank: SRGEpisodicMemoryBank = model.episodic_memory
+    device = model.tok_emb.weight.device
+    was_training = model.training
+    model.eval()
+
+    # Extract frozen SRG hidden states once per sample (strictly read-only on backbone).
+    cached: list[tuple[torch.Tensor, torch.Tensor, bool, bool]] = []
+    with torch.no_grad():
+        for s in samples:
+            t_in = torch.tensor([s.teach_ids], device=device, dtype=torch.long)
+            q_in = torch.tensor([s.query_ids], device=device, dtype=torch.long)
+            h_t = model(t_in, return_hidden=True, update_stats=False, use_cache=False)["hidden"].detach()
+            h_q = model(q_in, return_hidden=True, update_stats=False, use_cache=False)["hidden"].detach()
+            cached.append((h_t, h_q, bool(s.should_write), bool(s.is_update)))
+
+    # Freeze backbone, train only episodic_memory parameters
+    bank.train()
+    trainable = [p for n, p in bank.named_parameters() if n != "keys"]
+    opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
+    rng = random.Random(seed)
+    losses: list[float] = []
+
+    for _ in range(max(1, int(epochs))):
+        order = list(range(len(cached)))
+        rng.shuffle(order)
+        for start in range(0, len(order), max(1, int(batch_size))):
+            chunk = [cached[i] for i in order[start : start + max(1, int(batch_size))]]
+            opt.zero_grad(set_to_none=True)
+
+            k_list, q_list, w_logits, u_logits, w_tgt, u_tgt = [], [], [], [], [], []
+            for h_t, h_q, sw, iu in chunk:
+                prop = bank.propose_write(h_t)
+                k_list.append(prop["key"][0])
+                q_list.append(bank.encode_query(h_q)[0])
+                w_logits.append(prop["write_logit"][0])
+                u_logits.append(prop["update_logit"][0])
+                w_tgt.append(1.0 if sw else 0.0)
+                u_tgt.append(1.0 if (sw and iu) else 0.0)
+
+            keys_b = torch.stack(k_list, dim=0)
+            queries_b = torch.stack(q_list, dim=0)
+            w_log_b = torch.stack(w_logits, dim=0)
+            u_log_b = torch.stack(u_logits, dim=0)
+            w_tgt_b = torch.tensor(w_tgt, device=device, dtype=torch.float32)
+            u_tgt_b = torch.tensor(u_tgt, device=device, dtype=torch.float32)
+
+            loss_w = F.binary_cross_entropy_with_logits(w_log_b, w_tgt_b)
+            pos_mask = w_tgt_b > 0.5
+            loss = write_weight * loss_w
+
+            if bool(pos_mask.any().item()):
+                loss_u = F.binary_cross_entropy_with_logits(u_log_b[pos_mask], u_tgt_b[pos_mask])
+                loss = loss + update_weight * loss_u
+
+                k_pos = keys_b[pos_mask]
+                q_pos = queries_b[pos_mask]
+                sim = (q_pos @ k_pos.T) * _EPISODIC_LOGIT_SCALE
+                null_col = bank.null_logit.float().expand(sim.shape[0], 1)
+                logits_pos = torch.cat([sim, null_col], dim=-1)
+                targets_pos = torch.arange(sim.shape[0], device=device, dtype=torch.long)
+                loss = loss + F.cross_entropy(logits_pos, targets_pos)
+
+                neg_mask = ~pos_mask
+                if bool(neg_mask.any().item()):
+                    q_neg = queries_b[neg_mask]
+                    sim_neg = (q_neg @ k_pos.T) * _EPISODIC_LOGIT_SCALE
+                    null_neg = bank.null_logit.float().expand(sim_neg.shape[0], 1)
+                    logits_neg = torch.cat([sim_neg, null_neg], dim=-1)
+                    targets_neg = torch.full((sim_neg.shape[0],), k_pos.shape[0], device=device, dtype=torch.long)
+                    loss = loss + F.cross_entropy(logits_neg, targets_neg)
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            opt.step()
+            losses.append(float(loss.detach().item()))
+
+    model.online_write_trained = True
+    model.train(was_training)
+    return {
+        "epochs": epochs,
+        "num_samples": len(samples),
+        "initial_loss": losses[0] if losses else 0.0,
+        "final_loss": losses[-1] if losses else 0.0,
+    }

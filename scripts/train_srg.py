@@ -22,6 +22,8 @@ from adhara_core.audit import anatomy_report
 from adhara_core.config import BOS_ID, EOS_ID, SRGConfig
 from adhara_core.corpus import iter_corpus_samples
 from adhara_core.duplex import DuplexSample, DuplexTrainConfig, train_duplex
+from adhara_core.episodic_memory import EpisodicTrainSample, train_srg_episodic_router
+from adhara_core.kernels import KERNEL_BACKENDS
 from adhara_core.model import AdharaSRG
 from adhara_core.streaming import TokenShards
 from adhara_core.device_utils import configure_accelerator, distributed_backend, resolve_device
@@ -87,10 +89,15 @@ def _episodes(args: argparse.Namespace, tok: ByteBPETokenizer, length: int) -> l
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train Adhara-SRG from scratch with SSE page expansion")
-    parser.add_argument("--preset", type=str, default="verify_0.1b", help="tiny | small | verify_0.1b | scale_10b")
-    parser.add_argument("--shards", type=Path, nargs="+", help="Ordered packed int32 files")
+    parser.add_argument("--preset", type=str, default="verify_0.1b",
+                        help="tiny | small | verify_0.1b | srg_v4_0.5b | srg_v4_1.5b | assistant_1.5b_128k | scale_10b")
+    parser.add_argument("--shards", type=Path, nargs="+", help="Ordered packed int32/uint16 files")
     parser.add_argument("--tokenizer", type=Path)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--elastic-resume", action="store_true",
+                        help="Allow resuming across different GPU counts (e.g. 2<->3<->4) with identical global batch size")
+    parser.add_argument("--max-wall-minutes", type=float, default=0.0,
+                        help="Gracefully save training state and exit cleanly before Slurm wall-clock preemption (e.g. 1380 for 23h)")
     parser.add_argument("--deterministic", action="store_true", help="Require deterministic PyTorch kernels")
     parser.add_argument("--training-state", type=Path)
     parser.add_argument("--save-every", type=int, default=0)
@@ -98,6 +105,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--attention-window", type=int, default=0)
     parser.add_argument("--summary-block", type=int, default=0)
     parser.add_argument("--fast-dispatch", action="store_true")
+    parser.add_argument("--kernel-backend", choices=KERNEL_BACKENDS, default=None,
+                        help="Grouped-unit / DeltaNet backend override (auto | pytorch | triton | grouped_mm)")
+    parser.add_argument("--sparse-seq-dispatch", action="store_true")
+    parser.add_argument("--prelude-steps", type=int, default=None)
+    parser.add_argument("--coda-steps", type=int, default=None)
+    parser.add_argument("--input-injection", action="store_true")
+    parser.add_argument("--mor-token-exit", action="store_true")
+    parser.add_argument("--episodic-memory", action="store_true")
+    parser.add_argument("--episodic-file", type=Path, help="JSONL episodes for --stage episodic (teach, query, should_write, is_update)")
+    parser.add_argument("--episodic-epochs", type=int, default=8)
+    parser.add_argument("--episodic-lr", type=float, default=1e-3)
     parser.add_argument("--balance-key-budget", action="store_true",
                         help="Reduce nominal unit seats to account for each added page of keys")
     parser.add_argument("--sequential-residual", action="store_true")
@@ -111,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--checkpoint-segment", type=int)
     parser.add_argument("--diverse", action="store_true", help="Increase penalties for repeating a unit")
     parser.add_argument("--corpus", type=str, nargs="+", help="Corpus files or directories")
-    parser.add_argument("--stage", choices=("all", "pretrain", "sft", "meta", "duplex"), default="all")
+    parser.add_argument("--stage", choices=("all", "pretrain", "sft", "meta", "duplex", "episodic"), default="all")
     parser.add_argument("--model-dir", type=Path, help="Pretrained input checkpoint for --stage sft, meta, or duplex")
     parser.add_argument("--duplex-file", type=Path, help="JSONL full-duplex episodes (user_text, assistant_text, optional interrupt/backchannel)")
     parser.add_argument("--duplex-tick-ms", type=int, default=80)
@@ -166,24 +184,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.vary_context:
         args.align_writer = True
     world = int(os.environ.get("WORLD_SIZE", "1"))
-    if world > 1 and args.stage in ("meta", "duplex"):
-        parser.error("run the separate meta/duplex stage in a single process")
+    if world > 1 and args.stage in ("meta", "duplex", "episodic"):
+        parser.error("run the separate meta/duplex/episodic stage in a single process")
     if args.shards and args.stage == "sft" and (args.tokenizer or args.corpus):
         parser.error("--stage sft inherits tokenizer from --model-dir and cannot mix --shards with --corpus")
-    if args.shards and args.stage != "sft" and (not args.tokenizer or args.corpus or args.stage in ("meta", "duplex")):
+    if args.shards and args.stage != "sft" and (not args.tokenizer or args.corpus or args.stage in ("meta", "duplex", "episodic")):
         parser.error("use --shards with --tokenizer for pretraining")
     if args.shards and args.stage == "all" and not args.meta_file:
         parser.error("use --stage pretrain or supply explicit --meta-file with packed shards")
-    if args.stage in ("meta", "sft", "duplex") and (args.resume or args.training_state or args.save_every):
+    if args.stage in ("meta", "sft", "duplex", "episodic") and (args.resume or args.training_state or args.save_every):
         parser.error("training state is for pretraining only")
     if args.stop_after is not None and (not args.training_state or args.stage != "pretrain"):
         parser.error("use --training-state and --stage pretrain for a planned interruption")
-    if args.stage in ("meta", "sft", "duplex"):
+    if args.stage in ("meta", "sft", "duplex", "episodic"):
         if args.span_top_k or args.contextual_routing or args.span_interaction or args.gated_context or args.write_context_gate or args.competitive_read:
-            parser.error("meta, sft, and duplex training inherit routing and writer architecture from --model-dir")
+            parser.error("meta, sft, duplex, and episodic training inherit routing and writer architecture from --model-dir")
     if args.stage == "meta":
         if not args.model_dir or not (args.corpus or args.meta_file):
             parser.error("--stage meta requires --model-dir and either --meta-file or --corpus")
+    elif args.stage == "episodic":
+        if not args.model_dir or not args.episodic_file:
+            parser.error("--stage episodic requires --model-dir and --episodic-file")
     elif args.stage == "duplex":
         if not args.model_dir or not args.duplex_file:
             parser.error("--stage duplex requires --model-dir and --duplex-file")
@@ -210,6 +231,41 @@ def main(argv: list[str] | None = None) -> int:
     if args.stage == "meta":
         model, tokenizer = AdharaSRG.load_checkpoint(args.model_dir)
         cfg = model.config
+    elif args.stage == "episodic":
+        device = resolve_device(args.device)
+        model, tokenizer = AdharaSRG.load_checkpoint(args.model_dir, device=device)
+        cfg = model.config
+        if model.episodic_memory is None:
+            cfg.episodic_memory_enabled = True
+            from adhara_core.episodic_memory import SRGEpisodicMemoryBank
+            model.episodic_memory = SRGEpisodicMemoryBank(cfg).to(device)
+        ep_samples: list[EpisodicTrainSample] = []
+        with args.episodic_file.open(encoding="utf-8") as src:
+            for line in src:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                t_ids = [BOS_ID, *tokenizer.encode(str(row["teach"]), allow_special=False)[: cfg.episodic_max_span_tokens]]
+                q_ids = tokenizer.encode_chat_turn(str(row["query"]), ai_text=None)
+                ep_samples.append(
+                    EpisodicTrainSample(
+                        teach_ids=t_ids,
+                        query_ids=q_ids,
+                        should_write=bool(row.get("should_write", True)),
+                        is_update=bool(row.get("is_update", row.get("category") == "correction")),
+                    )
+                )
+        start = time.monotonic()
+        ep_rep = train_srg_episodic_router(
+            model,
+            ep_samples,
+            epochs=args.episodic_epochs,
+            batch_size=args.batch_size,
+            lr=args.episodic_lr,
+            seed=args.seed,
+        )
+        ep_rep["seconds"] = round(time.monotonic() - start, 3)
+        summary["episodic"] = ep_rep
     elif args.stage == "duplex":
         model, tokenizer = AdharaSRG.load_checkpoint(args.model_dir)
         model.enable_duplex(
@@ -333,17 +389,31 @@ def main(argv: list[str] | None = None) -> int:
             options.update(revisit_decay=1., revisit_damping=1024.)
         for name, value in (("n_steps", args.routing_steps), ("top_k_units", args.top_k_units),
                             ("unit_rank", args.unit_rank), ("span_search_bands", args.span_search_bands),
-                            ("checkpoint_steps_per_segment", args.checkpoint_segment)):
+                            ("checkpoint_steps_per_segment", args.checkpoint_segment),
+                            ("prelude_steps", args.prelude_steps), ("coda_steps", args.coda_steps),
+                            ("kernel_backend", args.kernel_backend)):
             if value is not None:
-                if value < 1:
+                if isinstance(value, int) and name not in ("prelude_steps", "coda_steps") and value < 1:
                     parser.error(f"{name} must be positive")
                 options[name] = value
+        if args.fast_dispatch:
+            options["fast_dispatch"] = True
+        if args.sparse_seq_dispatch:
+            options["sparse_seq_dispatch"] = True
+        if args.input_injection:
+            options["input_injection"] = True
+        if args.mor_token_exit:
+            options["mor_token_exit"] = True
+        if args.episodic_memory:
+            options["episodic_memory_enabled"] = True
+        if args.attention_window:
+            options["attention_window"] = args.attention_window
+        if args.summary_block:
+            options["summary_block"] = args.summary_block
         cfg = SRGConfig.from_preset(
             args.preset, contextual_routing=args.contextual_routing, span_top_k=args.span_top_k,
             span_interaction=args.span_interaction, write_context_gate=args.write_context_gate,
             gated_context=args.gated_context or bool(args.span_top_k), competitive_read=args.competitive_read,
-            attention_window=args.attention_window,
-            summary_block=args.summary_block, fast_dispatch=args.fast_dispatch,
             balance_key_budget=args.balance_key_budget,
             sequential_residual=args.sequential_residual, attention_decay=args.attention_decay,
             residual_shift=args.residual_shift, span_content_dim=args.span_content_dim, **options,
@@ -375,6 +445,8 @@ def main(argv: list[str] | None = None) -> int:
             decay_steps=args.decay_steps,
             parallelism=args.parallelism,
             resume_weights_only=args.resume_weights_only,
+            elastic_resume=args.elastic_resume,
+            max_wall_minutes=args.max_wall_minutes,
             halt_loss_weight=args.halt_loss_weight,
         )
         device = resolve_device(args.device)
@@ -402,7 +474,8 @@ def main(argv: list[str] | None = None) -> int:
         summary.update(seconds=elapsed, world_size=world, losses=report.loss_history,
                        steps_run=report.steps_run, tokens_this_run=tokens, tokens_per_second=tokens/elapsed)
         summary.update(final_loss=report.final_loss, initial_params=report.initial_params,
-                       expansion_events=report.expansion_events)
+                       expansion_events=report.expansion_events,
+                       stopped_early=report.stopped_early, stop_reason=report.stop_reason)
         del stream
 
     if args.stage in ("all", "meta"):

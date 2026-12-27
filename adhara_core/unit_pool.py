@@ -27,6 +27,7 @@ import torch.nn.functional as F
 
 from .config import SRGConfig
 from .bifurcation import BifurcationChildren, reference_dispatch
+from .kernels import can_use_fast_grouped_unit_kernel, grouped_linear_pages
 
 
 class SpanRows(nn.Module):
@@ -341,6 +342,7 @@ class PagedUnitPool(nn.Module):
         self.pages = nn.ModuleList(pages)
         self.bifurcation_children = BifurcationChildren(config, pages[0].k_in)
         self._span_index = {}
+        self._meta_cache: tuple[Any, ...] | None = None
 
     def split_bifurcation(self, source_member_id, direction, threshold):
         """Return the negative ID of a new local member. Root IDs are nonnegative."""
@@ -577,13 +579,33 @@ class PagedUnitPool(nn.Module):
                 page.span.keys[page.writable_mask] = 0
                 page.span.values[page.writable_mask] = 0
 
-    def _collect_routing_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _collect_routing_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int, bool]]:
         all_keys = torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0)
         all_bias = torch.cat([p.balance_bias.float() for p in self.pages], dim=0)
+        # Cache static mask tensors and active/pair counts separately from balance_bias so
+        # per-step balance updates never force a GPU->CPU .tolist() synchronization.
+        bufs = [
+            t
+            for p in self.pages
+            for t in (p.active_mask, p.paired_global_id, p.writable_mask)
+        ]
+        stamp = tuple((t.device, t.data_ptr(), t._version) for t in bufs if not t.is_inference())
+        if len(stamp) == len(bufs) and self._meta_cache is not None and self._meta_cache[0] == stamp:
+            all_active, all_pairs, all_writable, counts_meta = self._meta_cache[1]
+            return all_keys, all_bias, all_active, all_pairs, all_writable, counts_meta
+
         all_active = torch.cat([p.active_mask for p in self.pages], dim=0)
         all_pairs = torch.cat([p.paired_global_id for p in self.pages], dim=0)
         all_writable = torch.cat([p.writable_mask for p in self.pages], dim=0)
-        return all_keys, all_bias, all_active, all_pairs, all_writable
+        total_slots = all_keys.shape[0]
+        has_pair = (all_pairs >= 0) & (all_pairs < total_slots)
+        n_writable_act, n_locked_act, paired = torch.stack(
+            ((all_active & all_writable).sum(), (all_active & (~all_writable)).sum(), has_pair.any())
+        ).tolist()
+        counts_meta = (int(n_writable_act), int(n_locked_act), bool(paired))
+        if len(stamp) == len(bufs):
+            self._meta_cache = (stamp, (all_active, all_pairs, all_writable, counts_meta))
+        return all_keys, all_bias, all_active, all_pairs, all_writable, counts_meta
 
     def _resolve_exclusion_pairs(
         self,
@@ -628,6 +650,43 @@ class PagedUnitPool(nn.Module):
                 start = end
         return pieces[0] if len(pieces) == 1 else tuple(torch.cat(part) for part in zip(*pieces))
 
+    def _zero_sync_kernel_dispatch(self, x, ids, gates, ablate):
+        """Zero-CPU-sync grouped unit execution via Triton Grouped GEMM or native torch._grouped_mm."""
+        n, k = ids.shape
+        flat = ids.flatten()
+        order = flat.argsort()
+        counts = flat.new_zeros(self.total_slots).scatter_add_(0, flat, torch.ones_like(flat))
+        offs = counts.cumsum(0).to(torch.int32)
+        tokens = order // k
+
+        acc_dtype = torch.float32 if (x.is_cuda and x.dtype in (torch.bfloat16, torch.float16)) else x.dtype
+        matmul_dtype = x.dtype
+        if x.is_cuda and torch.is_autocast_enabled():
+            matmul_dtype = torch.get_autocast_dtype("cuda")
+
+        x_sorted = x.to(matmul_dtype).index_select(0, tokens)
+        g_sorted = gates.flatten().to(matmul_dtype).index_select(0, order).unsqueeze(-1)
+
+        backend = self.config.kernel_backend
+        u_pages = tuple(p.U for p in self.pages)
+        g_pages = tuple(p.G for p in self.pages)
+        v_pages = tuple(p.V for p in self.pages)
+
+        a1 = grouped_linear_pages(x_sorted, offs, u_pages, backend=backend)
+        a2 = grouped_linear_pages(x_sorted, offs, g_pages, backend=backend)
+        h = F.normalize(F.silu(a2) * a1, dim=-1, eps=1e-6) * g_sorted
+
+        values = grouped_linear_pages(h, offs, v_pages, backend=backend)
+        dx = torch.zeros((n, self.d_model), device=x.device, dtype=acc_dtype)
+        dx.index_add_(0, tokens, values.to(acc_dtype))
+
+        dr = torch.zeros((n, self.d_routing), device=x.device, dtype=acc_dtype)
+        if not ablate:
+            e_pages = tuple(p.E for p in self.pages)
+            change = grouped_linear_pages(h, offs, e_pages, backend=backend)
+            dr.index_add_(0, tokens, change.to(acc_dtype))
+        return dx.to(x.dtype), dr.to(x.dtype)
+
     def _grouped_dispatch(self, x, ids, gates, ablate):
         """One global sort and memory-bounded per-page grouped BMM dispatch.
 
@@ -635,10 +694,20 @@ class PagedUnitPool(nn.Module):
         multi-page pools (e.g., 14-32 pages at 1.5B+) keep temporary VRAM O(1 page)
         while preserving zero-copy full-page BMM whenever a page is densely populated.
         """
-        n, k = ids.shape
-        flat = ids.flatten()
         bank = self.bifurcation_children
         has_children = len(bank) > 0
+        if not has_children and can_use_fast_grouped_unit_kernel(
+            x,
+            self.pages,
+            backend=self.config.kernel_backend,
+            d_model=self.d_model,
+            d_routing=self.d_routing,
+            unit_rank=self.unit_rank,
+        ):
+            return self._zero_sync_kernel_dispatch(x, ids, gates, ablate)
+
+        n, k = ids.shape
+        flat = ids.flatten()
         if has_children:
             flat = torch.where(flat < 0, self.total_slots - 1 - flat, flat)
         order = flat.argsort()
@@ -797,13 +866,14 @@ class PagedUnitPool(nn.Module):
         fixed_members: torch.Tensor | None = None,
         member_trace: list | None = None,
         key_cache: list[torch.Tensor] | None = None,
+        active_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Execute one routing step across the unified paged unit pool."""
         bsz, seq_len, _ = x_norm.shape
         device = x_norm.device
         dtype = x_norm.dtype
 
-        all_keys, all_bias, all_active, all_pairs, all_writable = self._collect_routing_tensors()
+        all_keys, all_bias, all_active, all_pairs, all_writable, counts_meta = self._collect_routing_tensors()
         if key_cache is not None and not key_cache:
             key_cache.append(all_keys.detach())
         total_slots = all_keys.shape[0]
@@ -826,14 +896,13 @@ class PagedUnitPool(nn.Module):
         eff_damping = unit_damping.float()
         if fixed_top_idx is not None:
             top_idx = fixed_top_idx
-            n_active = self.active_unit_count() if update_stats else total_slots
+            n_active = counts_meta[0] + counts_meta[1] if update_stats else total_slots
         else:
             grad_on = torch.is_grad_enabled()
             with torch.no_grad():
                 active_writable_mask = all_active & all_writable
                 active_locked_mask = all_active & (~all_writable)
-                n_writable_act, n_locked_act, paired = torch.stack(
-                    (active_writable_mask.sum(), active_locked_mask.sum(), has_pair.any())).tolist()
+                n_writable_act, n_locked_act, paired = counts_meta
                 if paired:
                     pair_idx = all_pairs.clamp(0, total_slots - 1)
                     cos_pairs = (all_keys * all_keys.index_select(0, pair_idx)).sum(dim=-1)
@@ -914,7 +983,26 @@ class PagedUnitPool(nn.Module):
                 self._update_balance_and_variance_axes(routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active)
             return dx.view(bsz, seq_len, -1), dr.view(bsz, seq_len, -1), next_damping, top_idx, norm_gates
         if self.config.fast_dispatch and slot_overrides is None:
-            dx, dr = self._grouped_dispatch(x_flat, members.reshape_as(top_idx_flat), gates_flat, ablate_transitions)
+            if active_token_mask is not None:
+                act_idx = torch.nonzero(active_token_mask.reshape(-1), as_tuple=False).squeeze(-1)
+                if act_idx.numel() == 0:
+                    dx = torch.zeros((n_tok, self.d_model), device=device, dtype=dtype)
+                    dr = torch.zeros((n_tok, self.d_routing), device=device, dtype=dtype)
+                elif act_idx.numel() < n_tok:
+                    dx_act, dr_act = self._grouped_dispatch(
+                        x_flat.index_select(0, act_idx),
+                        members.reshape_as(top_idx_flat).index_select(0, act_idx),
+                        gates_flat.index_select(0, act_idx),
+                        ablate_transitions,
+                    )
+                    dx = torch.zeros((n_tok, self.d_model), device=device, dtype=dtype)
+                    dr = torch.zeros((n_tok, self.d_routing), device=device, dtype=dtype)
+                    dx.index_copy_(0, act_idx, dx_act)
+                    dr.index_copy_(0, act_idx, dr_act)
+                else:
+                    dx, dr = self._grouped_dispatch(x_flat, members.reshape_as(top_idx_flat), gates_flat, ablate_transitions)
+            else:
+                dx, dr = self._grouped_dispatch(x_flat, members.reshape_as(top_idx_flat), gates_flat, ablate_transitions)
             if update_stats:
                 self._update_balance_and_variance_axes(routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active)
             return (dx.view(bsz, seq_len, -1), dr.view(bsz, seq_len, -1), next_damping, top_idx, norm_gates)

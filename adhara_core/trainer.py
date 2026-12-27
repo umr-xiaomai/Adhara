@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import random
+import signal
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -71,6 +73,8 @@ class ExpansionTrainConfig:
     decay_steps: int = 0
     parallelism: str = "ddp"
     resume_weights_only: bool = False
+    elastic_resume: bool = False
+    max_wall_minutes: float = 0.0
     halt_loss_weight: float = 0.0
 
 
@@ -135,6 +139,8 @@ class ExpansionTrainReport:
     expansion_events: list[dict[str, Any]] = field(default_factory=list)
     initial_params: dict[str, int | str] = field(default_factory=dict)
     final_params: dict[str, int | str] = field(default_factory=dict)
+    stopped_early: bool = False
+    stop_reason: str = ""
 
 
 def _cosine_lr(step: int, total_steps: int, max_lr: float, min_lr: float, warmup: int) -> float:
@@ -407,128 +413,185 @@ def train_with_expansion(
     end = train_cfg.stop_after or train_cfg.steps
     if end < start:
         raise ValueError("stop_after precedes restored step")
-    for step in range(start + 1, end + 1):
-        lr = _scheduled_lr(
-            step - 1,
-            train_cfg.steps,
-            train_cfg.lr,
-            train_cfg.min_lr,
-            train_cfg.warmup_steps,
-            train_cfg.lr_schedule,
-            train_cfg.decay_steps,
-        )
-        for group in optimizer.param_groups:
-            group["lr"] = lr
+    if train_cfg.max_wall_minutes < 0.0 or not math.isfinite(train_cfg.max_wall_minutes):
+        raise ValueError("max_wall_minutes must be finite and nonnegative")
 
-        optimizer.zero_grad(set_to_none=True)
-        step_loss = 0.0
-        steps_ov: int | None = None
-        if train_cfg.randomized_steps:
-            lo_s = max(2, train_cfg.min_train_steps or (model.config.n_steps - 2))
-            hi_s = min(model.config.max_steps, train_cfg.max_train_steps or (model.config.n_steps + 2))
-            if hi_s >= lo_s:
-                steps_ov = random.Random(train_cfg.seed + step).randint(lo_s, hi_s)
-        for micro in range(train_cfg.grad_accum):
-            x, y = batch(train_cfg.batch_size)
-            # Synchronize accumulated gradients once. Routing statistics must
-            # already agree on the next microbatch, so reduce those separately.
-            defer = world > 1 and micro + 1 < train_cfg.grad_accum
-            with network.no_sync() if defer else nullcontext():
-                with autocast_context(device, amp_dtype):
-                    out = network(
-                        x,
-                        targets=y,
-                        steps_override=steps_ov,
-                        update_stats=True,
-                        use_cache=False,
-                        halt_loss_weight=train_cfg.halt_loss_weight,
-                    )
-                    loss = out["loss"] / train_cfg.grad_accum
-                scaler.scale(loss).backward()
-            model._flush_pending_ckpt_stats()
-            sync_routing(model)
-            step_loss += loss.detach().double()
+    # Install graceful preemption handlers (Slurm SIGUSR1 / SIGTERM) and wall-clock guard.
+    signal_stop = [False]
+    prev_handlers: dict[int, Any] = {}
+    for sig_name in ("SIGUSR1", "SIGTERM"):
+        sig_num = getattr(signal, sig_name, None)
+        if sig_num is None:
+            continue
+        try:
+            prev_handlers[sig_num] = signal.getsignal(sig_num)
 
-        scaler.unscale_(optimizer)
-        if device.type == "npu":
-            trainable = [p for p in (network if is_fsdp(network) else model).parameters() if p.requires_grad]
-            clear_spurious_npu_overflow(device, trainable)
-        clip_grad_norm(network, model, train_cfg.grad_clip)
-        scaler.step(optimizer)
-        scaler.update()
+            def _on_stop(_signum, _frame, _flag=signal_stop):
+                _flag[0] = True
 
-        if world > 1:
-            torch.distributed.all_reduce(step_loss)
-        step_loss = float(step_loss / world)
-        if not math.isfinite(step_loss):
-            raise FloatingPointError(f"nonfinite loss at step {step}")
-        loss_history.append(step_loss)
-        if rank == 0 and train_cfg.log_every and step % train_cfg.log_every == 0:
-            print(f"step={step} lr={lr:.8f} loss={step_loss:.6f}", flush=True)
+            signal.signal(sig_num, _on_stop)
+        except (ValueError, OSError):
+            pass
 
-        if step in exp_set and model.unit_pool.num_pages < model.config.max_pages:
-            was_fsdp = is_fsdp(network)
-            if was_fsdp:
-                unwrap_fsdp_model(network, model, device)
-                del optimizer
-            del network
-            model.eval()
-            with torch.no_grad():
-                pre_loss = float(model(probe_x, targets=probe_y, update_stats=False)["ce_loss"].item())
-                pre_rep = model.parameter_report()
-
-                grow_info = model.unit_pool.grow_page(n_split=train_cfg.expansion_split_count)
-
-                frozen_page_idx: int | None = None
-                if (
-                    train_cfg.freeze_oldest_after_pages is not None
-                    and model.unit_pool.num_pages >= int(train_cfg.freeze_oldest_after_pages)
-                ):
-                    for idx, page in enumerate(model.unit_pool.pages[:-1]):
-                        if not page.is_int8_frozen and not bool(page.writable_mask.any().item()):
-                            page.freeze_page_int8()
-                            frozen_page_idx = idx
-                            break
-
-                sync_routing(model, complete=True)
-                post_loss = float(model(probe_x, targets=probe_y, update_stats=False)["ce_loss"].item())
-                post_rep = model.parameter_report()
-
-            model.train()
-            network = wrap(model, device, parallelism=train_cfg.parallelism)
-            if was_fsdp:
-                optimizer = make_adamw_optimizer(
-                    _build_param_groups(network, train_cfg.weight_decay),
-                    device=device,
-                    lr=lr,
-                )
-            else:
-                optimizer = sync_optimizer_after_expansion(
-                    optimizer,
-                    model,
-                    device=device,
-                    lr=lr,
-                    weight_decay=train_cfg.weight_decay,
-                )
-            expansion_events.append(
-                {
-                    "step": step,
-                    "split_count": grow_info["split_count"],
-                    "pre_loss": pre_loss,
-                    "post_loss": post_loss,
-                    "loss_delta": abs(post_loss - pre_loss),
-                    "total_params_before": pre_rep["total_params"],
-                    "total_params_after": post_rep["total_params"],
-                    "active_unique_before": pre_rep["active_unique_params"],
-                    "active_unique_after": post_rep["active_unique_params"],
-                    "int8_frozen_page_idx": frozen_page_idx,
-                }
+    run_start = time.monotonic()
+    last_step = start
+    stopped_early = False
+    stop_reason = ""
+    try:
+        for step in range(start + 1, end + 1):
+            lr = _scheduled_lr(
+                step - 1,
+                train_cfg.steps,
+                train_cfg.lr,
+                train_cfg.min_lr,
+                train_cfg.warmup_steps,
+                train_cfg.lr_schedule,
+                train_cfg.decay_steps,
             )
+            for group in optimizer.param_groups:
+                group["lr"] = lr
 
-        if train_cfg.checkpoint_path and (step == end or (
-                train_cfg.checkpoint_every and step % train_cfg.checkpoint_every == 0)):
-            save_training(train_cfg, model, optimizer, scaler, rng, token_stream, step,
-                          loss_history, expansion_events, (probe_x, probe_y), network=network)
+            optimizer.zero_grad(set_to_none=True)
+            step_loss = 0.0
+            steps_ov: int | None = None
+            if train_cfg.randomized_steps:
+                lo_s = max(2, train_cfg.min_train_steps or (model.config.n_steps - 2))
+                hi_s = min(model.config.max_steps, train_cfg.max_train_steps or (model.config.n_steps + 2))
+                if hi_s >= lo_s:
+                    steps_ov = random.Random(train_cfg.seed + step).randint(lo_s, hi_s)
+            for micro in range(train_cfg.grad_accum):
+                x, y = batch(train_cfg.batch_size)
+                # Synchronize accumulated gradients once. Routing statistics must
+                # already agree on the next microbatch, so reduce those separately.
+                defer = world > 1 and micro + 1 < train_cfg.grad_accum
+                with network.no_sync() if defer else nullcontext():
+                    with autocast_context(device, amp_dtype):
+                        out = network(
+                            x,
+                            targets=y,
+                            steps_override=steps_ov,
+                            update_stats=True,
+                            use_cache=False,
+                            halt_loss_weight=train_cfg.halt_loss_weight,
+                        )
+                        loss = out["loss"] / train_cfg.grad_accum
+                    scaler.scale(loss).backward()
+                model._flush_pending_ckpt_stats()
+                sync_routing(model)
+                step_loss += loss.detach().double()
+
+            scaler.unscale_(optimizer)
+            if device.type == "npu":
+                trainable = [p for p in (network if is_fsdp(network) else model).parameters() if p.requires_grad]
+                clear_spurious_npu_overflow(device, trainable)
+            clip_grad_norm(network, model, train_cfg.grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
+
+            if world > 1:
+                torch.distributed.all_reduce(step_loss)
+            step_loss = float(step_loss / world)
+            if not math.isfinite(step_loss):
+                raise FloatingPointError(f"nonfinite loss at step {step}")
+            loss_history.append(step_loss)
+            last_step = step
+            if rank == 0 and train_cfg.log_every and step % train_cfg.log_every == 0:
+                print(f"step={step} lr={lr:.8f} loss={step_loss:.6f}", flush=True)
+
+            if step in exp_set and model.unit_pool.num_pages < model.config.max_pages:
+                was_fsdp = is_fsdp(network)
+                if was_fsdp:
+                    unwrap_fsdp_model(network, model, device)
+                    del optimizer
+                del network
+                model.eval()
+                with torch.no_grad():
+                    pre_loss = float(model(probe_x, targets=probe_y, update_stats=False)["ce_loss"].item())
+                    pre_rep = model.parameter_report()
+
+                    grow_info = model.unit_pool.grow_page(n_split=train_cfg.expansion_split_count)
+
+                    frozen_page_idx: int | None = None
+                    if (
+                        train_cfg.freeze_oldest_after_pages is not None
+                        and model.unit_pool.num_pages >= int(train_cfg.freeze_oldest_after_pages)
+                    ):
+                        for idx, page in enumerate(model.unit_pool.pages[:-1]):
+                            if not page.is_int8_frozen and not bool(page.writable_mask.any().item()):
+                                page.freeze_page_int8()
+                                frozen_page_idx = idx
+                                break
+
+                    sync_routing(model, complete=True)
+                    post_loss = float(model(probe_x, targets=probe_y, update_stats=False)["ce_loss"].item())
+                    post_rep = model.parameter_report()
+
+                model.train()
+                network = wrap(model, device, parallelism=train_cfg.parallelism)
+                if was_fsdp:
+                    optimizer = make_adamw_optimizer(
+                        _build_param_groups(network, train_cfg.weight_decay),
+                        device=device,
+                        lr=lr,
+                    )
+                else:
+                    optimizer = sync_optimizer_after_expansion(
+                        optimizer,
+                        model,
+                        device=device,
+                        lr=lr,
+                        weight_decay=train_cfg.weight_decay,
+                    )
+                expansion_events.append(
+                    {
+                        "step": step,
+                        "split_count": grow_info["split_count"],
+                        "pre_loss": pre_loss,
+                        "post_loss": post_loss,
+                        "loss_delta": abs(post_loss - pre_loss),
+                        "total_params_before": pre_rep["total_params"],
+                        "total_params_after": post_rep["total_params"],
+                        "active_unique_before": pre_rep["active_unique_params"],
+                        "active_unique_after": post_rep["active_unique_params"],
+                        "int8_frozen_page_idx": frozen_page_idx,
+                    }
+                )
+
+            should_stop_now = False
+            local_reason = ""
+            if rank == 0:
+                if signal_stop[0]:
+                    should_stop_now = True
+                    local_reason = "signal"
+                elif train_cfg.max_wall_minutes > 0.0 and (time.monotonic() - run_start) >= train_cfg.max_wall_minutes * 60.0:
+                    should_stop_now = True
+                    local_reason = "wall_clock"
+            if world > 1:
+                stop_flag = torch.tensor([1 if should_stop_now else 0], dtype=torch.int32, device=device)
+                torch.distributed.broadcast(stop_flag, src=0)
+                should_stop_now = bool(int(stop_flag.item()) != 0)
+                if should_stop_now and not local_reason:
+                    local_reason = "rank0_stop"
+
+            if train_cfg.checkpoint_path and (
+                step == end
+                or should_stop_now
+                or (train_cfg.checkpoint_every and step % train_cfg.checkpoint_every == 0)
+            ):
+                save_training(train_cfg, model, optimizer, scaler, rng, token_stream, step,
+                              loss_history, expansion_events, (probe_x, probe_y), network=network)
+            if should_stop_now and step < end:
+                stopped_early = True
+                stop_reason = local_reason
+                if rank == 0:
+                    print(f"graceful_stop step={step} reason={stop_reason}", flush=True)
+                break
+    finally:
+        for sig_num, old_handler in prev_handlers.items():
+            try:
+                signal.signal(sig_num, old_handler)
+            except (ValueError, OSError):
+                pass
 
     if is_fsdp(network):
         unwrap_fsdp_model(network, model, device)
@@ -537,11 +600,13 @@ def train_with_expansion(
 
     return ExpansionTrainReport(
         final_loss=loss_history[-1] if loss_history else 0.0,
-        steps_run=end - start,
+        steps_run=last_step - start,
         loss_history=loss_history,
         expansion_events=expansion_events,
         initial_params=initial_params,
         final_params=model.parameter_report(),
+        stopped_early=stopped_early,
+        stop_reason=stop_reason,
     )
 
 

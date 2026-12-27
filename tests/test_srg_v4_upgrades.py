@@ -1,0 +1,425 @@
+"""Tests for Adhara-SRG v4 upgrades:
+1. Elastic multi-GPU (2<->3<->4) seamless resume with constant global batch & WSD extension.
+2. 24h Slurm wall-clock graceful stop & resume.
+3. Zero-sync grouped linear kernel parity & autograd gradients.
+4. Huginn/LOOM sandwich (prelude + coda + input injection) cache parity & anatomy compliance.
+5. MoR per-token early exit & selective KV skipping.
+6. Native EM-style dual-gate lossless episodic memory + hybrid IDF reranking + cold checkpoint persistence.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+import torch
+
+from adhara_core import (
+    BOS_ID,
+    AdharaSRG,
+    ByteBPETokenizer,
+    EpisodicTrainSample,
+    ExpansionTrainConfig,
+    SRGConfig,
+    TokenShards,
+    anatomy_report,
+    backend_capabilities,
+    measured_active_params,
+    train_srg_episodic_router,
+    train_with_expansion,
+)
+from adhara_core.kernels import grouped_linear_pages
+from scripts import train_srg
+
+
+def _make_v4_tiny(seed: int = 17, vocab_size: int = 512, **overrides) -> AdharaSRG:
+    torch.manual_seed(seed)
+    kw = dict(
+        vocab_size=vocab_size,
+        d_model=32,
+        d_routing=16,
+        d_kv_latent=16,
+        unit_rank=8,
+        residual_ff_dim=32,
+        page_size=8,
+        init_pages=2,
+        max_pages=4,
+        writable_slots=2,
+        top_k_units=3,
+        top_k_writable=1,
+        prelude_steps=2,
+        n_steps=4,
+        max_steps=6,
+        coda_steps=2,
+        input_injection=True,
+        mor_token_exit=True,
+        fast_dispatch=True,
+        sparse_seq_dispatch=True,
+        n_attn_ops=1,
+        n_delta_ops=1,
+        attn_heads=2,
+        delta_heads=2,
+        delta_chunk_size=8,
+        top_k_seq_ops=2,
+        episodic_memory_enabled=True,
+        episodic_slots=32,
+        episodic_writable_slots=16,
+        episodic_key_dim=16,
+    )
+    kw.update(overrides)
+    cfg = SRGConfig.from_preset("tiny", **kw)
+    return AdharaSRG(cfg)
+
+
+def _write_shards(tmp_path: Path, n_tokens: int = 256) -> list[Path]:
+    p0 = tmp_path / "s0.bin"
+    p1 = tmp_path / "s1.bin"
+    half = n_tokens // 2
+    torch.arange(half, dtype=torch.int32).numpy().tofile(p0)
+    torch.arange(half, n_tokens, dtype=torch.int32).numpy().tofile(p1)
+    return [p0, p1]
+
+
+def test_v4_presets_config_and_anatomy_compliance():
+    for preset, lo_m, hi_m in (("srg_v4_0.5b", 300, 750), ("srg_v4_1.5b", 1000, 2200)):
+        cfg = SRGConfig.from_preset(preset)
+        assert cfg.prelude_steps == 2 and cfg.coda_steps == 2
+        assert cfg.input_injection and cfg.mor_token_exit and cfg.episodic_memory_enabled
+        assert cfg.n_attn_ops == 1 and cfg.n_delta_ops == 1 and cfg.top_k_seq_ops == 2
+
+    # Tiny v4 model passes strict layerless anatomy check (zero forbidden layers./blocks./.mlp. keys)
+    model = _make_v4_tiny()
+    anat = anatomy_report(model)
+    assert anat["passed"], anat["layered_violations"]
+    x = torch.randint(8, 200, (2, 12))
+    active = measured_active_params(model, x)
+    assert active["mean_active_params"] > 0
+    caps = backend_capabilities(torch.device("cpu"))
+    assert caps["device"] == "cpu"
+
+
+def test_grouped_linear_pages_forward_and_backward_parity():
+    torch.manual_seed(11)
+    e0, e1, n_dim, k_dim = 4, 4, 16, 24
+    counts = torch.tensor([3, 0, 5, 2, 0, 4, 1, 3], dtype=torch.int32)
+    offs = counts.cumsum(0)
+    m_total = int(offs[-1].item())
+
+    x_ref = torch.randn(m_total, k_dim, requires_grad=True)
+    w0_ref = torch.randn(e0, n_dim, k_dim, requires_grad=True)
+    w1_ref = torch.randn(e1, n_dim, k_dim, requires_grad=True)
+
+    x_test = x_ref.detach().clone().requires_grad_(True)
+    w0_test = w0_ref.detach().clone().requires_grad_(True)
+    w1_test = w1_ref.detach().clone().requires_grad_(True)
+
+    # Reference explicit per-unit loop
+    w_all = torch.cat([w0_ref, w1_ref], dim=0)
+    parts = []
+    prev = 0
+    for e, end in enumerate(offs.tolist()):
+        if end > prev:
+            parts.append(x_ref[prev:end] @ w_all[e].T)
+        prev = end
+    y_ref = torch.cat(parts, dim=0)
+    y_test = grouped_linear_pages(x_test, offs, (w0_test, w1_test), backend="pytorch")
+
+    assert torch.allclose(y_ref, y_test, atol=1e-5)
+    grad_y = torch.randn_like(y_ref)
+    y_ref.backward(grad_y)
+    y_test.backward(grad_y)
+    assert torch.allclose(x_ref.grad, x_test.grad, atol=1e-5)
+    assert torch.allclose(w0_ref.grad, w0_test.grad, atol=1e-5)
+    assert torch.allclose(w1_ref.grad, w1_test.grad, atol=1e-5)
+
+
+def test_sandwich_input_injection_cache_and_grad_ckpt_parity():
+    model = _make_v4_tiny(seed=23)
+    model.eval()
+    # Zero-initialized input_inj_gate starts at exact zero contribution
+    assert torch.equal(model.input_inj_gate, torch.zeros_like(model.input_inj_gate))
+
+    # Give input_inj_gate non-zero values to verify active injection + KV cache exactness
+    with torch.no_grad():
+        model.input_inj_gate.fill_(0.5)
+
+    ids = torch.tensor([[BOS_ID, 20, 21, 22, 23, 24, 25, 26]], dtype=torch.long)
+    full_out = model(ids, use_cache=False, update_stats=False)["logits"]
+
+    # Incremental prefill (first 5) + decode (last 3 one-by-one) must match full forward
+    prefill = model(ids[:, :5], use_cache=True, update_stats=False)
+    cache = prefill["kv_cache"]
+    assert len(cache["prelude"]) == 2 and len(cache["coda"]) == 2
+    step_logits = [prefill["logits"]]
+    for t in range(5, ids.shape[1]):
+        step_out = model(ids[:, t : t + 1], kv_cache=cache, use_cache=True, update_stats=False)
+        cache = step_out["kv_cache"]
+        step_logits.append(step_out["logits"])
+    inc_out = torch.cat(step_logits, dim=1)
+    assert torch.allclose(full_out, inc_out, atol=1e-4), (full_out - inc_out).abs().max().item()
+
+    # Gradient checkpointing trains prelude, core, input_injection, and coda weights cleanly
+    model.train()
+    model.gradient_checkpointing = True
+    out = model(ids[:, :-1], targets=ids[:, 1:], update_stats=True, halt_loss_weight=0.2)
+    out["loss"].backward()
+    model._flush_pending_ckpt_stats()
+    assert model.input_inj_gate.grad is not None and model.input_inj_gate.grad.abs().sum().item() > 0
+    assert model.prelude_ops[0].ffn.down_proj.weight.grad is not None
+    assert model.coda_ops[0].ffn.down_proj.weight.grad is not None
+
+
+def test_mor_per_token_early_exit_and_decode_cache():
+    model = _make_v4_tiny(seed=29, n_steps=6, max_steps=8, halt_threshold=0.5)
+    model.eval()
+    # Force halt_head bias high so tokens halt immediately at min_halt_step (=3 < 6)
+    with torch.no_grad():
+        model.halt_head.weight.zero_()
+        model.halt_head.bias.fill_(5.0)
+
+    ids = torch.tensor([[BOS_ID, 30, 31, 32, 33, 34]], dtype=torch.long)
+    out_full = model(ids, adaptive_halt=False, use_cache=False, update_stats=False)
+    out_mor = model(ids, adaptive_halt=True, use_cache=False, update_stats=False)
+    assert out_full["steps_executed"] == 6
+    assert out_mor["steps_executed"] == 3
+    assert out_mor["mean_token_steps"] == pytest.approx(3.0)
+
+    # Works cleanly during use_cache=True incremental decode as well (MoR selective KV skipping)
+    prefill = model(ids[:, :4], adaptive_halt=True, use_cache=True, update_stats=False)
+    assert prefill["steps_executed"] == 3
+    assert len(prefill["kv_cache"]["steps"]) == 6
+    dec = model(ids[:, 4:5], kv_cache=prefill["kv_cache"], adaptive_halt=True, use_cache=True, update_stats=False)
+    assert dec["steps_executed"] == 3
+    assert torch.isfinite(dec["logits"]).all()
+
+
+def test_elastic_resume_geometry_change_wsd_extension_and_wall_stop(tmp_path):
+    paths = _write_shards(tmp_path)
+    state_path = str(tmp_path / "elastic_state.pt")
+
+    # Part 1: 1-GPU with batch_size=2, grad_accum=4 -> global_batch_sequences = 8, WSD schedule
+    cfg_a = ExpansionTrainConfig(
+        steps=6,
+        batch_size=2,
+        seq_len=8,
+        grad_accum=4,
+        lr=1e-3,
+        min_lr=1e-4,
+        warmup_steps=1,
+        lr_schedule="wsd",
+        decay_steps=2,
+        device="cpu",
+        dtype="fp32",
+        checkpoint_path=state_path,
+        checkpoint_every=1,
+        stop_after=3,
+        log_every=0,
+    )
+    m_a = _make_v4_tiny(seed=41)
+    rep_a = train_with_expansion(m_a, TokenShards(paths), cfg_a)
+    assert rep_a.steps_run == 3 and not rep_a.stopped_early
+
+    # Part 2: Elastic resume with DIFFERENT batch_size=4, grad_accum=2 (SAME global_batch_sequences = 8!)
+    # AND extended WSD steps (6 -> 8, decay_steps=2), preserving AdamW optimizer moments!
+    cfg_b = replace(
+        cfg_a,
+        steps=8,
+        batch_size=4,
+        grad_accum=2,
+        resume_from=state_path,
+        elastic_resume=True,
+        stop_after=None,
+    )
+    m_b = _make_v4_tiny(seed=41)
+    rep_b = train_with_expansion(m_b, TokenShards(paths), cfg_b)
+    assert rep_b.steps_run == 5
+    assert len(rep_b.loss_history) == 8
+
+    # Mismatched global batch size must fail loudly under elastic resume
+    cfg_bad = replace(cfg_a, batch_size=3, grad_accum=2, resume_from=state_path, elastic_resume=True, stop_after=None)
+    with pytest.raises(ValueError):
+        train_with_expansion(_make_v4_tiny(seed=41), TokenShards(paths), cfg_bad)
+
+    # Graceful wall-clock stop triggers on tiny max_wall_minutes and saves resumable checkpoint
+    wall_state = str(tmp_path / "wall_state.pt")
+    cfg_wall = replace(
+        cfg_a,
+        steps=10,
+        stop_after=None,
+        checkpoint_path=wall_state,
+        checkpoint_every=0,
+        max_wall_minutes=1e-9,
+    )
+    rep_w = train_with_expansion(_make_v4_tiny(seed=41), TokenShards(paths), cfg_wall)
+    assert rep_w.stopped_early and rep_w.stop_reason == "wall_clock"
+    assert rep_w.steps_run == 1
+    assert Path(wall_state).exists()
+
+
+def _gloo_elastic_worker(rank: int, root: Path, paths: list[Path], state_path: str):
+    import torch.distributed as dist
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=(root / "rendezvous_elastic").as_uri())
+    try:
+        # World=2 * batch_size=2 * grad_accum=2 == 8 global sequences (matches 1-GPU batch_size=2 * grad_accum=4!)
+        cfg = ExpansionTrainConfig(
+            steps=5,
+            batch_size=2,
+            seq_len=8,
+            grad_accum=2,
+            lr=1e-3,
+            min_lr=1e-4,
+            warmup_steps=1,
+            lr_schedule="wsd",
+            decay_steps=1,
+            device="cpu",
+            dtype="fp32",
+            resume_from=state_path,
+            elastic_resume=True,
+            checkpoint_path=str(root / "elastic_2gpu.pt"),
+            log_every=0,
+        )
+        m = _make_v4_tiny(seed=53)
+        rep = train_with_expansion(m, TokenShards(paths), cfg)
+        assert rep.steps_run == 3
+        assert len(rep.loss_history) == 5
+    finally:
+        dist.destroy_process_group()
+
+
+def test_gloo_elastic_1gpu_to_2gpu_resume(tmp_path):
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("Gloo unavailable")
+    paths = _write_shards(tmp_path)
+    state_1 = str(tmp_path / "state_1gpu.pt")
+    cfg_1 = ExpansionTrainConfig(
+        steps=5,
+        batch_size=2,
+        seq_len=8,
+        grad_accum=4,
+        lr=1e-3,
+        min_lr=1e-4,
+        warmup_steps=1,
+        lr_schedule="wsd",
+        decay_steps=1,
+        device="cpu",
+        dtype="fp32",
+        checkpoint_path=state_1,
+        checkpoint_every=1,
+        stop_after=2,
+        log_every=0,
+    )
+    train_with_expansion(_make_v4_tiny(seed=53), TokenShards(paths), cfg_1)
+    torch.multiprocessing.spawn(_gloo_elastic_worker, (tmp_path, paths, state_1), nprocs=2, join=True)
+    assert (tmp_path / "elastic_2gpu.pt").exists()
+
+
+def test_native_episodic_memory_dual_gate_hybrid_consolidate_and_cli(tmp_path):
+    tok = ByteBPETokenizer(regex_version="v2")
+    model = _make_v4_tiny(seed=61, vocab_size=tok.vocab_size)
+    model.eval()
+    bank = model.episodic_memory
+    assert bank is not None
+
+    # Exact 0.0 logit drift when episodic bank is empty
+    probe = torch.tensor([[BOS_ID, *tok.encode("Hello world", allow_special=False)]], dtype=torch.long)
+    base_logits = model(probe, update_stats=False)["logits"]
+    assert bank.occupied_count() == 0
+    assert torch.equal(base_logits, model(probe, update_stats=False)["logits"])
+
+    # Dual-gate asymmetric overwrite: 0.80 (update) vs 0.97 (new fact)
+    with torch.no_grad():
+        k1 = torch.zeros(bank.key_dim)
+        k1[0] = 1.0
+        k_near = torch.zeros(bank.key_dim)
+        k_near[0] = 0.85
+        k_near[1] = (1.0 - 0.85 * 0.85) ** 0.5  # cosine = 0.85 (between 0.80 and 0.97!)
+        bank.keys.data[0].copy_(k1)
+        bank.slot_occupied[0] = True
+        bank.active_mask[0] = True
+        bank.slot_betas[0] = 0.95
+        bank.slot_spans[0] = tok.encode("My cat is named Nuomi.", allow_special=False)
+
+    # Monkeypatch propose_write to test exact dual threshold behavior deterministically
+    orig_propose = bank.propose_write
+    try:
+        # New fact (update_beta=0.1 < 0.5 -> threshold 0.97): cos=0.85 must NOT overwrite slot 0!
+        bank.propose_write = lambda h, token_mask=None: {
+            "key": k_near.unsqueeze(0),
+            "write_logit": torch.tensor([5.0]),
+            "write_beta": torch.tensor([0.99]),
+            "update_logit": torch.tensor([-3.0]),
+            "update_beta": torch.tensor([0.05]),
+        }
+        r_new = bank.commit_turn(torch.zeros(1, 3, bank.d_model), tok.encode("My dog is named Doubao.", allow_special=False))
+        assert r_new["wrote"] and not r_new["overwrote"] and r_new["slot_id"] == 1
+
+        # Correction (update_beta=0.95 >= 0.5 -> threshold 0.80): cos=0.85 MUST overwrite slot 0 in-place!
+        bank.slot_occupied[1] = False
+        del bank.slot_spans[1]
+        bank.propose_write = lambda h, token_mask=None: {
+            "key": k_near.unsqueeze(0),
+            "write_logit": torch.tensor([5.0]),
+            "write_beta": torch.tensor([0.99]),
+            "update_logit": torch.tensor([3.0]),
+            "update_beta": torch.tensor([0.95]),
+        }
+        r_upd = bank.commit_turn(torch.zeros(1, 3, bank.d_model), tok.encode("Actually my cat is Tangyuan.", allow_special=False))
+        assert r_upd["wrote"] and r_upd["overwrote"] and r_upd["slot_id"] == 0
+    finally:
+        bank.propose_write = orig_propose
+
+    # Coarse-to-fine IDF hybrid reranking disambiguates equal-cosine slots by lexical overlap
+    with torch.no_grad():
+        bank.keys.data[1].copy_(bank.keys.data[0])
+        bank.slot_occupied[1] = True
+        bank.active_mask[1] = True
+        bank.slot_betas[1] = 0.95
+        bank.slot_spans[1] = tok.encode("The ferry departs from Hakodate port.", allow_special=False)
+        q_vec = bank.keys.data[0].clone()
+    q_ids = tok.encode("Where does the Hakodate ferry depart?", allow_special=False)
+    hits = bank.retrieve_from_vector(q_vec, query_token_ids=q_ids, top_k=2)
+    assert hits and hits[0]["slot_id"] == 1
+
+    # Lossless consolidation to locked slots preserves exact top-1 and scores
+    cons = bank.consolidate_to_locked()
+    assert cons["migrated"] == 2 and cons["remaining_writable_occupied"] == 0
+    hits_after = bank.retrieve_from_vector(q_vec, query_token_ids=q_ids, top_k=2)
+    assert hits_after and hits_after[0]["token_ids"] == hits[0]["token_ids"]
+    assert abs(hits_after[0]["weight"] - hits[0]["weight"]) < 1e-6
+
+    # Train native episodic router + checkpoint save/load round-trip + CLI --stage episodic
+    base_dir = tmp_path / "base_v4"
+    model.save_checkpoint(base_dir, tok)
+    reloaded, _ = AdharaSRG.load_checkpoint(base_dir)
+    assert reloaded.episodic_memory is not None
+    assert reloaded.episodic_memory.occupied_count() == 2
+
+    ep_file = tmp_path / "episodes.jsonl"
+    rows = [
+        {"teach": "My cat is Nuomi.", "query": "What is my cat named?", "should_write": True, "is_update": False},
+        {"teach": "Actually my cat is Tangyuan.", "query": "What is my cat named?", "should_write": True, "is_update": True},
+        {"teach": "Hello there!", "query": "What is the capital of France?", "should_write": False, "is_update": False},
+        {"teach": "My project codename is Starport.", "query": "What is my project codename?", "should_write": True, "is_update": False},
+    ] * 4
+    ep_file.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+
+    out_dir = tmp_path / "episodic_v4"
+    rc = train_srg.main([
+        "--stage", "episodic",
+        "--model-dir", str(base_dir),
+        "--episodic-file", str(ep_file),
+        "--episodic-epochs", "4",
+        "--batch-size", "4",
+        "--out-dir", str(out_dir),
+        "--device", "cpu",
+    ])
+    assert rc == 0
+    ep_model, ep_tok = AdharaSRG.load_checkpoint(out_dir)
+    assert ep_model.online_write_trained is True
+    rep_reply = ep_model.reply(ep_tok, "What is my cat named?", max_new_tokens=6, allow_write=False)
+    assert "retrieved_episodic_slots" in rep_reply

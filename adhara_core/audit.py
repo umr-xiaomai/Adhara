@@ -77,7 +77,15 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
         shared.append(model.aligned)
     if model.contextual is not None:
         shared.append(model.contextual)
+    if model.prelude_ops is not None:
+        shared.append(model.prelude_ops)
+    if model.coda_ops is not None:
+        shared.append(model.coda_ops)
+    if model.input_inj_proj is not None:
+        shared.append(model.input_inj_proj)
     base = sum(p.numel() for module in shared for p in module.parameters()) + seq.op_keys.numel()
+    if model.input_inj_gate is not None:
+        base += model.input_inj_gate.numel()
     base += (model.tok_emb.weight.numel() if model.lm_head is None
              else model.d_model + model.lm_head.weight.numel())
     cfg = model.config

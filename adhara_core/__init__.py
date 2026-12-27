@@ -34,10 +34,12 @@ from .duplex import (
     build_duplex_timeline,
     train_duplex,
 )
+from .episodic_memory import EpisodicTrainSample, SRGEpisodicMemoryBank, train_srg_episodic_router
+from .kernels import KERNEL_BACKENDS, backend_capabilities
 from .updater import OfflineUpdater, UpdateReport
 from .skill_location import SkillData, SkillOptions, SkillPlan
 from .skill_training import SkillReport
-from .model import AdharaSRG, OnlineSlotWriteHead
+from .model import AdharaSRG, FixedStageOp, OnlineSlotWriteHead
 from .sequence_ops import DeltaRecurrentOp, LatentAttnOp, SequenceOpPool
 from .tokenizer import ByteBPETokenizer
 from .streaming import TokenShards
@@ -85,12 +87,16 @@ __all__ = [
     "DuplexTrainConfig",
     "DuplexTrainReport",
     "EpisodicMetaSample",
+    "EpisodicTrainSample",
     "ExpansionTrainConfig",
     "ExpansionTrainReport",
+    "FixedStageOp",
+    "KERNEL_BACKENDS",
     "LatentAttnOp",
     "OfflineUpdater",
     "SFTTrainConfig",
     "SFTTrainReport",
+    "SRGEpisodicMemoryBank",
     "SentenceChunkedTextSink",
     "SkillData",
     "SkillOptions",
@@ -105,6 +111,7 @@ __all__ = [
     "TokenShards",
     "UpdateReport",
     "anatomy_report",
+    "backend_capabilities",
     "build_duplex_timeline",
     "cold_subprocess_eval",
     "mask_assistant_targets",
@@ -113,6 +120,7 @@ __all__ = [
     "train_duplex",
     "train_episodic_correction_meta",
     "train_sft",
+    "train_srg_episodic_router",
     "train_with_expansion",
     "transition_ablation_report",
 ]

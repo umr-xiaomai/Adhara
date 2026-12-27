@@ -162,7 +162,17 @@ def rebuild_after_bifurcation(model, optimizer, splits):
 
 
 def _settings(config):
-    skip = {"resume_from", "resume_weights_only", "checkpoint_path", "checkpoint_every", "stop_after", "log_every", "device"}
+    skip = {
+        "resume_from",
+        "resume_weights_only",
+        "elastic_resume",
+        "checkpoint_path",
+        "checkpoint_every",
+        "stop_after",
+        "max_wall_minutes",
+        "log_every",
+        "device",
+    }
     settings = {k: v for k, v in asdict(config).items() if k not in skip}
     settings["deterministic"] = torch.are_deterministic_algorithms_enabled()
     return settings
@@ -206,6 +216,8 @@ def save_training(config, model, optimizer, scaler, rng, stream, step, losses, e
         path = Path(config.checkpoint_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = dict(format="srg_training_v1", config=model.config.to_dict(), settings=_settings(config),
+                       world_size=world,
+                       global_batch_sequences=world * int(config.batch_size) * int(config.grad_accum),
                        num_pages=model.unit_pool.num_pages, state_dict=state_dict,
                        num_children=len(model.unit_pool.bifurcation_children),
                        optimizer_names=opt_names,
@@ -253,16 +265,63 @@ def load_training(config, model, stream):
             stream.load_state_dict(state["ranks"][0]["cursor"])
         return None
     state = torch.load(src, map_location="cpu", weights_only=True)
-    if (state.get("format") != "srg_training_v1" or state["settings"] != _settings(config)
-            or SRGConfig.from_dict(state["config"]).to_dict() != model.config.to_dict() or len(state["ranks"]) != world):
-        raise ValueError("incompatible training schedule, model or world size")
-    local = state["ranks"][rank]
+    if state.get("format") != "srg_training_v1":
+        raise ValueError("incompatible training state format")
+    if SRGConfig.from_dict(state["config"]).to_dict() != model.config.to_dict():
+        raise ValueError("incompatible model config for training resume")
+
+    elastic = bool(getattr(config, "elastic_resume", False))
+    cur_settings = _settings(config)
+    saved_settings = state["settings"]
+
+    if not elastic:
+        if saved_settings != cur_settings or len(state["ranks"]) != world:
+            raise ValueError("incompatible training schedule, model or world size")
+        local = state["ranks"][rank]
+        if isinstance(stream, TokenShards):
+            stream.load_state_dict(local["cursor"])
+        elif local["cursor"] != _cursor(stream):
+            raise ValueError("training data changed")
+        OfflineUpdater._restore_full_snapshot(model, state)
+        model.online_write_trained = state["writer"]
+        return state
+
+    # Elastic multi-GPU resume (e.g. 2 <-> 3 <-> 4 GPUs across 24h Slurm jobs):
+    # preserve full AdamW moments and exact global batch geometry without fixing world_size.
+    saved_world = int(state.get("world_size", len(state["ranks"])))
+    saved_global = int(
+        state.get(
+            "global_batch_sequences",
+            saved_world * int(saved_settings["batch_size"]) * int(saved_settings["grad_accum"]),
+        )
+    )
+    cur_global = world * int(config.batch_size) * int(config.grad_accum)
+    if cur_global != saved_global:
+        raise ValueError(
+            f"elastic resume requires identical global batch sequences: "
+            f"saved={saved_global}, current={cur_global} "
+            f"(world={world} * batch_size={config.batch_size} * grad_accum={config.grad_accum})"
+        )
+    elastic_ignore = {"batch_size", "grad_accum", "parallelism", "deterministic"}
+    if saved_settings.get("lr_schedule") == "wsd" and cur_settings.get("lr_schedule") == "wsd":
+        # WSD allows extending or triggering decay when resuming from the stable plateau.
+        elastic_ignore.update({"steps", "decay_steps"})
+    for key in set(saved_settings) | set(cur_settings):
+        if key in elastic_ignore:
+            continue
+        if saved_settings.get(key) != cur_settings.get(key):
+            raise ValueError(f"incompatible elastic resume setting {key!r}: saved={saved_settings.get(key)!r}, current={cur_settings.get(key)!r}")
+    if int(state["step"]) > int(config.steps):
+        raise ValueError(f"restored step {state['step']} exceeds target steps {config.steps}")
+
+    ref_rank = state["ranks"][rank] if rank < len(state["ranks"]) else state["ranks"][0]
     if isinstance(stream, TokenShards):
-        stream.load_state_dict(local["cursor"])
-    elif local["cursor"] != _cursor(stream):
+        stream.load_state_dict(state["ranks"][0]["cursor"])
+    elif ref_rank["cursor"] != _cursor(stream):
         raise ValueError("training data changed")
     OfflineUpdater._restore_full_snapshot(model, state)
     model.online_write_trained = state["writer"]
+    state["_elastic"] = True
     return state
 
 
@@ -272,25 +331,49 @@ def _optimizer_names(model, optimizer):
 
 
 def restore_progress(state, optimizer, scaler, rng, device, model=None, network=None):
-    local = state["ranks"][layout()[0]]
+    rank, _ = layout()
+    has_rank_state = rank < len(state["ranks"])
+    local = state["ranks"][rank] if has_rank_state else state["ranks"][0]
     if network is not None and is_fsdp(network) and state.get("fsdp"):
         model_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
         optim_cfg = FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=True)
         with FSDP.state_dict_type(network, StateDictType.FULL_STATE_DICT, model_cfg, optim_cfg):
             sharded_opt = FSDP.optim_state_dict_to_load(network, optimizer, state["optimizer"])
             optimizer.load_state_dict(sharded_opt)
+    elif network is not None and is_fsdp(network) and not state.get("fsdp"):
+        # Cross-parallelism elastic resume (e.g. DDP -> FSDP): rebuild FSDP-sharded optimizer state from full dict.
+        model_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        optim_cfg = FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        with FSDP.state_dict_type(network, StateDictType.FULL_STATE_DICT, model_cfg, optim_cfg):
+            sharded_opt = FSDP.optim_state_dict_to_load(network, optimizer, state["optimizer"])
+            optimizer.load_state_dict(sharded_opt)
     else:
-        if model is not None and "optimizer_names" in state and state["optimizer_names"]:
+        if model is not None and "optimizer_names" in state and state["optimizer_names"] and not state.get("fsdp"):
             params = dict(model.named_parameters())
             for group, names in zip(optimizer.param_groups, state["optimizer_names"], strict=True):
                 group["params"] = [params[name] for name in names]
         optimizer.load_state_dict(state["optimizer"])
     scaler.load_state_dict(state["scaler"])
-    rng.setstate(local["sampler"])
-    random.setstate(local["python"])
-    torch.set_rng_state(local["cpu"])
-    if local["cuda"] is not None:
-        torch.cuda.set_rng_state(local["cuda"], device)
-    if local.get("npu") is not None and hasattr(torch, "npu"):
-        torch.npu.set_rng_state(local["npu"], device)
+    if has_rank_state and not state.get("_elastic"):
+        rng.setstate(local["sampler"])
+        random.setstate(local["python"])
+        torch.set_rng_state(local["cpu"])
+        if local["cuda"] is not None:
+            torch.cuda.set_rng_state(local["cuda"], device)
+        if local.get("npu") is not None and hasattr(torch, "npu"):
+            torch.npu.set_rng_state(local["npu"], device)
+    elif has_rank_state and state.get("_elastic"):
+        rng.setstate(local["sampler"])
+        random.setstate(local["python"])
+        torch.set_rng_state(local["cpu"])
+        if local["cuda"] is not None and device.type == "cuda":
+            torch.cuda.set_rng_state(local["cuda"], device)
+    else:
+        # Newly added rank after scaling up GPU count: derive deterministic rank-unique RNG stream.
+        seed = int(state["settings"].get("seed", 42)) + int(state.get("step", 0)) * 997 + rank
+        rng.seed(seed)
+        random.seed(seed)
+        torch.manual_seed(seed)
+        if device.type == "cuda":
+            torch.cuda.manual_seed(seed)
     return tuple(p.to(device) for p in local["probe"])

@@ -22,12 +22,100 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
-from .config import AI_ID, BOS_ID, EOS_ID, MEM_ID, PAD_ID, SRGConfig
+from .config import AI_ID, BOS_ID, EOS_ID, MEM_ID, PAD_ID, SEP_ID, SRGConfig
 from .contextual import SpanTransition, unit
 from .duplex import DuplexBridge
-from .sequence_ops import RMSNorm, SequenceOpPool, build_text_pos_coords, ensure_sdpa_backend
+from .episodic_memory import SRGEpisodicMemoryBank
+from .sequence_ops import DeltaRecurrentOp, LatentAttnOp, RMSNorm, SequenceOpPool, build_text_pos_coords, ensure_sdpa_backend
 from .tokenizer import ByteBPETokenizer
 from .unit_pool import PagedUnitPool, UnitPage
+
+
+class FixedStageOp(nn.Module):
+    """Fixed pre-norm hybrid stage for Huginn/LOOM-style prelude & coda sandwich wrapping.
+
+    Uses alternating Gated DeltaNet and M-RoPE Latent Attention paired with a SwiGLU FFN,
+    avoiding rigid Transformer ``layers.*`` / ``.mlp.*`` naming conventions.
+    """
+
+    def __init__(self, config: SRGConfig, stage_id: int, *, use_attn: bool, total_stages: int) -> None:
+        super().__init__()
+        self.use_attn = bool(use_attn)
+        self.d_model = int(config.d_model)
+        self.seq_norm = RMSNorm(self.d_model, eps=config.norm_eps)
+        if self.use_attn:
+            self.latent_down = nn.Linear(self.d_model, int(config.d_kv_latent), bias=False)
+            nn.init.normal_(self.latent_down.weight, std=0.02)
+            self.seq_op: nn.Module = LatentAttnOp(config, op_id=stage_id)
+        else:
+            self.latent_down = None
+            self.seq_op = DeltaRecurrentOp(config, op_id=stage_id)
+        self.ffn = ResidualCore(self.d_model, config.residual_ff_dim, max(1, total_stages), config.norm_eps)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        pos_coords: torch.Tensor,
+        doc_ids: torch.Tensor | None,
+        stage_cache: dict[str, Any] | None = None,
+        *,
+        has_doc_boundary: bool | None = None,
+        need_cache: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        bsz, seq_len, _ = x.shape
+        x_norm = self.seq_norm(x)
+        has_prior = bool(stage_cache)
+
+        if self.use_attn:
+            assert self.latent_down is not None and isinstance(self.seq_op, LatentAttnOp)
+            z_cur = self.latent_down(x_norm)
+            if stage_cache is not None and "shared_latent_kv" in stage_cache:
+                z_all = torch.cat([stage_cache["shared_latent_kv"].to(z_cur.dtype), z_cur], dim=1)
+                kv_pos = torch.cat([stage_cache["pos_coords"].to(pos_coords.device), pos_coords], dim=1)
+                if doc_ids is not None and stage_cache.get("doc_ids") is not None:
+                    kv_doc = torch.cat([stage_cache["doc_ids"].to(doc_ids.device), doc_ids], dim=1)
+                else:
+                    kv_doc = doc_ids
+            else:
+                z_all = z_cur
+                kv_pos = pos_coords
+                kv_doc = doc_ids
+            dx_seq, _ = self.seq_op(
+                x_norm,
+                z_all,
+                pos_coords,
+                kv_pos,
+                q_doc_ids=doc_ids,
+                kv_doc_ids=kv_doc,
+                ablate_transitions=True,
+                token_gate=None,
+                has_doc_split=has_doc_boundary if not has_prior else None,
+            )
+            new_cache: dict[str, Any] = (
+                {
+                    "shared_latent_kv": z_all.detach(),
+                    "pos_coords": kv_pos.detach(),
+                    "doc_ids": kv_doc.detach() if kv_doc is not None else None,
+                }
+                if need_cache
+                else {}
+            )
+        else:
+            assert isinstance(self.seq_op, DeltaRecurrentOp)
+            ones_gate = torch.ones((bsz, seq_len), device=x.device, dtype=torch.float32)
+            dx_seq, _, new_cache = self.seq_op(
+                x_norm,
+                ones_gate,
+                doc_ids=doc_ids,
+                cache_entry=stage_cache,
+                ablate_transitions=True,
+                has_doc_boundary=has_doc_boundary if not has_prior else None,
+                need_cache=need_cache,
+            )
+
+        x_out = x + dx_seq
+        x_out = x_out + self.ffn(x_out)
+        return x_out, new_cache
 
 
 class ResidualCore(nn.Module):
@@ -279,6 +367,48 @@ class AdharaSRG(nn.Module):
             self.write_head.init_span(config)
         self.duplex: DuplexBridge | None = DuplexBridge(config) if config.duplex_enabled else None
 
+        # Optional Huginn/LOOM sandwich stages, input injection, and native EM episodic memory.
+        total_fixed = int(config.prelude_steps) + int(config.coda_steps)
+        if config.prelude_steps > 0:
+            self.prelude_ops: nn.ModuleList | None = nn.ModuleList(
+                [
+                    FixedStageOp(
+                        config,
+                        stage_id=i,
+                        use_attn=(config.prelude_steps == 1 or i % 2 == 1),
+                        total_stages=max(1, total_fixed),
+                    )
+                    for i in range(config.prelude_steps)
+                ]
+            )
+        else:
+            self.prelude_ops = None
+        if config.coda_steps > 0:
+            self.coda_ops: nn.ModuleList | None = nn.ModuleList(
+                [
+                    FixedStageOp(
+                        config,
+                        stage_id=config.prelude_steps + i,
+                        use_attn=(config.coda_steps == 1 or i % 2 == 1),
+                        total_stages=max(1, total_fixed),
+                    )
+                    for i in range(config.coda_steps)
+                ]
+            )
+        else:
+            self.coda_ops = None
+        if config.input_injection:
+            self.input_inj_proj: nn.Linear | None = nn.Linear(self.d_model, self.d_model, bias=False)
+            nn.init.normal_(self.input_inj_proj.weight, std=0.02)
+            # Zero-initialized gate preserves exact step-0 identity at initialization.
+            self.input_inj_gate: nn.Parameter | None = nn.Parameter(torch.zeros(self.d_model))
+        else:
+            self.input_inj_proj = None
+            self.input_inj_gate = None
+        self.episodic_memory: SRGEpisodicMemoryBank | None = (
+            SRGEpisodicMemoryBank(config) if config.episodic_memory_enabled else None
+        )
+
     def enable_duplex(
         self,
         *,
@@ -351,9 +481,16 @@ class AdharaSRG(nn.Module):
         has_doc_boundary: bool | None = None,
         need_cache: bool = True,
         key_cache: list[torch.Tensor] | None = None,
+        x_anchor: torch.Tensor | None = None,
+        step_idx: int = 0,
+        active_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any],
                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         scale = 1.0 / math.sqrt(max(1.0, float(n_steps_active)))
+
+        if self.input_inj_proj is not None and self.input_inj_gate is not None and x_anchor is not None and step_idx > 0:
+            inj_w = (torch.tanh(self.input_inj_gate) * float(self.config.input_injection_scale)).to(x.dtype)
+            x = x + inj_w * self.input_inj_proj(x_anchor)
 
         dx_seq, dr_seq, next_op_damp, new_step_cache, op_ids = self.sequence_ops.forward_step(
             x,
@@ -385,6 +522,7 @@ class AdharaSRG(nn.Module):
             fixed_top_idx=fixed_unit_ids,
             fixed_members=fixed_members, member_trace=execution,
             key_cache=key_cache,
+            active_token_mask=active_token_mask,
         )
 
         # Scale steady residual core consistently with active routing depth for clean step extrapolation
@@ -501,6 +639,43 @@ class AdharaSRG(nn.Module):
 
         tokens = x
 
+        use_ckpt = (
+            self.gradient_checkpointing
+            and self.training
+            and not use_cache
+            and kv_cache is None
+            and not record_trace
+            and slot_overrides is None
+        )
+        if use_ckpt and device.type == "cuda":
+            probe_dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else x.dtype
+            ensure_sdpa_backend(device, probe_dtype)
+
+        # Optional Huginn/LOOM prelude sandwich before the recurrent SRG loop.
+        next_prelude_cache: list[dict[str, Any]] = []
+        if self.prelude_ops is not None:
+            prev_prelude = kv_cache.get("prelude", [None] * len(self.prelude_ops)) if kv_cache is not None else [None] * len(self.prelude_ops)
+            for idx_p, stage_op in enumerate(self.prelude_ops):
+                p_cache = prev_prelude[idx_p] if idx_p < len(prev_prelude) else None
+                if use_ckpt:
+                    def _pre_fn(x_in: torch.Tensor, _op: nn.Module = stage_op) -> torch.Tensor:
+                        y_out, _ = _op(x_in, pos_coords, doc_ids, None, has_doc_boundary=has_doc_boundary, need_cache=False)
+                        return y_out
+                    x = grad_checkpoint(_pre_fn, x, use_reentrant=False)
+                else:
+                    x, new_pc = stage_op(
+                        x,
+                        pos_coords,
+                        doc_ids,
+                        p_cache,
+                        has_doc_boundary=has_doc_boundary,
+                        need_cache=use_cache,
+                    )
+                    if use_cache:
+                        next_prelude_cache.append(new_pc)
+
+        x_anchor: torch.Tensor | None = x if self.input_inj_proj is not None else None
+
         op_damping = torch.zeros((bsz, seq_len, self.sequence_ops.n_total), device=device, dtype=torch.float32)
         unit_damping = torch.zeros((bsz, seq_len, self.unit_pool.total_slots), device=device, dtype=torch.float32)
 
@@ -547,23 +722,17 @@ class AdharaSRG(nn.Module):
         trace_routes: list[torch.Tensor] = []
         steps_executed = 0
 
-        use_ckpt = (
-            self.gradient_checkpointing
-            and self.training
-            and not use_cache
-            and kv_cache is None
-            and not record_trace
-            and slot_overrides is None
-        )
-        if use_ckpt and device.type == "cuda":
-            probe_dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else x.dtype
-            ensure_sdpa_backend(device, probe_dtype)
-
         train_halt = bool(self.training and targets is not None and halt_loss_weight > 0.0 and n_steps >= 3)
         min_halt_step = max(2, n_steps // 2)
         halt_states: list[tuple[torch.Tensor, torch.Tensor]] = []
+        mor_active: torch.Tensor | None = None
+        mor_steps: torch.Tensor | None = None
 
         ctx = self.contextual
+        use_mor = bool(adaptive_halt and not self.training and self.config.mor_token_exit and ctx is None)
+        if use_mor:
+            mor_active = torch.ones((bsz, seq_len), device=device, dtype=torch.bool)
+            mor_steps = torch.zeros((bsz, seq_len), device=device, dtype=torch.float32)
         spans, energies, addresses, histories = [], [], [], []
         span_trace = [] if record_trace and self.config.span_top_k else None
         prev_ctx = kv_cache.get("route") if kv_cache and ctx is not None else None
@@ -583,6 +752,7 @@ class AdharaSRG(nn.Module):
                     od_in: torch.Tensor,
                     ud_in: torch.Tensor,
                     accum: torch.Tensor,
+                    anc_in: torch.Tensor,
                     _start: int = start_s,
                     _end: int = end_s,
                     _seen: list[bool] = seen,
@@ -614,6 +784,8 @@ class AdharaSRG(nn.Module):
                             has_doc_boundary=has_doc_boundary,
                             need_cache=False,
                             key_cache=step_keys,
+                            x_anchor=(anc_in if self.input_inj_proj is not None else None),
+                            step_idx=step,
                         )
                         if step_keys:
                             self._pending_ckpt_keys = step_keys[0]
@@ -626,8 +798,9 @@ class AdharaSRG(nn.Module):
                             halt_states.append((xc.detach(), rc.detach()))
                     return xc, rc, od, ud, accum
 
+                anc_arg = x_anchor if x_anchor is not None else x.new_zeros(())
                 x, routing_state, op_damping, unit_damping, readout = grad_checkpoint(
-                    _seg_fn, x, routing_state, op_damping, unit_damping, readout, use_reentrant=False
+                    _seg_fn, x, routing_state, op_damping, unit_damping, readout, anc_arg, use_reentrant=False
                 )
                 steps_executed = end_s
         else:
@@ -641,7 +814,9 @@ class AdharaSRG(nn.Module):
                         r_in: torch.Tensor,
                         od_in: torch.Tensor,
                         ud_in: torch.Tensor,
+                        anc_in: torch.Tensor,
                         _sr=step_route,
+                        _s: int = s,
                     ) -> tuple[torch.Tensor, ...]:
                         f_op, f_unit, f_member = _sr[0] if _sr else (None, None, None)
                         step_keys: list[torch.Tensor] | None = (
@@ -665,6 +840,8 @@ class AdharaSRG(nn.Module):
                             has_doc_boundary=has_doc_boundary,
                             need_cache=False,
                             key_cache=step_keys,
+                            x_anchor=(anc_in if self.input_inj_proj is not None else None),
+                            step_idx=_s,
                         )
                         if step_keys:
                             self._pending_ckpt_keys = step_keys[0]
@@ -672,11 +849,13 @@ class AdharaSRG(nn.Module):
                             _sr.append((res[5].detach(), res[6].detach(), res[8].detach()))
                         return res
 
+                    anc_arg = x_anchor if x_anchor is not None else x.new_zeros(())
                     x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch, members, probes = grad_checkpoint(
-                        _one_step, x, routing_state, op_damping, unit_damping, use_reentrant=False
+                        _one_step, x, routing_state, op_damping, unit_damping, anc_arg, use_reentrant=False
                     )
                 else:
-                    x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch, members, probes = self._run_step(
+                    mor_all_active = (mor_active is None) or bool(mor_active.all().item())
+                    x_next, r_next, next_od, next_ud, new_sc, op_ids, unit_ids, dispatch, members, probes = self._run_step(
                         x,
                         routing_state,
                         op_damping,
@@ -690,7 +869,18 @@ class AdharaSRG(nn.Module):
                         slot_overrides=slot_overrides,
                         has_doc_boundary=has_doc_boundary,
                         need_cache=use_cache,
+                        x_anchor=x_anchor,
+                        step_idx=s,
+                        active_token_mask=(None if mor_all_active else mor_active),
                     )
+                    if mor_active is not None and not mor_all_active:
+                        mask_3d = mor_active.unsqueeze(-1)
+                        x = torch.where(mask_3d, x_next, x)
+                        routing_state = torch.where(mask_3d, r_next, routing_state)
+                        op_damping = torch.where(mask_3d, next_od, op_damping)
+                        unit_damping = torch.where(mask_3d, next_ud, unit_damping)
+                    else:
+                        x, routing_state, op_damping, unit_damping = x_next, r_next, next_od, next_ud
                 if do_stats and use_ckpt:
                     self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))
                 if record_trace and return_hidden:
@@ -715,6 +905,8 @@ class AdharaSRG(nn.Module):
                     if s + 1 < n_steps:
                         routing_state = ctx.advance(routing_state, feedback)
                 steps_executed = s + 1
+                if mor_active is not None and mor_steps is not None:
+                    mor_steps = mor_steps + mor_active.float()
                 if train_halt and steps_executed >= min_halt_step and steps_executed < n_steps:
                     halt_states.append((x.detach(), routing_state.detach()))
                 if use_cache:
@@ -726,10 +918,43 @@ class AdharaSRG(nn.Module):
                     if probes is not None:
                         trace_probes.append(probes.cpu())
 
-                if adaptive_halt and not self.training and not use_cache and steps_executed >= max(2, n_steps // 2):
+                if adaptive_halt and not self.training and steps_executed >= min_halt_step:
                     h_prob = torch.sigmoid(self.halt_head(torch.cat([x, routing_state], dim=-1)).squeeze(-1))
-                    if float(h_prob.mean().item()) >= float(self.config.halt_threshold):
-                        break
+                    if use_mor and mor_active is not None:
+                        mor_active = mor_active & (h_prob < float(self.config.halt_threshold))
+                        if not bool(mor_active.any().item()):
+                            if use_cache:
+                                # Preserve prior deeper-step caches untouched (MoR selective KV skipping).
+                                for rem_s in range(s + 1, n_steps):
+                                    rem_c = prev_steps_cache[rem_s]
+                                    next_steps_cache.append(rem_c if rem_c is not None else {})
+                            break
+                    elif not use_cache:
+                        if float(h_prob.mean().item()) >= float(self.config.halt_threshold):
+                            break
+
+        # Optional Huginn/LOOM coda sandwich after the recurrent SRG loop.
+        next_coda_cache: list[dict[str, Any]] = []
+        if self.coda_ops is not None:
+            prev_coda = kv_cache.get("coda", [None] * len(self.coda_ops)) if kv_cache is not None else [None] * len(self.coda_ops)
+            for idx_c, stage_op in enumerate(self.coda_ops):
+                c_cache = prev_coda[idx_c] if idx_c < len(prev_coda) else None
+                if use_ckpt:
+                    def _coda_fn(x_in: torch.Tensor, _op: nn.Module = stage_op) -> torch.Tensor:
+                        y_out, _ = _op(x_in, pos_coords, doc_ids, None, has_doc_boundary=has_doc_boundary, need_cache=False)
+                        return y_out
+                    x = grad_checkpoint(_coda_fn, x, use_reentrant=False)
+                else:
+                    x, new_cc = stage_op(
+                        x,
+                        pos_coords,
+                        doc_ids,
+                        c_cache,
+                        has_doc_boundary=has_doc_boundary,
+                        need_cache=use_cache,
+                    )
+                    if use_cache:
+                        next_coda_cache.append(new_cc)
 
         logits = self._compute_logits(x)
         if ctx is not None:
@@ -801,12 +1026,16 @@ class AdharaSRG(nn.Module):
             "halt_loss": halt_loss,
             "steps_executed": steps_executed,
         }
+        if mor_steps is not None:
+            out["mean_token_steps"] = float(mor_steps.mean().item())
         if use_cache:
             out["kv_cache"] = {
                 "past_len": past_len + seq_len,
                 "last_doc_id": doc_ids[:, -1].detach(),
                 "steps": next_steps_cache,
                 "route": route_cache,
+                "prelude": next_prelude_cache,
+                "coda": next_coda_cache,
             }
         if return_hidden:
             out["hidden"] = x
@@ -979,6 +1208,38 @@ class AdharaSRG(nn.Module):
                 "candidate": {},
                 "overrides": {},
             }
+
+        if self.episodic_memory is not None and not differentiable and not self.config.span_top_k:
+            with torch.no_grad():
+                out = self.forward(
+                    user_ids,
+                    return_hidden=True,
+                    update_stats=False,
+                    use_cache=False,
+                )
+                h_seq = out["hidden"]
+                if token_mask is None:
+                    token_mask = user_ids != PAD_ID
+                span_ids = [int(t) for t in user_ids[0].tolist() if int(t) not in (PAD_ID, BOS_ID)]
+                res = self.episodic_memory.commit_turn(
+                    h_seq,
+                    span_ids,
+                    token_mask=token_mask,
+                    allow_write=allow_write,
+                    commit=commit,
+                    force_write_scale=force_write_scale,
+                )
+                return {
+                    "wrote": bool(res.get("wrote", False)),
+                    "committed": int(res.get("committed", 0)),
+                    "touched_slots": 1 if res.get("wrote") else 0,
+                    "max_beta": float(res.get("write_beta", 0.0)),
+                    "update_beta": float(res.get("update_beta", 0.0)),
+                    "slot_id": int(res.get("slot_id", -1)),
+                    "overwrote": bool(res.get("overwrote", False)),
+                    "candidate": {"episodic_h": h_seq.detach(), "episodic_span": span_ids, "token_mask": token_mask.detach()} if res.get("wrote") else {},
+                    "overrides": {},
+                }
 
         ctx_mgr = torch.enable_grad() if differentiable else torch.no_grad()
         with ctx_mgr:
@@ -1169,6 +1430,19 @@ class AdharaSRG(nn.Module):
             add_eos=False,
             autonomous=autonomous_think,
         )
+        retrieved_spans: list[dict[str, Any]] = []
+        if self.episodic_memory is not None and self.episodic_memory.occupied_count() > 0:
+            q_in = torch.tensor([prompt_ids], device=device, dtype=torch.long)
+            q_out = self.forward(q_in, return_hidden=True, update_stats=False, use_cache=False)
+            raw_q_ids = [int(t) for t in tokenizer.encode(user_text, allow_special=False)]
+            retrieved_spans = self.episodic_memory.retrieve(q_out["hidden"], query_token_ids=raw_q_ids)
+            if retrieved_spans:
+                mem_prefix: list[int] = [BOS_ID, MEM_ID]
+                for item in retrieved_spans:
+                    mem_prefix.extend(int(t) for t in item["token_ids"])
+                    mem_prefix.append(SEP_ID)
+                prompt_ids = mem_prefix + (prompt_ids[1:] if prompt_ids and prompt_ids[0] == BOS_ID else prompt_ids)
+
         gen_ids = self.generate(
             prompt_ids,
             max_new_tokens=max_new_tokens,
@@ -1192,7 +1466,17 @@ class AdharaSRG(nn.Module):
 
         committed = 0
         if allow_write and obs["candidate"]:
-            committed = self.unit_pool.commit_slot_candidate(obs["candidate"])
+            if self.episodic_memory is not None and "episodic_span" in obs["candidate"]:
+                res_c = self.episodic_memory.commit_turn(
+                    obs["candidate"]["episodic_h"],
+                    obs["candidate"]["episodic_span"],
+                    token_mask=obs["candidate"]["token_mask"],
+                    allow_write=True,
+                    commit=True,
+                )
+                committed = int(res_c.get("committed", 0))
+            else:
+                committed = self.unit_pool.commit_slot_candidate(obs["candidate"])
 
         return {
             "reply": reply_text,
@@ -1200,6 +1484,7 @@ class AdharaSRG(nn.Module):
             "generated_tokens": len(gen_ids),
             "wrote_slots": committed,
             "max_beta": obs["max_beta"],
+            "retrieved_episodic_slots": [int(item["slot_id"]) for item in retrieved_spans],
         }
 
     def parameter_report(self) -> dict[str, int | str]:
@@ -1208,6 +1493,15 @@ class AdharaSRG(nn.Module):
         seq_total = self.sequence_ops.parameter_count()
         seq_per_call = self.sequence_ops.avg_active_params_per_call()
         res_params = sum(p.numel() for p in self.residual_core.parameters())
+        sandwich_params = (
+            (sum(p.numel() for p in self.prelude_ops.parameters()) if self.prelude_ops is not None else 0)
+            + (sum(p.numel() for p in self.coda_ops.parameters()) if self.coda_ops is not None else 0)
+            + (sum(p.numel() for p in self.input_inj_proj.parameters()) if self.input_inj_proj is not None else 0)
+            + (self.input_inj_gate.numel() if self.input_inj_gate is not None else 0)
+        )
+        episodic_params = (
+            sum(p.numel() for p in self.episodic_memory.parameters()) if self.episodic_memory is not None else 0
+        )
         aux_params = (
             sum(p.numel() for p in self.routing_init.parameters())
             + (sum(p.numel() for p in self.aligned.parameters()) if self.aligned is not None else 0)
@@ -1217,6 +1511,8 @@ class AdharaSRG(nn.Module):
             + sum(p.numel() for p in self.halt_head.parameters())
             + sum(p.numel() for p in self.final_norm.parameters())
             + (sum(p.numel() for p in self.duplex.parameters()) if self.duplex is not None else 0)
+            + sandwich_params
+            + episodic_params
         )
         pool_rep = self.unit_pool.parameter_report()
 
@@ -1260,6 +1556,8 @@ class AdharaSRG(nn.Module):
             "int8_frozen_pages": [p.is_int8_frozen for p in self.unit_pool.pages],
             "state_dict": self.state_dict(),
         }
+        if self.episodic_memory is not None:
+            payload["episodic_spans"] = self.episodic_memory.export_spans()
         torch.save(payload, target / "model.pt")
         return target
 
@@ -1305,6 +1603,8 @@ class AdharaSRG(nn.Module):
         elif payload.get("num_children", 0):
             raise ValueError("v3 checkpoints cannot contain local members")
         model.load_state_dict(payload["state_dict"], strict=True)
+        if model.episodic_memory is not None and "episodic_spans" in payload:
+            model.episodic_memory.load_spans(payload["episodic_spans"])
         model.unit_pool.bifurcation_children.validate(model.unit_pool)
         model.to(device)
         return model, tok

@@ -57,15 +57,22 @@ class SRGConfig:
     attention_window: int = 0
     summary_block: int = 0
     fast_dispatch: bool = False
+    kernel_backend: str = "auto"
+    sparse_seq_dispatch: bool = False
     balance_key_budget: bool = False
     sequential_residual: bool = False  # feed the current sequence update into the shared FFN
     residual_shift: bool = False
     attention_decay: bool = False
     norm_eps: float = 1e-6
 
-    # Layerless dynamic routing steps
+    # Layerless dynamic routing steps + optional Huginn/LOOM sandwich & MoR dynamic depth
     n_steps: int = 16
     max_steps: int = 24
+    prelude_steps: int = 0
+    coda_steps: int = 0
+    input_injection: bool = False
+    input_injection_scale: float = 0.1
+    mor_token_exit: bool = False
     halt_threshold: float = 0.92
     checkpoint_steps_per_segment: int = 4
 
@@ -124,6 +131,22 @@ class SRGConfig:
     duplex_audio_codebooks: int = 0
     duplex_audio_vocab_size: int = 0
 
+    # Native EM-style dual-gate lossless episodic memory (0.0 step-0 drift when empty)
+    episodic_memory_enabled: bool = False
+    episodic_slots: int = 2048
+    episodic_writable_slots: int = 1024
+    episodic_key_dim: int = 128
+    episodic_top_k: int = 4
+    episodic_candidate_top_k: int = 16
+    episodic_hybrid_lexical_weight: float = 0.25
+    episodic_min_weight: float = 0.15
+    episodic_min_cosine: float = 0.20
+    episodic_overwrite_cos_new: float = 0.97
+    episodic_overwrite_cos_update: float = 0.80
+    episodic_write_threshold: float = 0.50
+    episodic_update_threshold: float = 0.50
+    episodic_max_span_tokens: int = 96
+
     # Training stability
     z_loss_weight: float = 1e-4
     dropout: float = 0.0
@@ -181,6 +204,15 @@ class SRGConfig:
             raise ValueError(f"delta_chunk_size must be a power of 2 >= 2, got {self.delta_chunk_size}")
         if self.n_steps < 1 or self.max_steps < self.n_steps:
             raise ValueError("n_steps must be >= 1 and max_steps >= n_steps")
+        if self.prelude_steps < 0 or self.coda_steps < 0:
+            raise ValueError("prelude_steps and coda_steps must be non-negative")
+        if self.kernel_backend not in ("auto", "pytorch", "triton", "grouped_mm"):
+            raise ValueError(f"unknown kernel_backend {self.kernel_backend!r}")
+        if self.episodic_memory_enabled:
+            if self.episodic_slots < 2 or not 1 <= self.episodic_writable_slots <= self.episodic_slots:
+                raise ValueError("invalid episodic_slots / episodic_writable_slots")
+            if self.episodic_key_dim < 8 or self.episodic_top_k < 1:
+                raise ValueError("invalid episodic_key_dim or episodic_top_k")
         if self.duplex_tick_ms < 1:
             raise ValueError("duplex_tick_ms must be positive")
         if self.duplex_audio_codebooks < 0 or self.duplex_audio_vocab_size < 0:
@@ -358,6 +390,100 @@ class SRGConfig:
                 write_slot_dim=48,
                 write_top_k=4,
                 preset_name="assistant_1.5b_128k",
+            ),
+            # SRG v4 0.5B L40S sweet-spot: Huginn 2+8+2 sandwich + input injection + MoR +
+            # 100%-utilized hybrid Attn/FLA-DeltaNet + UltraMemV2-balanced shared FFN + EM episodic memory.
+            "srg_v4_0.5b": dict(
+                vocab_size=32768,
+                d_model=1024,
+                d_routing=96,
+                d_kv_latent=128,
+                unit_rank=64,
+                residual_ff_dim=1536,
+                tie_embeddings=True,
+                max_seq_len=32768,
+                rope_theta=1_000_000.0,
+                attention_window=4096,
+                summary_block=128,
+                fast_dispatch=True,
+                kernel_backend="auto",
+                sparse_seq_dispatch=True,
+                prelude_steps=2,
+                n_steps=8,
+                max_steps=12,
+                coda_steps=2,
+                input_injection=True,
+                input_injection_scale=0.1,
+                mor_token_exit=True,
+                checkpoint_steps_per_segment=2,
+                n_attn_ops=1,
+                n_delta_ops=1,
+                attn_heads=16,
+                delta_heads=16,
+                delta_chunk_size=64,
+                delta_conv_kernel=4,
+                top_k_seq_ops=2,
+                page_size=256,
+                init_pages=8,
+                max_pages=14,
+                writable_slots=128,
+                top_k_units=16,
+                top_k_writable=2,
+                write_slots=4,
+                write_slot_dim=48,
+                write_top_k=4,
+                episodic_memory_enabled=True,
+                episodic_slots=2048,
+                episodic_writable_slots=1024,
+                episodic_key_dim=128,
+                preset_name="srg_v4_0.5b",
+            ),
+            # SRG v4 1.5B L40S flagship: Huginn 2+10+2 sandwich + input injection + MoR +
+            # 100%-utilized hybrid Attn/FLA-DeltaNet + UltraMemV2-balanced shared FFN + EM episodic memory.
+            "srg_v4_1.5b": dict(
+                vocab_size=32768,
+                d_model=1536,
+                d_routing=128,
+                d_kv_latent=192,
+                unit_rank=96,
+                residual_ff_dim=2304,
+                tie_embeddings=True,
+                max_seq_len=65536,
+                rope_theta=1_000_000.0,
+                attention_window=4096,
+                summary_block=128,
+                fast_dispatch=True,
+                kernel_backend="auto",
+                sparse_seq_dispatch=True,
+                prelude_steps=2,
+                n_steps=10,
+                max_steps=16,
+                coda_steps=2,
+                input_injection=True,
+                input_injection_scale=0.1,
+                mor_token_exit=True,
+                checkpoint_steps_per_segment=2,
+                n_attn_ops=1,
+                n_delta_ops=1,
+                attn_heads=16,
+                delta_heads=16,
+                delta_chunk_size=64,
+                delta_conv_kernel=4,
+                top_k_seq_ops=2,
+                page_size=256,
+                init_pages=12,
+                max_pages=22,
+                writable_slots=256,
+                top_k_units=20,
+                top_k_writable=2,
+                write_slots=4,
+                write_slot_dim=64,
+                write_top_k=4,
+                episodic_memory_enabled=True,
+                episodic_slots=2048,
+                episodic_writable_slots=1024,
+                episodic_key_dim=128,
+                preset_name="srg_v4_1.5b",
             ),
             # Cluster projection (11.01B init -> 17.15B max, 2.31B nominal dispatch upper bound)
             "scale_10b": dict(
