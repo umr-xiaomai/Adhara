@@ -714,6 +714,11 @@ class DeltaRecurrentOp(nn.Module):
         )
         q_raw, k_raw, v_raw = torch.split(qkv_conv, self.inner_dim, dim=-1)
 
+        fla_amp_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (x_norm.is_cuda and torch.is_autocast_enabled())
+            else (x_norm.dtype if x_norm.dtype in (torch.bfloat16, torch.float16) else None)
+        )
         with autocast_disabled(x_norm.device):
             q = F.normalize(
                 F.silu(q_raw.float()).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2),
@@ -754,6 +759,7 @@ class DeltaRecurrentOp(nn.Module):
                     eff_doc_ids,
                     need_final_state=need_cache,
                     zero_initial_state=(prev_state is None),
+                    compute_dtype=fla_amp_dtype,
                     backend=getattr(self, "kernel_backend", "auto"),
                 )
                 if seq_len >= 16
@@ -929,6 +935,11 @@ class SequenceOpPool(nn.Module):
         dw_b = torch.cat([op.decay_write_proj.bias for op in ops], dim=0)
         gate_raw_in = F.linear(x_norm, dw_w, dw_b)
 
+        fla_amp_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (x_norm.is_cuda and torch.is_autocast_enabled())
+            else (x_norm.dtype if x_norm.dtype in (torch.bfloat16, torch.float16) else None)
+        )
         with autocast_disabled(x_norm.device):
             q = F.normalize(
                 F.silu(q_raw.float()).reshape(bsz, seq_len, tot_h, d_h).transpose(1, 2),
@@ -963,6 +974,7 @@ class SequenceOpPool(nn.Module):
                     eff_doc_ids,
                     need_final_state=need_cache,
                     zero_initial_state=True,
+                    compute_dtype=fla_amp_dtype,
                     backend=self.config.kernel_backend,
                 )
                 if seq_len >= 16

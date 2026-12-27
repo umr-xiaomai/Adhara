@@ -92,6 +92,79 @@ def profile_one(
         step_s += t3 - t2
     total_s = time.perf_counter() - t_total0
 
+    # Optional single-pass forward component timing (handles forward_step methods directly).
+    breakdown: dict[str, float] = {}
+    if device.type == "cuda":
+        timings: dict[str, float] = {
+            "prelude": 0.0,
+            "pack_cache": 0.0,
+            "seq_ops": 0.0,
+            "unit_pool": 0.0,
+            "coda": 0.0,
+        }
+        orig_seq = model.sequence_ops.forward_step
+        orig_unit = model.unit_pool.forward_step
+        orig_pack = model.unit_pool.prepare_packed_step_cache
+        hooks = []
+
+        def _timed(name: str, fn):
+            def _wrapped(*a, **kw):
+                torch.cuda.synchronize(device)
+                t_a = time.perf_counter()
+                res = fn(*a, **kw)
+                torch.cuda.synchronize(device)
+                timings[name] += (time.perf_counter() - t_a) * 1000.0
+                return res
+
+            return _wrapped
+
+        def _reg_mod(name: str, mod: torch.nn.Module) -> None:
+            st_t = [0.0]
+
+            def _pre(_m, _inp):
+                torch.cuda.synchronize(device)
+                st_t[0] = time.perf_counter()
+
+            def _post(_m, _inp, _out):
+                torch.cuda.synchronize(device)
+                timings[name] += (time.perf_counter() - st_t[0]) * 1000.0
+
+            hooks.append(mod.register_forward_pre_hook(_pre))
+            hooks.append(mod.register_forward_hook(_post))
+
+        try:
+            model.sequence_ops.forward_step = _timed("seq_ops", orig_seq)  # type: ignore[method-assign]
+            model.unit_pool.forward_step = _timed("unit_pool", orig_unit)  # type: ignore[method-assign]
+            model.unit_pool.prepare_packed_step_cache = _timed("pack_cache", orig_pack)  # type: ignore[method-assign]
+            if model.prelude_ops is not None:
+                for st in model.prelude_ops:
+                    _reg_mod("prelude", st)
+            if model.coda_ops is not None:
+                for st in model.coda_ops:
+                    _reg_mod("coda", st)
+            with torch.no_grad(), autocast_context(device, amp_dtype):
+                _sync()
+                t_all0 = time.perf_counter()
+                _ = model(x, targets=y, update_stats=False, use_cache=False)
+                _sync()
+                total_hook_ms = (time.perf_counter() - t_all0) * 1000.0
+        finally:
+            model.sequence_ops.forward_step = orig_seq  # type: ignore[method-assign]
+            model.unit_pool.forward_step = orig_unit  # type: ignore[method-assign]
+            model.unit_pool.prepare_packed_step_cache = orig_pack  # type: ignore[method-assign]
+            for h in hooks:
+                h.remove()
+        accounted = sum(timings.values())
+        breakdown = {
+            "hook_fwd_ms": round(total_hook_ms, 2),
+            "prelude_ms": round(timings["prelude"], 2),
+            "pack_cache_ms": round(timings["pack_cache"], 2),
+            "seq_ops_ms": round(timings["seq_ops"], 2),
+            "unit_pool_ms": round(timings["unit_pool"], 2),
+            "coda_ms": round(timings["coda"], 2),
+            "other_emb_lm_ms": round(max(0.0, total_hook_ms - accounted), 2),
+        }
+
     tokens_per_iter = batch_size * seq_len
     tok_per_sec = (tokens_per_iter * max(1, iters)) / max(1e-9, total_s)
     peak_gib = (torch.cuda.max_memory_allocated(device) / float(1 << 30)) if device.type == "cuda" else 0.0
@@ -118,6 +191,7 @@ def profile_one(
         "bwd_ms": round(1000.0 * bwd_s / max(1, iters), 2),
         "opt_ms": round(1000.0 * step_s / max(1, iters), 2),
         "peak_vram_gib": round(peak_gib, 2),
+        "fwd_breakdown_ms": breakdown,
         "est_days_30b_2gpu": _days(30.0, 2),
         "est_days_100b_2gpu": _days(100.0, 2),
         "est_days_100b_4gpu": _days(100.0, 4),

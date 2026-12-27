@@ -31,7 +31,7 @@ from adhara_core import (
     train_srg_episodic_router,
     train_with_expansion,
 )
-from adhara_core.kernels import grouped_linear_pages
+from adhara_core.kernels import grouped_linear_packed, grouped_linear_pages
 from scripts import train_srg
 
 
@@ -134,6 +134,15 @@ def test_grouped_linear_pages_forward_and_backward_parity():
     assert torch.allclose(x_ref.grad, x_test.grad, atol=1e-5)
     assert torch.allclose(w0_ref.grad, w0_test.grad, atol=1e-5)
     assert torch.allclose(w1_ref.grad, w1_test.grad, atol=1e-5)
+
+    # Also verify pre-packed single-tensor grouped_linear_packed parity (used by v4.1 UG/V/E step cache)
+    x_pk = x_ref.detach().clone().requires_grad_(True)
+    w_pk = w_all.detach().clone().requires_grad_(True)
+    y_pk = grouped_linear_packed(x_pk, offs, w_pk, backend="pytorch")
+    assert torch.allclose(y_ref, y_pk, atol=1e-5)
+    y_pk.backward(grad_y)
+    assert torch.allclose(x_ref.grad, x_pk.grad, atol=1e-5)
+    assert torch.allclose(torch.cat([w0_ref.grad, w1_ref.grad], dim=0), w_pk.grad, atol=1e-5)
 
 
 def test_sandwich_input_injection_cache_and_grad_ckpt_parity():

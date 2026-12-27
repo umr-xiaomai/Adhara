@@ -27,7 +27,7 @@ import torch.nn.functional as F
 
 from .config import SRGConfig
 from .bifurcation import BifurcationChildren, reference_dispatch
-from .kernels import can_use_fast_grouped_unit_kernel, grouped_linear_pages
+from .kernels import can_use_fast_grouped_unit_kernel, grouped_linear_packed, grouped_linear_pages
 
 
 class SpanRows(nn.Module):
@@ -579,8 +579,16 @@ class PagedUnitPool(nn.Module):
                 page.span.keys[page.writable_mask] = 0
                 page.span.values[page.writable_mask] = 0
 
-    def _collect_routing_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int, bool]]:
-        all_keys = torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0)
+    def _collect_routing_tensors(
+        self,
+        *,
+        precomputed_keys: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int, bool]]:
+        all_keys = (
+            precomputed_keys
+            if precomputed_keys is not None
+            else torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0)
+        )
         all_bias = torch.cat([p.balance_bias.float() for p in self.pages], dim=0)
         # Cache static mask tensors and active/pair counts separately from balance_bias so
         # per-step balance updates never force a GPU->CPU .tolist() synchronization.
@@ -650,8 +658,46 @@ class PagedUnitPool(nn.Module):
                 start = end
         return pieces[0] if len(pieces) == 1 else tuple(torch.cat(part) for part in zip(*pieces))
 
-    def _zero_sync_kernel_dispatch(self, x, ids, gates, ablate):
-        """Zero-CPU-sync grouped unit execution via Triton Grouped GEMM or native torch._grouped_mm."""
+    def prepare_packed_step_cache(
+        self,
+        x_sample: torch.Tensor,
+        *,
+        ablate_transitions: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+        """Build once-per-forward fused BF16/FP16 unit weights and normalized routing keys.
+
+        Reusing ``(all_keys, ug_all, v_all, e_all)`` across all ``n_steps`` recurrent routing
+        steps eliminates repeated FP32->BF16 weight casting (8x-16x less HBM traffic) and
+        fuses ``U`` and ``G`` into a single CUTLASS ``torch._grouped_mm`` call.
+        """
+        if not self.config.fast_dispatch or len(self.bifurcation_children) > 0:
+            return None
+        if not can_use_fast_grouped_unit_kernel(
+            x_sample,
+            self.pages,
+            backend=self.config.kernel_backend,
+            d_model=self.d_model,
+            d_routing=self.d_routing,
+            unit_rank=self.unit_rank,
+        ):
+            return None
+        matmul_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (x_sample.is_cuda and torch.is_autocast_enabled())
+            else x_sample.dtype
+        )
+        all_keys = torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0)
+        ug_all = torch.cat([torch.cat([p.U, p.G], dim=1) for p in self.pages], dim=0).to(matmul_dtype).contiguous()
+        v_all = torch.cat([p.V for p in self.pages], dim=0).to(matmul_dtype).contiguous()
+        e_all = (
+            None
+            if ablate_transitions
+            else torch.cat([p.E for p in self.pages], dim=0).to(matmul_dtype).contiguous()
+        )
+        return all_keys, ug_all, v_all, e_all
+
+    def _zero_sync_kernel_dispatch(self, x, ids, gates, ablate, *, packed_weights=None):
+        """Zero-CPU-sync grouped unit execution via CUTLASS torch._grouped_mm or Triton Grouped GEMM."""
         n, k = ids.shape
         flat = ids.flatten()
         order = flat.argsort()
@@ -668,6 +714,20 @@ class PagedUnitPool(nn.Module):
         g_sorted = gates.flatten().to(matmul_dtype).index_select(0, order).unsqueeze(-1)
 
         backend = self.config.kernel_backend
+        if packed_weights is not None:
+            ug_all, v_all, e_all = packed_weights
+            ug_out = grouped_linear_packed(x_sorted, offs, ug_all, backend=backend)
+            a1, a2 = ug_out.chunk(2, dim=-1)
+            h = F.normalize(F.silu(a2) * a1, dim=-1, eps=1e-6) * g_sorted
+            values = grouped_linear_packed(h, offs, v_all, backend=backend)
+            dx = torch.zeros((n, self.d_model), device=x.device, dtype=acc_dtype)
+            dx.index_add_(0, tokens, values.to(acc_dtype))
+            dr = torch.zeros((n, self.d_routing), device=x.device, dtype=acc_dtype)
+            if not ablate and e_all is not None:
+                change = grouped_linear_packed(h, offs, e_all, backend=backend)
+                dr.index_add_(0, tokens, change.to(acc_dtype))
+            return dx.to(x.dtype), dr.to(x.dtype)
+
         u_pages = tuple(p.U for p in self.pages)
         g_pages = tuple(p.G for p in self.pages)
         v_pages = tuple(p.V for p in self.pages)
@@ -687,7 +747,7 @@ class PagedUnitPool(nn.Module):
             dr.index_add_(0, tokens, change.to(acc_dtype))
         return dx.to(x.dtype), dr.to(x.dtype)
 
-    def _grouped_dispatch(self, x, ids, gates, ablate):
+    def _grouped_dispatch(self, x, ids, gates, ablate, *, packed_weights=None):
         """One global sort and memory-bounded per-page grouped BMM dispatch.
 
         Avoids concatenating all pages into full-base FP32 scratch copies so large
@@ -696,15 +756,18 @@ class PagedUnitPool(nn.Module):
         """
         bank = self.bifurcation_children
         has_children = len(bank) > 0
-        if not has_children and can_use_fast_grouped_unit_kernel(
-            x,
-            self.pages,
-            backend=self.config.kernel_backend,
-            d_model=self.d_model,
-            d_routing=self.d_routing,
-            unit_rank=self.unit_rank,
+        if not has_children and (
+            packed_weights is not None
+            or can_use_fast_grouped_unit_kernel(
+                x,
+                self.pages,
+                backend=self.config.kernel_backend,
+                d_model=self.d_model,
+                d_routing=self.d_routing,
+                unit_rank=self.unit_rank,
+            )
         ):
-            return self._zero_sync_kernel_dispatch(x, ids, gates, ablate)
+            return self._zero_sync_kernel_dispatch(x, ids, gates, ablate, packed_weights=packed_weights)
 
         n, k = ids.shape
         flat = ids.flatten()
@@ -867,13 +930,17 @@ class PagedUnitPool(nn.Module):
         member_trace: list | None = None,
         key_cache: list[torch.Tensor] | None = None,
         active_token_mask: torch.Tensor | None = None,
+        precomputed_keys: torch.Tensor | None = None,
+        packed_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Execute one routing step across the unified paged unit pool."""
         bsz, seq_len, _ = x_norm.shape
         device = x_norm.device
         dtype = x_norm.dtype
 
-        all_keys, all_bias, all_active, all_pairs, all_writable, counts_meta = self._collect_routing_tensors()
+        all_keys, all_bias, all_active, all_pairs, all_writable, counts_meta = self._collect_routing_tensors(
+            precomputed_keys=precomputed_keys
+        )
         if key_cache is not None and not key_cache:
             key_cache.append(all_keys.detach())
         total_slots = all_keys.shape[0]
@@ -994,15 +1061,20 @@ class PagedUnitPool(nn.Module):
                         members.reshape_as(top_idx_flat).index_select(0, act_idx),
                         gates_flat.index_select(0, act_idx),
                         ablate_transitions,
+                        packed_weights=packed_weights,
                     )
                     dx = torch.zeros((n_tok, self.d_model), device=device, dtype=dtype)
                     dr = torch.zeros((n_tok, self.d_routing), device=device, dtype=dtype)
                     dx.index_copy_(0, act_idx, dx_act)
                     dr.index_copy_(0, act_idx, dr_act)
                 else:
-                    dx, dr = self._grouped_dispatch(x_flat, members.reshape_as(top_idx_flat), gates_flat, ablate_transitions)
+                    dx, dr = self._grouped_dispatch(
+                        x_flat, members.reshape_as(top_idx_flat), gates_flat, ablate_transitions, packed_weights=packed_weights
+                    )
             else:
-                dx, dr = self._grouped_dispatch(x_flat, members.reshape_as(top_idx_flat), gates_flat, ablate_transitions)
+                dx, dr = self._grouped_dispatch(
+                    x_flat, members.reshape_as(top_idx_flat), gates_flat, ablate_transitions, packed_weights=packed_weights
+                )
             if update_stats:
                 self._update_balance_and_variance_axes(routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active)
             return (dx.view(bsz, seq_len, -1), dr.view(bsz, seq_len, -1), next_damping, top_idx, norm_gates)

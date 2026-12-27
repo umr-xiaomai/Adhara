@@ -17,6 +17,7 @@ KERNEL_BACKENDS = ("auto", "pytorch", "triton", "grouped_mm")
 
 _TRITON_CACHE: tuple[bool, Any, Any] | None = None
 _FLA_CACHE: tuple[bool, Any, dict[str, bool]] | None = None
+_FLA_DTYPE_CACHE: dict[tuple[int, torch.dtype], tuple[torch.dtype, torch.dtype]] = {}
 _GROUPED_MM_PROBED: dict[tuple[int, torch.dtype], bool] = {}
 
 
@@ -390,6 +391,47 @@ def _pytorch_grouped_linear(x: torch.Tensor, offs: torch.Tensor, weights: tuple[
     return out
 
 
+def _resolve_matmul_dtype(x: torch.Tensor) -> torch.dtype:
+    if x.is_cuda and torch.is_autocast_enabled():
+        return torch.get_autocast_dtype("cuda")
+    return x.dtype
+
+
+def grouped_linear_packed(
+    x: torch.Tensor,
+    offs: torch.Tensor,
+    w_all: torch.Tensor,
+    *,
+    backend: str = "auto",
+) -> torch.Tensor:
+    """Apply per-unit linear projection using a pre-packed 3D weight bank ``[E, N, K]``.
+
+    Designed for zero-redundancy multi-step reuse across recurrent SRG steps:
+    ``w_all`` is cast/concatenated once per forward pass and reused across all steps.
+    """
+    if x.shape[0] == 0:
+        return x.new_empty((0, w_all.shape[1]))
+    n_dim = int(w_all.shape[1])
+    k_dim = int(w_all.shape[2])
+    det = torch.are_deterministic_algorithms_enabled()
+    on_cuda = x.is_cuda and not det
+
+    if on_cuda and backend in ("auto", "grouped_mm"):
+        if (
+            x.dtype in (torch.bfloat16, torch.float16)
+            and n_dim % 8 == 0
+            and k_dim % 8 == 0
+            and has_native_grouped_mm(x.device, x.dtype)
+        ):
+            return _NativeGroupedMMLinear.apply(x, offs, w_all)
+
+    if on_cuda and backend in ("auto", "triton"):
+        if n_dim >= 16 and k_dim >= 16 and _get_triton_grouped_kernels() is not None:
+            return _TritonMultiPageGroupedLinear.apply(x, offs, w_all)
+
+    return _pytorch_grouped_linear(x, offs, (w_all,))
+
+
 def grouped_linear_pages(
     x: torch.Tensor,
     offs: torch.Tensor,
@@ -418,18 +460,15 @@ def grouped_linear_pages(
     on_cuda = x.is_cuda and not det
 
     if on_cuda and backend in ("auto", "grouped_mm"):
-        # CUTLASS grouped_mm requires BF16/FP16 and dimensions divisible by 8.
+        # CUTLASS grouped_mm requires BF16/FP16 and dimensions divisible by 8 (bit-exact SM89 Tensor Cores).
         if (
             x.dtype in (torch.bfloat16, torch.float16)
             and n_dim % 8 == 0
             and k_dim % 8 == 0
             and has_native_grouped_mm(x.device, x.dtype)
         ):
-            # Prefer zero-copy Triton over concatenating huge multi-page banks (>256M elements).
-            total_elems = sum(int(w.numel()) for w in weights)
-            if len(weights) == 1 or backend == "grouped_mm" or (total_elems <= 128_000_000 and not has_triton_cuda()):
-                w_all = weights[0] if len(weights) == 1 else torch.cat(weights, dim=0)
-                return _NativeGroupedMMLinear.apply(x, offs, w_all)
+            w_all = weights[0] if len(weights) == 1 else torch.cat(weights, dim=0)
+            return _NativeGroupedMMLinear.apply(x, offs, w_all)
 
     if on_cuda and backend in ("auto", "triton"):
         if n_dim >= 16 and k_dim >= 16 and _get_triton_grouped_kernels() is not None:
@@ -452,31 +491,64 @@ def can_use_fast_grouped_unit_kernel(
         return False
     if any(p.is_int8_frozen or p.U is None for p in pages):
         return False
+    eff_dtype = _resolve_matmul_dtype(x)
     if backend == "grouped_mm":
         return (
-            x.dtype in (torch.bfloat16, torch.float16)
+            eff_dtype in (torch.bfloat16, torch.float16)
             and d_model % 8 == 0
             and d_routing % 8 == 0
             and unit_rank % 8 == 0
-            and has_native_grouped_mm(x.device, x.dtype)
+            and has_native_grouped_mm(x.device, eff_dtype)
         )
     if backend == "triton":
         return d_model >= 16 and d_routing >= 16 and unit_rank >= 16 and has_triton_cuda()
-    # "auto": accept either Triton or native grouped_mm
-    triton_ok = d_model >= 16 and d_routing >= 16 and unit_rank >= 16 and has_triton_cuda()
+    # "auto": accept either native grouped_mm (preferred) or Triton
     gmm_ok = (
-        x.dtype in (torch.bfloat16, torch.float16)
+        eff_dtype in (torch.bfloat16, torch.float16)
         and d_model % 8 == 0
         and d_routing % 8 == 0
         and unit_rank % 8 == 0
-        and has_native_grouped_mm(x.device, x.dtype)
+        and has_native_grouped_mm(x.device, eff_dtype)
     )
-    return triton_ok or gmm_ok
+    triton_ok = d_model >= 16 and d_routing >= 16 and unit_rank >= 16 and has_triton_cuda()
+    return gmm_ok or triton_ok
 
 
 # ---------------------------------------------------------------------------
 # FLA Triton Gated DeltaNet Backend (exact scale=1.0 parity with SRG)
 # ---------------------------------------------------------------------------
+
+
+def _resolve_fla_dtypes(
+    fn: Any,
+    meta: dict[str, bool],
+    device: torch.device,
+    target_dtype: torch.dtype | None,
+) -> tuple[torch.dtype, torch.dtype]:
+    """Probe the fastest supported (qkv_dtype, beta_dtype) pair for FLA once per GPU/dtype."""
+    if target_dtype not in (torch.bfloat16, torch.float16):
+        return torch.float32, torch.float32
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (int(idx), target_dtype)
+    cached = _FLA_DTYPE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    # Try BF16/FP16 QKV with FP32 beta first, then matching beta dtype, then FP32 fallback.
+    for qkv_dt, beta_dt in ((target_dtype, torch.float32), (target_dtype, target_dtype), (torch.float32, torch.float32)):
+        try:
+            q_p = torch.zeros((1, 16, 2, 16), device=device, dtype=qkv_dt)
+            g_p = torch.zeros((1, 16, 2), device=device, dtype=torch.float32)
+            b_p = torch.zeros((1, 16, 2), device=device, dtype=beta_dt)
+            kw: dict[str, Any] = {"scale": 1.0, "output_final_state": False}
+            if meta.get("has_head_first", False):
+                kw["head_first"] = False
+            _ = fn(q_p, q_p, q_p, g_p, b_p, **kw)
+            _FLA_DTYPE_CACHE[key] = (qkv_dt, beta_dt)
+            return qkv_dt, beta_dt
+        except Exception:
+            continue
+    _FLA_DTYPE_CACHE[key] = (torch.float32, torch.float32)
+    return torch.float32, torch.float32
 
 
 def try_fla_gated_delta_recurrence(
@@ -490,12 +562,14 @@ def try_fla_gated_delta_recurrence(
     *,
     need_final_state: bool,
     zero_initial_state: bool = False,
+    compute_dtype: torch.dtype | None = None,
     backend: str = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Run ``fla.ops.gated_delta_rule.chunk_gated_delta_rule`` with exact SRG math if available.
 
-    Returns ``None`` when unavailable or unsupported for the current tensor shape/mode so
-    the caller falls back transparently to ``_chunkwise_delta_recurrence``.
+    Uses BF16/FP16 Tensor Cores for Q/K/V when ``compute_dtype`` is BF16/FP16 while keeping
+    decay ``g`` in FP32 for recurrence stability. Returns ``None`` when unavailable or
+    unsupported so the caller falls back transparently to ``_chunkwise_delta_recurrence``.
     """
     if backend == "pytorch" or not q.is_cuda or torch.are_deterministic_algorithms_enabled():
         return None
@@ -506,6 +580,8 @@ def try_fla_gated_delta_recurrence(
     bsz, n_h, seq_len, d_h = q.shape
     if seq_len < 16:
         return None
+
+    qkv_dt, beta_dt = _resolve_fla_dtypes(fn, meta, q.device, compute_dtype)
 
     # Handle packed multi-document boundaries via cu_seqlens when starting from zero state (training).
     has_docs = doc_ids is not None
@@ -521,11 +597,11 @@ def try_fla_gated_delta_recurrence(
             starts[:, 1:] = flat_docs[:, 1:] != flat_docs[:, :-1]
         seg_starts = torch.nonzero(starts.reshape(-1), as_tuple=False).squeeze(-1).to(torch.int32)
         cu_seqlens = torch.cat([seg_starts, torch.tensor([total_t], device=q.device, dtype=torch.int32)])
-        q_in = q.transpose(1, 2).reshape(1, total_t, n_h, d_h).contiguous()
-        k_in = k.transpose(1, 2).reshape(1, total_t, n_h, d_h).contiguous()
-        v_in = v.transpose(1, 2).reshape(1, total_t, n_h, d_h).contiguous()
-        g_in = log_alpha.transpose(1, 2).reshape(1, total_t, n_h).contiguous()
-        b_in = beta.transpose(1, 2).reshape(1, total_t, n_h).contiguous()
+        q_in = q.transpose(1, 2).reshape(1, total_t, n_h, d_h).to(qkv_dt).contiguous()
+        k_in = k.transpose(1, 2).reshape(1, total_t, n_h, d_h).to(qkv_dt).contiguous()
+        v_in = v.transpose(1, 2).reshape(1, total_t, n_h, d_h).to(qkv_dt).contiguous()
+        g_in = log_alpha.transpose(1, 2).reshape(1, total_t, n_h).float().contiguous()
+        b_in = beta.transpose(1, 2).reshape(1, total_t, n_h).to(beta_dt).contiguous()
         kwargs: dict[str, Any] = {
             "scale": 1.0,
             "initial_state": None,
@@ -538,14 +614,14 @@ def try_fla_gated_delta_recurrence(
             out_flat, _ = fn(q_in, k_in, v_in, g_in, b_in, **kwargs)
         except Exception:
             return None
-        out = out_flat.view(bsz, seq_len, n_h, d_h).transpose(1, 2).contiguous()
+        out = out_flat.view(bsz, seq_len, n_h, d_h).transpose(1, 2).to(q.dtype).contiguous()
         return out, state
 
-    q_in = q.transpose(1, 2).contiguous()
-    k_in = k.transpose(1, 2).contiguous()
-    v_in = v.transpose(1, 2).contiguous()
-    g_in = log_alpha.transpose(1, 2).contiguous()
-    b_in = beta.transpose(1, 2).contiguous()
+    q_in = q.transpose(1, 2).to(qkv_dt).contiguous()
+    k_in = k.transpose(1, 2).to(qkv_dt).contiguous()
+    v_in = v.transpose(1, 2).to(qkv_dt).contiguous()
+    g_in = log_alpha.transpose(1, 2).float().contiguous()
+    b_in = beta.transpose(1, 2).to(beta_dt).contiguous()
     kwargs = {
         "scale": 1.0,
         "initial_state": state.contiguous(),
@@ -557,5 +633,5 @@ def try_fla_gated_delta_recurrence(
         out_t, final_state = fn(q_in, k_in, v_in, g_in, b_in, **kwargs)
     except Exception:
         return None
-    out = out_t.transpose(1, 2).contiguous()
+    out = out_t.transpose(1, 2).to(q.dtype).contiguous()
     return out, (final_state if final_state is not None else state)

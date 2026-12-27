@@ -484,6 +484,8 @@ class AdharaSRG(nn.Module):
         x_anchor: torch.Tensor | None = None,
         step_idx: int = 0,
         active_token_mask: torch.Tensor | None = None,
+        precomputed_keys: torch.Tensor | None = None,
+        packed_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any],
                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         scale = 1.0 / math.sqrt(max(1.0, float(n_steps_active)))
@@ -523,6 +525,8 @@ class AdharaSRG(nn.Module):
             fixed_members=fixed_members, member_trace=execution,
             key_cache=key_cache,
             active_token_mask=active_token_mask,
+            precomputed_keys=precomputed_keys,
+            packed_weights=packed_weights,
         )
 
         # Scale steady residual core consistently with active routing depth for clean step extrapolation
@@ -675,6 +679,17 @@ class AdharaSRG(nn.Module):
                         next_prelude_cache.append(new_pc)
 
         x_anchor: torch.Tensor | None = x if self.input_inj_proj is not None else None
+        packed_step_cache = (
+            self.unit_pool.prepare_packed_step_cache(x, ablate_transitions=ablate_transitions)
+            if slot_overrides is None
+            else None
+        )
+        pre_keys: torch.Tensor | None = packed_step_cache[0] if packed_step_cache is not None else None
+        packed_w: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = (
+            (packed_step_cache[1], packed_step_cache[2], packed_step_cache[3])
+            if packed_step_cache is not None
+            else None
+        )
 
         op_damping = torch.zeros((bsz, seq_len, self.sequence_ops.n_total), device=device, dtype=torch.float32)
         unit_damping = torch.zeros((bsz, seq_len, self.unit_pool.total_slots), device=device, dtype=torch.float32)
@@ -753,14 +768,22 @@ class AdharaSRG(nn.Module):
                     ud_in: torch.Tensor,
                     accum: torch.Tensor,
                     anc_in: torch.Tensor,
+                    pk_in: torch.Tensor,
+                    ug_in: torch.Tensor,
+                    v_in: torch.Tensor,
+                    e_in: torch.Tensor,
                     _start: int = start_s,
                     _end: int = end_s,
                     _seen: list[bool] = seen,
                     _routes=saved_routes,
+                    _has_packed: bool = (packed_w is not None),
+                    _has_e: bool = (packed_w is not None and packed_w[2] is not None),
                 ) -> tuple[torch.Tensor, ...]:
                     xc, rc, od, ud = x_in, r_in, od_in, ud_in
                     is_initial_pass = not _seen[0]
                     _seen[0] = True
+                    seg_pk = pk_in if _has_packed else None
+                    seg_pw = (ug_in, v_in, (e_in if _has_e else None)) if _has_packed else None
                     for offset, step in enumerate(range(_start, _end)):
                         f_op, f_unit, f_member = (None, None, None) if is_initial_pass else _routes[offset]
                         step_keys: list[torch.Tensor] | None = (
@@ -786,6 +809,8 @@ class AdharaSRG(nn.Module):
                             key_cache=step_keys,
                             x_anchor=(anc_in if self.input_inj_proj is not None else None),
                             step_idx=step,
+                            precomputed_keys=seg_pk,
+                            packed_weights=seg_pw,
                         )
                         if step_keys:
                             self._pending_ckpt_keys = step_keys[0]
@@ -799,8 +824,24 @@ class AdharaSRG(nn.Module):
                     return xc, rc, od, ud, accum
 
                 anc_arg = x_anchor if x_anchor is not None else x.new_zeros(())
+                dummy_t = x.new_zeros(())
+                pk_arg = pre_keys if pre_keys is not None else dummy_t
+                ug_arg = packed_w[0] if packed_w is not None else dummy_t
+                v_arg = packed_w[1] if packed_w is not None else dummy_t
+                e_arg = packed_w[2] if (packed_w is not None and packed_w[2] is not None) else dummy_t
                 x, routing_state, op_damping, unit_damping, readout = grad_checkpoint(
-                    _seg_fn, x, routing_state, op_damping, unit_damping, readout, anc_arg, use_reentrant=False
+                    _seg_fn,
+                    x,
+                    routing_state,
+                    op_damping,
+                    unit_damping,
+                    readout,
+                    anc_arg,
+                    pk_arg,
+                    ug_arg,
+                    v_arg,
+                    e_arg,
+                    use_reentrant=False,
                 )
                 steps_executed = end_s
         else:
@@ -872,6 +913,8 @@ class AdharaSRG(nn.Module):
                         x_anchor=x_anchor,
                         step_idx=s,
                         active_token_mask=(None if mor_all_active else mor_active),
+                        precomputed_keys=pre_keys,
+                        packed_weights=packed_w,
                     )
                     if mor_active is not None and not mor_all_active:
                         mask_3d = mor_active.unsqueeze(-1)
