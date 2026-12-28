@@ -111,6 +111,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prelude-steps", type=int, default=None)
     parser.add_argument("--coda-steps", type=int, default=None)
     parser.add_argument("--input-injection", action="store_true")
+    parser.add_argument("--step-conditioning", dest="step_conditioning", action="store_true", default=None,
+                        help="Enable zero-init per-step phase embeddings for shared core operators")
+    parser.add_argument("--no-step-conditioning", dest="step_conditioning", action="store_false")
     parser.add_argument("--attn-res", dest="attn_res", action="store_true", default=None,
                         help="Enable depth-wise Block Attention Residuals across SRG routing steps")
     parser.add_argument("--no-attn-res", dest="attn_res", action="store_false")
@@ -409,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
                             ("prelude_steps", args.prelude_steps), ("coda_steps", args.coda_steps),
                             ("kernel_backend", args.kernel_backend),
                             ("attn_res_enabled", args.attn_res), ("attn_res_block_size", args.attn_res_block_size),
+                            ("step_conditioning", args.step_conditioning),
                             ("rope_partial_factor", args.rope_partial_factor), ("attn_v_norm", args.attn_v_norm),
                             ("mtp_steps", args.mtp_steps), ("mtp_loss_weight", args.mtp_loss_weight)):
             if value is not None:

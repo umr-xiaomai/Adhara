@@ -84,18 +84,20 @@ def _write_shards(tmp_path: Path, n_tokens: int = 256) -> list[Path]:
 
 
 def test_v4_presets_config_and_anatomy_compliance():
-    for preset, lo_m, hi_m in (("adhara3_0.5b", 300, 750), ("srg_v4_0.5b", 300, 750), ("srg_v4_1.5b", 1000, 2200)):
+    for preset, lo_m, hi_m in (("adhara3_0.5b", 350, 700), ("srg_v4_0.5b", 350, 700), ("srg_v4_1.5b", 1200, 2200)):
         cfg = SRGConfig.from_preset(preset)
         assert cfg.preset_name == preset
-        assert cfg.prelude_steps == 2 and cfg.coda_steps == 2
-        assert cfg.input_injection and cfg.mor_token_exit and cfg.episodic_memory_enabled
-        assert cfg.n_attn_ops == 1 and cfg.n_delta_ops == 1 and cfg.top_k_seq_ops == 2
+        assert cfg.prelude_steps == 4 and cfg.coda_steps == 4
+        assert cfg.input_injection and cfg.step_conditioning and cfg.mor_token_exit and cfg.episodic_memory_enabled
+        assert cfg.n_attn_ops == 2 and cfg.n_delta_ops == 2 and cfg.top_k_seq_ops == 2
+        assert cfg.unit_rank == 128 and cfg.vocab_size == 49152
         assert cfg.attn_res_enabled and cfg.attn_res_block_size == 2
         assert cfg.rope_partial_factor == pytest.approx(0.5) and cfg.attn_v_norm
         assert cfg.mtp_steps == 1 and cfg.mtp_loss_weight == pytest.approx(0.3)
 
-    # Tiny v4.3 model with all upgrades enabled passes strict layerless anatomy check
+    # Tiny v4.4 model with all upgrades enabled passes strict layerless anatomy check
     model = _make_v4_tiny(
+        step_conditioning=True,
         attn_res_enabled=True,
         attn_res_block_size=2,
         rope_partial_factor=0.5,
@@ -105,6 +107,8 @@ def test_v4_presets_config_and_anatomy_compliance():
     )
     anat = anatomy_report(model)
     assert anat["passed"], anat["layered_violations"]
+    assert model.step_embed is not None and torch.equal(model.step_embed, torch.zeros_like(model.step_embed))
+    assert model.step_route_embed is not None and torch.equal(model.step_route_embed, torch.zeros_like(model.step_route_embed))
     x = torch.randint(8, 200, (2, 12))
     active = measured_active_params(model, x)
     assert active["mean_active_params"] > 0
@@ -473,17 +477,28 @@ def test_prope_and_scale_free_v_norm():
 
 
 def test_block_attn_res_kv_cache_grad_ckpt_and_mor():
-    model = _make_v4_tiny(seed=31, n_steps=6, max_steps=8, attn_res_enabled=True, attn_res_block_size=2, halt_threshold=0.5)
+    model = _make_v4_tiny(
+        seed=31,
+        n_steps=6,
+        max_steps=8,
+        step_conditioning=True,
+        attn_res_enabled=True,
+        attn_res_block_size=2,
+        halt_threshold=0.5,
+    )
     assert model.step_attn_res is not None
-    # Zero-initialized depth pseudo-queries start exact zero.
+    assert model.step_embed is not None and model.step_route_embed is not None
+    # Zero-initialized depth pseudo-queries and step embeddings start exact zero.
     assert torch.equal(model.step_attn_res.step_queries, torch.zeros_like(model.step_attn_res.step_queries))
     assert torch.equal(model.step_attn_res.final_query, torch.zeros_like(model.step_attn_res.final_query))
 
-    # Populate non-zero queries and verify incremental KV-cache decoding matches full forward bit-closely.
+    # Populate non-zero queries and step embeddings; verify KV-cache decoding matches full forward bit-closely.
     with torch.no_grad():
         torch.manual_seed(32)
         model.step_attn_res.step_queries.normal_(std=0.4)
         model.step_attn_res.final_query.normal_(std=0.4)
+        model.step_embed.normal_(std=0.1)
+        model.step_route_embed.normal_(std=0.1)
     model.eval()
 
     ids = torch.tensor([[BOS_ID, 20, 21, 22, 23, 24, 25, 26]], dtype=torch.long)
@@ -507,6 +522,8 @@ def test_block_attn_res_kv_cache_grad_ckpt_and_mor():
     assert model.step_attn_res.step_queries.grad is not None and model.step_attn_res.step_queries.grad.abs().sum().item() > 0
     assert model.step_attn_res.final_query.grad is not None and model.step_attn_res.final_query.grad.abs().sum().item() > 0
     assert model.step_attn_res.key_norm.weight.grad is not None
+    assert model.step_embed.grad is not None and model.step_embed.grad.abs().sum().item() > 0
+    assert model.step_route_embed.grad is not None and model.step_route_embed.grad.abs().sum().item() > 0
 
     # MoR early exit works cleanly with Block AttnRes enabled.
     model.eval()

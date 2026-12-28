@@ -675,6 +675,13 @@ class AdharaSRG(nn.Module):
         else:
             self.input_inj_proj = None
             self.input_inj_gate = None
+        if config.step_conditioning:
+            # Zero-initialized per-step phase embeddings let shared core ops specialize across depth.
+            self.step_embed: nn.Parameter | None = nn.Parameter(torch.zeros(config.max_steps, self.d_model))
+            self.step_route_embed: nn.Parameter | None = nn.Parameter(torch.zeros(config.max_steps, self.d_routing))
+        else:
+            self.step_embed = None
+            self.step_route_embed = None
         self.episodic_memory: SRGEpisodicMemoryBank | None = (
             SRGEpisodicMemoryBank(config) if config.episodic_memory_enabled else None
         )
@@ -788,8 +795,18 @@ class AdharaSRG(nn.Module):
             inj_w = (torch.tanh(self.input_inj_gate) * float(self.config.input_injection_scale)).to(x.dtype)
             x = x + inj_w * self.input_inj_proj(x_anchor)
 
+        x_cond = x
+        if self.step_embed is not None:
+            s_i = min(max(0, int(step_idx)), self.step_embed.shape[0] - 1)
+            x_cond = x + self.step_embed[s_i].to(x.dtype)
+        if self.step_route_embed is not None and self.aligned is None:
+            s_i = min(max(0, int(step_idx)), self.step_route_embed.shape[0] - 1)
+            routing_state = F.normalize(
+                routing_state.float() + self.step_route_embed[s_i].float(), p=2.0, dim=-1, eps=1e-6
+            ).to(routing_state.dtype)
+
         dx_seq, dr_seq, next_op_damp, new_step_cache, op_ids = self.sequence_ops.forward_step(
-            x,
+            x_cond,
             routing_state,
             op_damping,
             pos_coords=pos_coords,
@@ -803,7 +820,7 @@ class AdharaSRG(nn.Module):
         )
 
         # Direct and recurrent reads must use the same features and keys.
-        source = routing_state if self.aligned is not None else x + dx_seq * scale
+        source = routing_state if self.aligned is not None else x_cond + dx_seq * scale
         if self.contextual is not None:
             routing_state = self.contextual.fuse(routing_state, source, dr_seq)
         x_for_pool = self.unit_in_norm(source)
@@ -826,7 +843,7 @@ class AdharaSRG(nn.Module):
 
         # Scale steady residual core consistently with active routing depth for clean step extrapolation
         depth_ratio = math.sqrt(float(self.config.n_steps) / max(1.0, float(n_steps_active)))
-        residual_input = source if self.config.sequential_residual and self.aligned is None else x
+        residual_input = source if self.config.sequential_residual and self.aligned is None else x_cond
         if self.config.residual_shift:
             # A single causal tap mixes adjacent features in the shared FFN.
             # Only one position survives a cached decode, reset on document change.
@@ -2178,6 +2195,8 @@ class AdharaSRG(nn.Module):
             + (sum(p.numel() for p in self.coda_ops.parameters()) if self.coda_ops is not None else 0)
             + (sum(p.numel() for p in self.input_inj_proj.parameters()) if self.input_inj_proj is not None else 0)
             + (self.input_inj_gate.numel() if self.input_inj_gate is not None else 0)
+            + (self.step_embed.numel() if self.step_embed is not None else 0)
+            + (self.step_route_embed.numel() if self.step_route_embed is not None else 0)
         )
         episodic_params = (
             sum(p.numel() for p in self.episodic_memory.parameters()) if self.episodic_memory is not None else 0

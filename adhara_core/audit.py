@@ -88,6 +88,10 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
     base = sum(p.numel() for module in shared for p in module.parameters()) + seq.op_keys.numel()
     if model.input_inj_gate is not None:
         base += model.input_inj_gate.numel()
+    if model.step_embed is not None:
+        base += model.step_embed.numel()
+    if model.step_route_embed is not None:
+        base += model.step_route_embed.numel()
     base += (model.tok_emb.weight.numel() if model.lm_head is None
              else model.d_model + model.lm_head.weight.numel())
     cfg = model.config
