@@ -83,6 +83,8 @@ def measured_active_params(model: AdharaSRG, input_ids: torch.Tensor) -> dict[st
         shared.append(model.coda_ops)
     if model.input_inj_proj is not None:
         shared.append(model.input_inj_proj)
+    if model.step_attn_res is not None:
+        shared.append(model.step_attn_res)
     base = sum(p.numel() for module in shared for p in module.parameters()) + seq.op_keys.numel()
     if model.input_inj_gate is not None:
         base += model.input_inj_gate.numel()

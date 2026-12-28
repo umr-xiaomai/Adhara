@@ -101,10 +101,12 @@ def profile_one(
             "seq_ops": 0.0,
             "unit_pool": 0.0,
             "coda": 0.0,
+            "mtp": 0.0,
         }
         orig_seq = model.sequence_ops.forward_step
         orig_unit = model.unit_pool.forward_step
         orig_pack = model.unit_pool.prepare_packed_step_cache
+        orig_mtp = model.mtp_head.compute_loss if model.mtp_head is not None else None
         hooks = []
 
         def _timed(name: str, fn):
@@ -136,6 +138,8 @@ def profile_one(
             model.sequence_ops.forward_step = _timed("seq_ops", orig_seq)  # type: ignore[method-assign]
             model.unit_pool.forward_step = _timed("unit_pool", orig_unit)  # type: ignore[method-assign]
             model.unit_pool.prepare_packed_step_cache = _timed("pack_cache", orig_pack)  # type: ignore[method-assign]
+            if model.mtp_head is not None and orig_mtp is not None:
+                model.mtp_head.compute_loss = _timed("mtp", orig_mtp)  # type: ignore[method-assign]
             if model.prelude_ops is not None:
                 for st in model.prelude_ops:
                     _reg_mod("prelude", st)
@@ -152,6 +156,8 @@ def profile_one(
             model.sequence_ops.forward_step = orig_seq  # type: ignore[method-assign]
             model.unit_pool.forward_step = orig_unit  # type: ignore[method-assign]
             model.unit_pool.prepare_packed_step_cache = orig_pack  # type: ignore[method-assign]
+            if model.mtp_head is not None and orig_mtp is not None:
+                model.mtp_head.compute_loss = orig_mtp  # type: ignore[method-assign]
             for h in hooks:
                 h.remove()
         accounted = sum(timings.values())
@@ -162,6 +168,7 @@ def profile_one(
             "seq_ops_ms": round(timings["seq_ops"], 2),
             "unit_pool_ms": round(timings["unit_pool"], 2),
             "coda_ms": round(timings["coda"], 2),
+            "mtp_ms": round(timings["mtp"], 2),
             "other_emb_lm_ms": round(max(0.0, total_hook_ms - accounted), 2),
         }
 

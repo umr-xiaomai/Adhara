@@ -84,14 +84,25 @@ def _write_shards(tmp_path: Path, n_tokens: int = 256) -> list[Path]:
 
 
 def test_v4_presets_config_and_anatomy_compliance():
-    for preset, lo_m, hi_m in (("srg_v4_0.5b", 300, 750), ("srg_v4_1.5b", 1000, 2200)):
+    for preset, lo_m, hi_m in (("adhara3_0.5b", 300, 750), ("srg_v4_0.5b", 300, 750), ("srg_v4_1.5b", 1000, 2200)):
         cfg = SRGConfig.from_preset(preset)
+        assert cfg.preset_name == preset
         assert cfg.prelude_steps == 2 and cfg.coda_steps == 2
         assert cfg.input_injection and cfg.mor_token_exit and cfg.episodic_memory_enabled
         assert cfg.n_attn_ops == 1 and cfg.n_delta_ops == 1 and cfg.top_k_seq_ops == 2
+        assert cfg.attn_res_enabled and cfg.attn_res_block_size == 2
+        assert cfg.rope_partial_factor == pytest.approx(0.5) and cfg.attn_v_norm
+        assert cfg.mtp_steps == 1 and cfg.mtp_loss_weight == pytest.approx(0.3)
 
-    # Tiny v4 model passes strict layerless anatomy check (zero forbidden layers./blocks./.mlp. keys)
-    model = _make_v4_tiny()
+    # Tiny v4.3 model with all upgrades enabled passes strict layerless anatomy check
+    model = _make_v4_tiny(
+        attn_res_enabled=True,
+        attn_res_block_size=2,
+        rope_partial_factor=0.5,
+        attn_v_norm=True,
+        mtp_steps=2,
+        mtp_loss_weight=0.3,
+    )
     anat = anatomy_report(model)
     assert anat["passed"], anat["layered_violations"]
     x = torch.randint(8, 200, (2, 12))
@@ -432,3 +443,163 @@ def test_native_episodic_memory_dual_gate_hybrid_consolidate_and_cli(tmp_path):
     assert ep_model.online_write_trained is True
     rep_reply = ep_model.reply(ep_tok, "What is my cat named?", max_new_tokens=6, allow_write=False)
     assert "retrieved_episodic_slots" in rep_reply
+
+
+def test_prope_and_scale_free_v_norm():
+    from adhara_core.sequence_ops import apply_mrope, build_text_pos_coords
+
+    torch.manual_seed(7)
+    x = torch.randn(2, 4, 8, 16)
+    pos_a = build_text_pos_coords(2, 8, offset=0, device=x.device)
+    pos_b = build_text_pos_coords(2, 8, offset=123, device=x.device)
+
+    y_a = apply_mrope(x, pos_a, partial_rotary_factor=0.5)
+    y_b = apply_mrope(x, pos_b, partial_rotary_factor=0.5)
+    # Leading 50% (dims 0..7) rotate with position; trailing 50% (dims 8..15) stay position-invariant NoPE.
+    assert not torch.allclose(y_a[..., :8], y_b[..., :8])
+    assert torch.equal(y_a[..., 8:], x[..., 8:])
+    assert torch.equal(y_b[..., 8:], x[..., 8:])
+
+    # Grouped attention path vs ungrouped attention path match under p-RoPE + scale-free V-Norm.
+    m_grp = _make_v4_tiny(seed=19, n_attn_ops=2, n_delta_ops=0, top_k_seq_ops=2, rope_partial_factor=0.5, attn_v_norm=True)
+    m_ung = _make_v4_tiny(seed=19, n_attn_ops=2, n_delta_ops=0, top_k_seq_ops=2, rope_partial_factor=0.5, attn_v_norm=True, fast_dispatch=False)
+    m_ung.load_state_dict(m_grp.state_dict(), strict=True)
+    m_grp.eval()
+    m_ung.eval()
+    ids = torch.tensor([[BOS_ID, 12, 13, 14, 15, 16]], dtype=torch.long)
+    out_g = m_grp(ids, use_cache=False, update_stats=False)["logits"]
+    out_u = m_ung(ids, use_cache=False, update_stats=False)["logits"]
+    assert torch.allclose(out_g, out_u, atol=1e-4), (out_g - out_u).abs().max().item()
+
+
+def test_block_attn_res_kv_cache_grad_ckpt_and_mor():
+    model = _make_v4_tiny(seed=31, n_steps=6, max_steps=8, attn_res_enabled=True, attn_res_block_size=2, halt_threshold=0.5)
+    assert model.step_attn_res is not None
+    # Zero-initialized depth pseudo-queries start exact zero.
+    assert torch.equal(model.step_attn_res.step_queries, torch.zeros_like(model.step_attn_res.step_queries))
+    assert torch.equal(model.step_attn_res.final_query, torch.zeros_like(model.step_attn_res.final_query))
+
+    # Populate non-zero queries and verify incremental KV-cache decoding matches full forward bit-closely.
+    with torch.no_grad():
+        torch.manual_seed(32)
+        model.step_attn_res.step_queries.normal_(std=0.4)
+        model.step_attn_res.final_query.normal_(std=0.4)
+    model.eval()
+
+    ids = torch.tensor([[BOS_ID, 20, 21, 22, 23, 24, 25, 26]], dtype=torch.long)
+    full_logits = model(ids, use_cache=False, update_stats=False)["logits"]
+    prefill = model(ids[:, :5], use_cache=True, update_stats=False)
+    cache = prefill["kv_cache"]
+    chunks = [prefill["logits"]]
+    for t in range(5, ids.shape[1]):
+        step_out = model(ids[:, t : t + 1], kv_cache=cache, use_cache=True, update_stats=False)
+        cache = step_out["kv_cache"]
+        chunks.append(step_out["logits"])
+    inc_logits = torch.cat(chunks, dim=1)
+    assert torch.allclose(full_logits, inc_logits, atol=1e-4), (full_logits - inc_logits).abs().max().item()
+
+    # Gradient checkpointing trains step_queries, final_query, and key_norm cleanly.
+    model.train()
+    model.gradient_checkpointing = True
+    out = model(ids[:, :-1], targets=ids[:, 1:], update_stats=True, halt_loss_weight=0.2)
+    out["loss"].backward()
+    model._flush_pending_ckpt_stats()
+    assert model.step_attn_res.step_queries.grad is not None and model.step_attn_res.step_queries.grad.abs().sum().item() > 0
+    assert model.step_attn_res.final_query.grad is not None and model.step_attn_res.final_query.grad.abs().sum().item() > 0
+    assert model.step_attn_res.key_norm.weight.grad is not None
+
+    # MoR early exit works cleanly with Block AttnRes enabled.
+    model.eval()
+    model.gradient_checkpointing = False
+    with torch.no_grad():
+        model.halt_head.weight.zero_()
+        model.halt_head.bias.fill_(5.0)
+    out_mor = model(ids, adaptive_halt=True, use_cache=True, update_stats=False)
+    assert out_mor["steps_executed"] == 3
+    assert torch.isfinite(out_mor["logits"]).all()
+
+
+def test_mtp_training_doc_boundaries_and_lossless_speculative_decode(tmp_path):
+    model = _make_v4_tiny(
+        seed=43,
+        attn_res_enabled=True,
+        attn_res_block_size=2,
+        rope_partial_factor=0.5,
+        attn_v_norm=True,
+        mtp_steps=2,
+        mtp_loss_weight=0.3,
+    )
+    assert model.mtp_head is not None
+    assert anatomy_report(model)["passed"]
+
+    # Training with gradient_checkpointing=True trains BOTH MTP stages cleanly.
+    model.train()
+    model.gradient_checkpointing = True
+    seq = torch.tensor([[BOS_ID, 15, 16, 17, 18, BOS_ID, 25, 26, 27, 28]], dtype=torch.long)
+    out = model(seq[:, :-1], targets=seq[:, 1:], update_stats=True)
+    assert out["mtp_loss"] is not None and torch.isfinite(out["mtp_loss"])
+    assert out["loss"].item() > out["ce_loss"].item()
+    out["loss"].backward()
+    model._flush_pending_ckpt_stats()
+    for st in model.mtp_head.mtp_stages:
+        assert st.fuse_proj.weight.grad is not None and st.fuse_proj.weight.grad.abs().sum().item() > 0
+
+    # Pure cross-document targets (every token is a new <BOS> doc) must not produce NaN MTP loss.
+    all_bos = torch.full((1, 6), BOS_ID, dtype=torch.long)
+    out_bd = model(all_bos[:, :-1], targets=all_bos[:, 1:], update_stats=False)
+    assert out_bd["mtp_loss"] is None and torch.isfinite(out_bd["loss"])
+
+    # Speculative drafting shapes + bit-exact lossless parity against greedy generate().
+    model.eval()
+    model.gradient_checkpointing = False
+    prompt = [BOS_ID, 20, 21, 22, 23]
+    first_tok, draft_toks, _ = model.speculative_draft(prompt, draft_len=3)
+    assert first_tok.shape == (1, 1) and draft_toks.shape == (1, 3)
+
+    greedy_ref = model.generate(prompt, max_new_tokens=10, temperature=0.0, use_cache=True)
+    spec_out, stats = model.generate_speculative(prompt, max_new_tokens=10, draft_len=3, return_stats=True)
+    assert spec_out == greedy_ref, (spec_out, greedy_ref)
+    assert stats["drafted"] > 0
+
+    # Cold checkpoint round-trip preserves StepAttnRes + MultiTokenPredictor weights bit-exact.
+    tok = ByteBPETokenizer.train_from_texts(["hello world", "speculative decoding"], vocab_size=512)
+    ckpt_dir = tmp_path / "srg_v43_ckpt"
+    model.save_checkpoint(ckpt_dir, tok)
+    reloaded, _ = AdharaSRG.load_checkpoint(ckpt_dir)
+    reloaded.eval()
+    reloaded_spec = reloaded.generate_speculative(prompt, max_new_tokens=10, draft_len=3)
+    assert reloaded_spec == greedy_ref
+
+
+def test_raw_audio_frame_bridge_zero_shock_and_gradients(tmp_path):
+    model = _make_v4_tiny(seed=59)
+    model.eval()
+    model.enable_duplex(tick_ms=80, raw_audio_frame_samples=640)
+    assert model.duplex is not None and model.duplex.raw_audio_bridge is not None
+    assert anatomy_report(model)["passed"]
+
+    u = torch.tensor([[BOS_ID, 20, 21, 22]], dtype=torch.long)
+    a = torch.zeros_like(u)
+    wave = torch.randn(1, 640 * 4)  # 4 frames @ 40 ms
+
+    # Zero-initialized out_proj guarantees exact 0.0 step-0 drift when raw audio is attached.
+    out_text = model.forward_duplex(u, a, update_stats=False)["logits"]
+    out_wave = model.forward_duplex(u, a, user_audio_waveform=wave, update_stats=False)["logits"]
+    assert torch.equal(out_text, out_wave)
+
+    # Gradients flow cleanly into frame_proj and out_proj when training with raw PCM input.
+    model.train()
+    with torch.no_grad():
+        model.duplex.raw_audio_bridge.out_proj.weight.normal_(std=0.05)
+    loss_out = model.forward_duplex(u, a, user_audio_waveform=wave, target_text_ids=u, update_stats=False)
+    loss_out["loss"].backward()
+    assert model.duplex.raw_audio_bridge.frame_proj.weight.grad is not None
+    assert model.duplex.raw_audio_bridge.frame_proj.weight.grad.abs().sum().item() > 0
+
+    # Checkpoint round-trip preserves raw audio bridge config and weights.
+    tok = ByteBPETokenizer.train_from_texts(["hello voice duplex"], vocab_size=512)
+    ckpt_dir = tmp_path / "duplex_raw_audio"
+    model.save_checkpoint(ckpt_dir, tok)
+    reloaded, _ = AdharaSRG.load_checkpoint(ckpt_dir)
+    assert reloaded.duplex is not None and reloaded.duplex.raw_audio_bridge is not None
+    assert reloaded.duplex.raw_audio_bridge.frame_samples == 640

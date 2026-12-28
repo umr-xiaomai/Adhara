@@ -54,6 +54,8 @@ class SRGConfig:
     pos_ndims: int = 3
     max_seq_len: int = 2048
     rope_theta: float = 10000.0
+    rope_partial_factor: float = 1.0  # Proportional M-RoPE (p-RoPE): rotate leading p fraction, leave tail NoPE
+    attn_v_norm: bool = False  # Scale-free RMSNorm on attention values for deep recurrent stability
     attention_window: int = 0
     summary_block: int = 0
     fast_dispatch: bool = False
@@ -72,6 +74,10 @@ class SRGConfig:
     coda_steps: int = 0
     input_injection: bool = False
     input_injection_scale: float = 0.1
+    attn_res_enabled: bool = False  # Depth-wise Block Attention Residuals across SRG routing steps
+    attn_res_block_size: int = 2
+    mtp_steps: int = 0  # Lightweight Multi-Token Prediction lookahead stages (0 disables MTP)
+    mtp_loss_weight: float = 0.3
     mor_token_exit: bool = False
     halt_threshold: float = 0.92
     checkpoint_steps_per_segment: int = 4
@@ -125,11 +131,13 @@ class SRGConfig:
     write_gate_threshold: float = 0.02
     write_context_gate: bool = False
 
-    # Full-duplex dual-stream interface (text today; reserved multi-codebook audio tomorrow)
+    # Full-duplex dual-stream interface (text today; reserved multi-codebook / raw-PCM audio tomorrow)
     duplex_enabled: bool = False
     duplex_tick_ms: int = 80
     duplex_audio_codebooks: int = 0
     duplex_audio_vocab_size: int = 0
+    duplex_raw_audio_frame_samples: int = 0  # Encoder-free 16 kHz raw PCM frame (e.g. 640 = 40 ms)
+    duplex_raw_audio_hop_samples: int = 0
 
     # Native EM-style dual-gate lossless episodic memory (0.0 step-0 drift when empty)
     episodic_memory_enabled: bool = False
@@ -206,6 +214,14 @@ class SRGConfig:
             raise ValueError("n_steps must be >= 1 and max_steps >= n_steps")
         if self.prelude_steps < 0 or self.coda_steps < 0:
             raise ValueError("prelude_steps and coda_steps must be non-negative")
+        if not (0.0 < float(self.rope_partial_factor) <= 1.0):
+            raise ValueError(f"rope_partial_factor must be in (0, 1], got {self.rope_partial_factor}")
+        if self.attn_res_block_size < 1:
+            raise ValueError("attn_res_block_size must be >= 1")
+        if self.mtp_steps < 0:
+            raise ValueError("mtp_steps must be non-negative")
+        if self.mtp_loss_weight < 0.0:
+            raise ValueError("mtp_loss_weight must be non-negative")
         if self.kernel_backend not in ("auto", "pytorch", "triton", "grouped_mm"):
             raise ValueError(f"unknown kernel_backend {self.kernel_backend!r}")
         if self.episodic_memory_enabled:
@@ -222,6 +238,10 @@ class SRGConfig:
                 raise ValueError("duplex_audio_codebooks requires duplex_enabled=True")
             if self.duplex_audio_vocab_size < 2:
                 raise ValueError("duplex_audio_vocab_size must be >= 2 when duplex_audio_codebooks > 0")
+        if self.duplex_raw_audio_frame_samples < 0 or self.duplex_raw_audio_hop_samples < 0:
+            raise ValueError("duplex raw audio frame/hop samples must be non-negative")
+        if self.duplex_raw_audio_frame_samples > 0 and not self.duplex_enabled:
+            raise ValueError("duplex_raw_audio_frame_samples requires duplex_enabled=True")
 
     @property
     def n_seq_ops(self) -> int:
@@ -403,6 +423,8 @@ class SRGConfig:
                 tie_embeddings=True,
                 max_seq_len=32768,
                 rope_theta=1_000_000.0,
+                rope_partial_factor=0.5,
+                attn_v_norm=True,
                 attention_window=4096,
                 summary_block=128,
                 fast_dispatch=True,
@@ -414,6 +436,10 @@ class SRGConfig:
                 coda_steps=2,
                 input_injection=True,
                 input_injection_scale=0.1,
+                attn_res_enabled=True,
+                attn_res_block_size=2,
+                mtp_steps=1,
+                mtp_loss_weight=0.3,
                 mor_token_exit=True,
                 checkpoint_steps_per_segment=2,
                 n_attn_ops=1,
@@ -450,6 +476,8 @@ class SRGConfig:
                 tie_embeddings=True,
                 max_seq_len=65536,
                 rope_theta=1_000_000.0,
+                rope_partial_factor=0.5,
+                attn_v_norm=True,
                 attention_window=4096,
                 summary_block=128,
                 fast_dispatch=True,
@@ -461,6 +489,10 @@ class SRGConfig:
                 coda_steps=2,
                 input_injection=True,
                 input_injection_scale=0.1,
+                attn_res_enabled=True,
+                attn_res_block_size=2,
+                mtp_steps=1,
+                mtp_loss_weight=0.3,
                 mor_token_exit=True,
                 checkpoint_steps_per_segment=2,
                 n_attn_ops=1,
@@ -516,8 +548,13 @@ class SRGConfig:
                 preset_name="scale_10b",
             ),
         }
+        if key == "adhara3_0.5b":
+            params = dict(presets["srg_v4_0.5b"])
+            params["preset_name"] = "adhara3_0.5b"
+            params.update(overrides)
+            return cls(**params)
         if key not in presets:
-            raise ValueError(f"unknown preset {name!r}; expected one of {sorted(presets)}")
+            raise ValueError(f"unknown preset {name!r}; expected one of {sorted([*presets, 'adhara3_0.5b'])}")
         params = dict(presets[key])
         params.update(overrides)
         return cls(**params)

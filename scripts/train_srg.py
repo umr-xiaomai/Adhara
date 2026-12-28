@@ -90,7 +90,7 @@ def _episodes(args: argparse.Namespace, tok: ByteBPETokenizer, length: int) -> l
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train Adhara-SRG from scratch with SSE page expansion")
     parser.add_argument("--preset", type=str, default="verify_0.1b",
-                        help="tiny | small | verify_0.1b | srg_v4_0.5b | srg_v4_1.5b | assistant_1.5b_128k | scale_10b")
+                        help="tiny | small | verify_0.1b | adhara3_0.5b | srg_v4_0.5b | srg_v4_1.5b | assistant_1.5b_128k | scale_10b")
     parser.add_argument("--shards", type=Path, nargs="+", help="Ordered packed int32/uint16 files")
     parser.add_argument("--tokenizer", type=Path)
     parser.add_argument("--resume", type=Path)
@@ -111,6 +111,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prelude-steps", type=int, default=None)
     parser.add_argument("--coda-steps", type=int, default=None)
     parser.add_argument("--input-injection", action="store_true")
+    parser.add_argument("--attn-res", dest="attn_res", action="store_true", default=None,
+                        help="Enable depth-wise Block Attention Residuals across SRG routing steps")
+    parser.add_argument("--no-attn-res", dest="attn_res", action="store_false")
+    parser.add_argument("--attn-res-block-size", type=int, default=None)
+    parser.add_argument("--rope-partial-factor", type=float, default=None,
+                        help="Proportional M-RoPE rotary fraction in (0, 1] (trailing dims remain NoPE)")
+    parser.add_argument("--attn-v-norm", dest="attn_v_norm", action="store_true", default=None,
+                        help="Enable scale-free RMSNorm on attention Value vectors")
+    parser.add_argument("--no-attn-v-norm", dest="attn_v_norm", action="store_false")
+    parser.add_argument("--mtp-steps", type=int, default=None,
+                        help="Number of lightweight Multi-Token Prediction lookahead stages (0 disables MTP)")
+    parser.add_argument("--mtp-loss-weight", type=float, default=None)
     parser.add_argument("--mor-token-exit", action="store_true")
     parser.add_argument("--episodic-memory", action="store_true")
     parser.add_argument("--episodic-file", type=Path, help="JSONL episodes for --stage episodic (teach, query, should_write, is_update)")
@@ -135,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--duplex-tick-ms", type=int, default=80)
     parser.add_argument("--duplex-audio-codebooks", type=int, default=0)
     parser.add_argument("--duplex-audio-vocab-size", type=int, default=0)
+    parser.add_argument("--duplex-raw-audio-frame-samples", type=int, default=0)
+    parser.add_argument("--duplex-raw-audio-hop-samples", type=int, default=0)
     parser.add_argument("--duplex-freeze-backbone", action="store_true")
     parser.add_argument("--duplex-control-weight", type=float, default=1.0)
     parser.add_argument("--duplex-yield-weight", type=float, default=2.0)
@@ -272,6 +286,8 @@ def main(argv: list[str] | None = None) -> int:
             tick_ms=args.duplex_tick_ms,
             audio_codebooks=args.duplex_audio_codebooks if args.duplex_audio_codebooks > 0 else None,
             audio_vocab_size=args.duplex_audio_vocab_size if args.duplex_audio_vocab_size > 0 else None,
+            raw_audio_frame_samples=args.duplex_raw_audio_frame_samples if args.duplex_raw_audio_frame_samples > 0 else None,
+            raw_audio_hop_samples=args.duplex_raw_audio_hop_samples if args.duplex_raw_audio_hop_samples > 0 else None,
         )
         cfg = model.config
         duplex_samples: list[DuplexSample] = []
@@ -391,9 +407,12 @@ def main(argv: list[str] | None = None) -> int:
                             ("unit_rank", args.unit_rank), ("span_search_bands", args.span_search_bands),
                             ("checkpoint_steps_per_segment", args.checkpoint_segment),
                             ("prelude_steps", args.prelude_steps), ("coda_steps", args.coda_steps),
-                            ("kernel_backend", args.kernel_backend)):
+                            ("kernel_backend", args.kernel_backend),
+                            ("attn_res_enabled", args.attn_res), ("attn_res_block_size", args.attn_res_block_size),
+                            ("rope_partial_factor", args.rope_partial_factor), ("attn_v_norm", args.attn_v_norm),
+                            ("mtp_steps", args.mtp_steps), ("mtp_loss_weight", args.mtp_loss_weight)):
             if value is not None:
-                if isinstance(value, int) and name not in ("prelude_steps", "coda_steps") and value < 1:
+                if isinstance(value, int) and not isinstance(value, bool) and name not in ("prelude_steps", "coda_steps", "mtp_steps") and value < 1:
                     parser.error(f"{name} must be positive")
                 options[name] = value
         if args.fast_dispatch:

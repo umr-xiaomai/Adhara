@@ -147,6 +147,50 @@ class AudioCodebookBridge(nn.Module):
         return [head(norm_hidden) for head in self.out_codebook_heads]
 
 
+class RawAudioFrameBridge(nn.Module):
+    """Encoder-free raw audio waveform frame bridge (Gemma-4 Unified style) for low-latency voice duplex.
+
+    Slices raw 16 kHz PCM waveforms into fixed temporal frames (e.g. 640 samples = 40 ms),
+    projects directly into ``d_model`` via a single linear + RMSNorm + zero-initialized residual gate,
+    preserving exact 0.0 step-0 text logit drift when attached to a text-pretrained SRG checkpoint.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        frame_samples: int,
+        hop_samples: int | None = None,
+        norm_eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        if frame_samples < 1:
+            raise ValueError("frame_samples must be positive")
+        self.d_model = int(d_model)
+        self.frame_samples = int(frame_samples)
+        self.hop_samples = int(hop_samples) if (hop_samples is not None and hop_samples > 0) else self.frame_samples
+        self.frame_proj = nn.Linear(self.frame_samples, self.d_model, bias=False)
+        nn.init.normal_(self.frame_proj.weight, std=0.02)
+        self.frame_norm = RMSNorm(self.d_model, eps=norm_eps)
+        self.out_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+
+    def embed_waveform(self, waveform: torch.Tensor) -> torch.Tensor:
+        """Project raw PCM waveform ``(B, L)`` or ``(B, 1, L)`` to ``(B, num_frames, d_model)``."""
+        if waveform.ndim == 3:
+            waveform = waveform.squeeze(1)
+        if waveform.ndim != 2:
+            raise ValueError(f"expected 2D (B, L) or 3D (B, 1, L) waveform, got shape {tuple(waveform.shape)}")
+        length = int(waveform.shape[-1])
+        if length < self.frame_samples:
+            waveform = F.pad(waveform, (0, self.frame_samples - length))
+        else:
+            rem = (length - self.frame_samples) % self.hop_samples
+            if rem != 0:
+                waveform = F.pad(waveform, (0, self.hop_samples - rem))
+        frames = waveform.unfold(dimension=-1, size=self.frame_samples, step=self.hop_samples)
+        return self.out_proj(self.frame_norm(self.frame_proj(frames.to(self.frame_proj.weight.dtype))))
+
+
 # ============================================================================
 # 2. Low-Latency TTS Streaming Sink Interface
 # ============================================================================
@@ -246,6 +290,14 @@ class DuplexBridge(nn.Module):
                 config.duplex_audio_vocab_size,
                 norm_eps=config.norm_eps,
             )
+        self.raw_audio_bridge: RawAudioFrameBridge | None = None
+        if config.duplex_raw_audio_frame_samples > 0:
+            self.raw_audio_bridge = RawAudioFrameBridge(
+                self.d_model,
+                config.duplex_raw_audio_frame_samples,
+                hop_samples=config.duplex_raw_audio_hop_samples or None,
+                norm_eps=config.norm_eps,
+            )
 
     def fuse_inputs(
         self,
@@ -255,6 +307,7 @@ class DuplexBridge(nn.Module):
         *,
         user_audio_codes: torch.Tensor | None = None,
         assistant_prev_audio_codes: torch.Tensor | None = None,
+        user_audio_waveform: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fuse simultaneous user & assistant streams into one (B, T, d_model) SRG input tensor.
 
@@ -288,6 +341,14 @@ class DuplexBridge(nn.Module):
             audio_delta = self.audio_bridge.embed(user_audio_codes, assistant_prev_audio_codes)
             if audio_delta is not None:
                 fused = fused + audio_delta.to(dtype=fused.dtype)
+        if self.raw_audio_bridge is not None and user_audio_waveform is not None:
+            raw_delta = self.raw_audio_bridge.embed_waveform(user_audio_waveform)
+            t_fused = fused.shape[1]
+            if raw_delta.shape[1] < t_fused:
+                raw_delta = F.pad(raw_delta, (0, 0, 0, t_fused - raw_delta.shape[1]))
+            elif raw_delta.shape[1] > t_fused:
+                raw_delta = raw_delta[:, :t_fused, :]
+            fused = fused + raw_delta.to(dtype=fused.dtype)
         return fused, activity
 
     def predict_outputs(self, norm_hidden: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor] | None]:

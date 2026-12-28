@@ -137,6 +137,272 @@ class ResidualCore(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(h)) * self.up_proj(h)) * self.scale
 
 
+class StepAttnRes(nn.Module):
+    """Depth-wise Block Attention Residuals across SRG routing steps (Kimi AttnRes).
+
+    Replaces static uniform residual accumulation with learned zero-initialized
+    per-step pseudo-queries attending over accumulated block deltas along the depth axis.
+    Zero cross-token interaction preserves exact incremental KV-cache equivalence.
+    """
+
+    def __init__(self, max_steps: int, d_model: int, norm_eps: float = 1e-6) -> None:
+        super().__init__()
+        self.max_steps = int(max_steps)
+        self.d_model = int(d_model)
+        # Zero-init queries yield uniform depth weights at step 0 for stable startup.
+        self.step_queries = nn.Parameter(torch.zeros(self.max_steps, self.d_model))
+        self.final_query = nn.Parameter(torch.zeros(self.d_model))
+        self.key_norm = RMSNorm(self.d_model, eps=norm_eps)
+
+    def _aggregate(
+        self,
+        hist_blocks: torch.Tensor,
+        partial: torch.Tensor,
+        in_block: int,
+        query: torch.Tensor,
+    ) -> torch.Tensor:
+        vals = hist_blocks if in_block == 0 else torch.cat([hist_blocks, partial.unsqueeze(0)], dim=0)
+        if vals.shape[0] == 1:
+            return vals[0]
+        keys = self.key_norm(vals)
+        logits = torch.einsum("d,nbtd->nbt", query.float(), keys.float())
+        weights = F.softmax(logits, dim=0).to(vals.dtype)
+        return torch.einsum("nbt,nbtd->btd", weights, vals)
+
+    def aggregate_step(
+        self,
+        hist_blocks: torch.Tensor,
+        partial: torch.Tensor,
+        in_block: int,
+        step_idx: int,
+    ) -> torch.Tensor:
+        idx = min(max(0, int(step_idx)), self.max_steps - 1)
+        return self._aggregate(hist_blocks, partial, in_block, self.step_queries[idx])
+
+    def aggregate_final(
+        self,
+        hist_blocks: torch.Tensor,
+        partial: torch.Tensor,
+        in_block: int,
+    ) -> torch.Tensor:
+        return self._aggregate(hist_blocks, partial, in_block, self.final_query)
+
+
+class MTPStage(nn.Module):
+    """Single lightweight Multi-Token Prediction refinement stage sharing backbone embeddings."""
+
+    def __init__(self, config: SRGConfig, stage_idx: int) -> None:
+        super().__init__()
+        self.d_model = int(config.d_model)
+        self.h_norm = RMSNorm(self.d_model, eps=config.norm_eps)
+        self.e_norm = RMSNorm(self.d_model, eps=config.norm_eps)
+        self.fuse_proj = nn.Linear(self.d_model * 2, self.d_model, bias=False)
+        nn.init.normal_(self.fuse_proj.weight, std=0.02)
+        self.refiner = FixedStageOp(
+            config,
+            stage_id=int(config.prelude_steps) + int(config.coda_steps) + int(stage_idx),
+            use_attn=True,
+            total_stages=max(1, int(config.mtp_steps)),
+        )
+
+    def forward(
+        self,
+        prev_hidden: torch.Tensor,
+        next_tok_emb: torch.Tensor,
+        pos_coords: torch.Tensor,
+        doc_ids: torch.Tensor | None,
+        stage_cache: dict[str, Any] | None = None,
+        *,
+        has_doc_boundary: bool | None = None,
+        need_cache: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        fused = self.fuse_proj(torch.cat([self.h_norm(prev_hidden), self.e_norm(next_tok_emb)], dim=-1))
+        return self.refiner(
+            fused,
+            pos_coords,
+            doc_ids,
+            stage_cache=stage_cache,
+            has_doc_boundary=has_doc_boundary,
+            need_cache=need_cache,
+        )
+
+
+class MultiTokenPredictor(nn.Module):
+    """Lightweight Multi-Token Prediction head for training lookahead and speculative drafting.
+
+    Reuses the main model's token embeddings and output projection so overhead stays tiny,
+    strictly respects <BOS> document boundaries during packed pretraining, and maintains
+    incremental hidden & KV states across multi-step autoregressive drafting.
+    """
+
+    def __init__(self, config: SRGConfig) -> None:
+        super().__init__()
+        self.mtp_steps = int(config.mtp_steps)
+        self.pos_ndims = int(config.pos_ndims)
+        self.mtp_stages = nn.ModuleList([MTPStage(config, stage_idx=i) for i in range(self.mtp_steps)])
+
+    def compute_loss(
+        self,
+        main_hidden: torch.Tensor,
+        targets: torch.Tensor,
+        tok_emb: nn.Embedding,
+        compute_logits_fn: Any,
+        *,
+        pos_coords: torch.Tensor,
+        doc_ids: torch.Tensor | None,
+        target_weights: torch.Tensor | None = None,
+        use_ckpt: bool = False,
+        vocab_size: int,
+    ) -> tuple[torch.Tensor | None, list[torch.Tensor]]:
+        cur_h = main_hidden
+        cur_targets = targets
+        cur_pos = pos_coords
+        cur_docs = doc_ids
+        cur_weights = target_weights
+        stage_losses: list[torch.Tensor] = []
+        stage_logits: list[torch.Tensor] = []
+
+        for stage in self.mtp_stages:
+            if cur_h.shape[1] <= 1:
+                break
+            h_prev = cur_h[:, :-1, :]
+            tok_in = cur_targets[:, :-1]
+            tgt_next = cur_targets[:, 1:]
+            next_pos = cur_pos[:, 1:, :]
+            next_docs = cur_docs[:, 1:] if cur_docs is not None else None
+            next_weights = cur_weights[:, 1:] if cur_weights is not None else None
+
+            valid_in = (tok_in != -100) & (tok_in != PAD_ID)
+            if cur_docs is not None:
+                same_doc = cur_docs[:, :-1] == cur_docs[:, 1:]
+                valid_pair = valid_in & same_doc
+            else:
+                valid_pair = valid_in
+            eff_tgt = torch.where(valid_pair, tgt_next, torch.full_like(tgt_next, -100))
+
+            tok_safe = tok_in.clamp(min=0, max=vocab_size - 1)
+            tok_e = tok_emb(tok_safe).to(h_prev.dtype)
+            has_boundary = (
+                bool(next_docs.shape[1] > 1 and (next_docs[:, 1:] != next_docs[:, :-1]).any())
+                if next_docs is not None
+                else False
+            )
+
+            if use_ckpt:
+                def _mtp_fn(
+                    h_in: torch.Tensor,
+                    e_in: torch.Tensor,
+                    _st: nn.Module = stage,
+                    _pos: torch.Tensor = next_pos,
+                    _docs: torch.Tensor | None = next_docs,
+                    _hb: bool = has_boundary,
+                ) -> torch.Tensor:
+                    y_out, _ = _st(h_in, e_in, _pos, _docs, None, has_doc_boundary=_hb, need_cache=False)
+                    return y_out
+
+                h_mtp = grad_checkpoint(_mtp_fn, h_prev, tok_e, use_reentrant=False)
+            else:
+                h_mtp, _ = stage(
+                    h_prev,
+                    tok_e,
+                    next_pos,
+                    next_docs,
+                    stage_cache=None,
+                    has_doc_boundary=has_boundary,
+                    need_cache=False,
+                )
+
+            logits_k = compute_logits_fn(h_mtp)
+            stage_logits.append(logits_k)
+            flat_logits = logits_k.reshape(-1, vocab_size).float()
+            flat_tgt = eff_tgt.reshape(-1)
+            if next_weights is None:
+                valid_any = bool((flat_tgt != -100).any().item())
+                if valid_any:
+                    stage_losses.append(F.cross_entropy(flat_logits, flat_tgt, ignore_index=-100))
+            else:
+                w_eff = next_weights.reshape(-1).to(flat_logits.dtype) * (flat_tgt != -100).to(flat_logits.dtype)
+                if float(w_eff.sum().item()) > 0.0:
+                    per_tok = F.cross_entropy(flat_logits, flat_tgt, ignore_index=-100, reduction="none")
+                    stage_losses.append((per_tok * w_eff).sum() / w_eff.sum().clamp_min(1.0))
+
+            cur_h = h_mtp
+            cur_targets = eff_tgt
+            cur_pos = next_pos
+            cur_docs = next_docs
+            cur_weights = next_weights
+
+        if not stage_losses:
+            return None, stage_logits
+        return torch.stack(stage_losses).mean(), stage_logits
+
+    @torch.no_grad()
+    def draft(
+        self,
+        last_hidden: torch.Tensor,
+        first_token: torch.Tensor,
+        tok_emb: nn.Embedding,
+        compute_logits_fn: Any,
+        *,
+        draft_len: int,
+        past_pos: int,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Autoregressively draft future tokens while advancing MTP hidden states & KV caches."""
+        bsz = last_hidden.shape[0]
+        device = last_hidden.device
+        n_steps = max(0, int(draft_len))
+        if n_steps == 0:
+            return torch.empty((bsz, 0), device=device, dtype=torch.long), []
+
+        stage_caches: list[dict[str, Any] | None] = [None] * self.mtp_steps
+        cur_h = last_hidden
+        cur_tok = first_token
+        drafted: list[torch.Tensor] = []
+        step_logits: list[torch.Tensor] = []
+
+        for step in range(n_steps):
+            stage_idx = min(step, self.mtp_steps - 1)
+            stage = self.mtp_stages[stage_idx]
+            pos = build_text_pos_coords(
+                bsz,
+                1,
+                offset=int(past_pos) + step,
+                pos_ndims=self.pos_ndims,
+                device=device,
+            )
+            tok_e = tok_emb(cur_tok).to(cur_h.dtype)
+            cur_h, new_sc = stage(
+                cur_h,
+                tok_e,
+                pos,
+                doc_ids=None,
+                stage_cache=stage_caches[stage_idx],
+                has_doc_boundary=False,
+                need_cache=True,
+            )
+            stage_caches[stage_idx] = new_sc
+            logits = compute_logits_fn(cur_h)
+            next_tok = logits[:, -1, :].argmax(dim=-1, keepdim=True)
+            drafted.append(next_tok)
+            step_logits.append(logits)
+            cur_tok = next_tok
+
+        return torch.cat(drafted, dim=1), step_logits
+
+
+def _clone_kv_cache(cache: Any) -> Any:
+    """Deep-clone nested KV / DeltaNet cache dicts so speculative decode can roll back bit-exact."""
+    if isinstance(cache, torch.Tensor):
+        return cache.clone()
+    if isinstance(cache, dict):
+        return {k: _clone_kv_cache(v) for k, v in cache.items()}
+    if isinstance(cache, list):
+        return [_clone_kv_cache(v) for v in cache]
+    if isinstance(cache, tuple):
+        return tuple(_clone_kv_cache(v) for v in cache)
+    return cache
+
+
 class OnlineSlotWriteHead(nn.Module):
     """End-conditioned multi-slot write head for in-place writable-slot Delta updates.
 
@@ -408,6 +674,12 @@ class AdharaSRG(nn.Module):
         self.episodic_memory: SRGEpisodicMemoryBank | None = (
             SRGEpisodicMemoryBank(config) if config.episodic_memory_enabled else None
         )
+        self.step_attn_res: StepAttnRes | None = (
+            StepAttnRes(config.max_steps, self.d_model, config.norm_eps) if config.attn_res_enabled else None
+        )
+        self.mtp_head: MultiTokenPredictor | None = (
+            MultiTokenPredictor(config) if config.mtp_steps > 0 else None
+        )
 
     def enable_duplex(
         self,
@@ -415,6 +687,8 @@ class AdharaSRG(nn.Module):
         tick_ms: int | None = None,
         audio_codebooks: int | None = None,
         audio_vocab_size: int | None = None,
+        raw_audio_frame_samples: int | None = None,
+        raw_audio_hop_samples: int | None = None,
     ) -> DuplexBridge:
         """Attach or upgrade the dual-stream full-duplex bridge on an existing AdharaSRG checkpoint."""
         self.config.duplex_enabled = True
@@ -424,15 +698,29 @@ class AdharaSRG(nn.Module):
             self.config.duplex_audio_codebooks = int(audio_codebooks)
         if audio_vocab_size is not None:
             self.config.duplex_audio_vocab_size = int(audio_vocab_size)
+        if raw_audio_frame_samples is not None:
+            self.config.duplex_raw_audio_frame_samples = int(raw_audio_frame_samples)
+        if raw_audio_hop_samples is not None:
+            self.config.duplex_raw_audio_hop_samples = int(raw_audio_hop_samples)
         self.config.__post_init__()
         dev = self.tok_emb.weight.device
         dtype = self.tok_emb.weight.dtype
-        needs_new = self.duplex is None or (
-            self.config.duplex_audio_codebooks > 0
-            and (
-                self.duplex.audio_bridge is None
-                or self.duplex.audio_bridge.num_codebooks != self.config.duplex_audio_codebooks
-                or self.duplex.audio_bridge.audio_vocab_size != self.config.duplex_audio_vocab_size
+        needs_new = (
+            self.duplex is None
+            or (
+                self.config.duplex_audio_codebooks > 0
+                and (
+                    self.duplex.audio_bridge is None
+                    or self.duplex.audio_bridge.num_codebooks != self.config.duplex_audio_codebooks
+                    or self.duplex.audio_bridge.audio_vocab_size != self.config.duplex_audio_vocab_size
+                )
+            )
+            or (
+                self.config.duplex_raw_audio_frame_samples > 0
+                and (
+                    self.duplex.raw_audio_bridge is None
+                    or self.duplex.raw_audio_bridge.frame_samples != self.config.duplex_raw_audio_frame_samples
+                )
             )
         )
         if needs_new:
@@ -748,6 +1036,17 @@ class AdharaSRG(nn.Module):
         if use_mor:
             mor_active = torch.ones((bsz, seq_len), device=device, dtype=torch.bool)
             mor_steps = torch.zeros((bsz, seq_len), device=device, dtype=torch.float32)
+
+        use_attn_res = self.step_attn_res is not None
+        ar_block_size = max(1, int(self.config.attn_res_block_size))
+        ar_hist: torch.Tensor = x.unsqueeze(0) if use_attn_res else x.new_zeros(())
+        ar_partial: torch.Tensor = torch.zeros_like(x) if use_attn_res else x.new_zeros(())
+        ar_in_block: int = 0
+        mor_halted_x: torch.Tensor | None = torch.zeros_like(x) if (use_mor and use_attn_res) else None
+        mor_ever_halted: torch.Tensor | None = (
+            torch.zeros((bsz, seq_len), device=device, dtype=torch.bool) if (use_mor and use_attn_res) else None
+        )
+
         spans, energies, addresses, histories = [], [], [], []
         span_trace = [] if record_trace and self.config.span_top_k else None
         prev_ctx = kv_cache.get("route") if kv_cache and ctx is not None else None
@@ -760,6 +1059,7 @@ class AdharaSRG(nn.Module):
                 # never trips CheckpointError under non-deterministic GPU/HIP atomic index_add_.
                 seen = [False]
                 saved_routes = []
+                seg_in_block = ar_in_block
 
                 def _seg_fn(
                     x_in: torch.Tensor,
@@ -772,14 +1072,18 @@ class AdharaSRG(nn.Module):
                     ug_in: torch.Tensor,
                     v_in: torch.Tensor,
                     e_in: torch.Tensor,
+                    hb_in: torch.Tensor,
+                    part_in: torch.Tensor,
                     _start: int = start_s,
                     _end: int = end_s,
                     _seen: list[bool] = seen,
                     _routes=saved_routes,
                     _has_packed: bool = (packed_w is not None),
                     _has_e: bool = (packed_w is not None and packed_w[2] is not None),
+                    _init_ib: int = seg_in_block,
                 ) -> tuple[torch.Tensor, ...]:
                     xc, rc, od, ud = x_in, r_in, od_in, ud_in
+                    hb, part, cur_ib = hb_in, part_in, _init_ib
                     is_initial_pass = not _seen[0]
                     _seen[0] = True
                     seg_pk = pk_in if _has_packed else None
@@ -789,7 +1093,9 @@ class AdharaSRG(nn.Module):
                         step_keys: list[torch.Tensor] | None = (
                             [] if (is_initial_pass and do_stats and self._pending_ckpt_keys is None) else None
                         )
-                        xc, rc_next, od, ud, _, op_ids, unit_ids, dispatch, members, _ = self._run_step(
+                        if self.step_attn_res is not None:
+                            xc = self.step_attn_res.aggregate_step(hb, part, cur_ib, step)
+                        xc_next, rc_next, od, ud, _, op_ids, unit_ids, dispatch, members, _ = self._run_step(
                             xc,
                             rc,
                             od,
@@ -812,6 +1118,15 @@ class AdharaSRG(nn.Module):
                             precomputed_keys=seg_pk,
                             packed_weights=seg_pw,
                         )
+                        if self.step_attn_res is not None:
+                            delta_x = xc_next - xc
+                            part = delta_x if cur_ib == 0 else (part + delta_x)
+                            cur_ib += 1
+                            if cur_ib >= ar_block_size:
+                                hb = torch.cat([hb, part.unsqueeze(0)], dim=0)
+                                part = torch.zeros_like(part)
+                                cur_ib = 0
+                        xc = xc_next
                         if step_keys:
                             self._pending_ckpt_keys = step_keys[0]
                         if is_initial_pass:
@@ -820,8 +1135,14 @@ class AdharaSRG(nn.Module):
                                 self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))
                         rc, accum = advance(rc_next, accum, step)
                         if is_initial_pass and train_halt and (step + 1) >= min_halt_step and (step + 1) < n_steps:
-                            halt_states.append((xc.detach(), rc.detach()))
-                    return xc, rc, od, ud, accum
+                            with torch.no_grad():
+                                h_eval = (
+                                    self.step_attn_res.aggregate_final(hb, part, cur_ib)
+                                    if self.step_attn_res is not None
+                                    else xc
+                                )
+                                halt_states.append((h_eval.detach(), rc.detach()))
+                    return xc, rc, od, ud, accum, hb, part
 
                 anc_arg = x_anchor if x_anchor is not None else x.new_zeros(())
                 dummy_t = x.new_zeros(())
@@ -829,7 +1150,7 @@ class AdharaSRG(nn.Module):
                 ug_arg = packed_w[0] if packed_w is not None else dummy_t
                 v_arg = packed_w[1] if packed_w is not None else dummy_t
                 e_arg = packed_w[2] if (packed_w is not None and packed_w[2] is not None) else dummy_t
-                x, routing_state, op_damping, unit_damping, readout = grad_checkpoint(
+                x, routing_state, op_damping, unit_damping, readout, ar_hist, ar_partial = grad_checkpoint(
                     _seg_fn,
                     x,
                     routing_state,
@@ -841,12 +1162,23 @@ class AdharaSRG(nn.Module):
                     ug_arg,
                     v_arg,
                     e_arg,
+                    ar_hist,
+                    ar_partial,
                     use_reentrant=False,
                 )
+                if use_attn_res:
+                    ar_in_block = (ar_in_block + (end_s - start_s)) % ar_block_size
                 steps_executed = end_s
+            if self.step_attn_res is not None:
+                x = self.step_attn_res.aggregate_final(ar_hist, ar_partial, ar_in_block)
         else:
             for s in range(n_steps):
                 s_cache = prev_steps_cache[s] if prev_steps_cache[s] is not None else ({} if use_cache else None)
+                x_step_in = (
+                    self.step_attn_res.aggregate_step(ar_hist, ar_partial, ar_in_block, s)
+                    if self.step_attn_res is not None
+                    else x
+                )
                 if use_ckpt:
                     step_route = []
 
@@ -891,13 +1223,22 @@ class AdharaSRG(nn.Module):
                         return res
 
                     anc_arg = x_anchor if x_anchor is not None else x.new_zeros(())
-                    x, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch, members, probes = grad_checkpoint(
-                        _one_step, x, routing_state, op_damping, unit_damping, anc_arg, use_reentrant=False
+                    x_next, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch, members, probes = grad_checkpoint(
+                        _one_step, x_step_in, routing_state, op_damping, unit_damping, anc_arg, use_reentrant=False
                     )
+                    if self.step_attn_res is not None:
+                        delta_x = x_next - x_step_in
+                        ar_partial = delta_x if ar_in_block == 0 else (ar_partial + delta_x)
+                        ar_in_block += 1
+                        if ar_in_block >= ar_block_size:
+                            ar_hist = torch.cat([ar_hist, ar_partial.unsqueeze(0)], dim=0)
+                            ar_partial = torch.zeros_like(ar_partial)
+                            ar_in_block = 0
+                    x = x_next
                 else:
                     mor_all_active = (mor_active is None) or bool(mor_active.all().item())
                     x_next, r_next, next_od, next_ud, new_sc, op_ids, unit_ids, dispatch, members, probes = self._run_step(
-                        x,
+                        x_step_in,
                         routing_state,
                         op_damping,
                         unit_damping,
@@ -916,6 +1257,16 @@ class AdharaSRG(nn.Module):
                         precomputed_keys=pre_keys,
                         packed_weights=packed_w,
                     )
+                    if self.step_attn_res is not None:
+                        delta_x = x_next - x_step_in
+                        if mor_active is not None and not mor_all_active:
+                            delta_x = torch.where(mor_active.unsqueeze(-1), delta_x, torch.zeros_like(delta_x))
+                        ar_partial = delta_x if ar_in_block == 0 else (ar_partial + delta_x)
+                        ar_in_block += 1
+                        if ar_in_block >= ar_block_size:
+                            ar_hist = torch.cat([ar_hist, ar_partial.unsqueeze(0)], dim=0)
+                            ar_partial = torch.zeros_like(ar_partial)
+                            ar_in_block = 0
                     if mor_active is not None and not mor_all_active:
                         mask_3d = mor_active.unsqueeze(-1)
                         x = torch.where(mask_3d, x_next, x)
@@ -951,7 +1302,12 @@ class AdharaSRG(nn.Module):
                 if mor_active is not None and mor_steps is not None:
                     mor_steps = mor_steps + mor_active.float()
                 if train_halt and steps_executed >= min_halt_step and steps_executed < n_steps:
-                    halt_states.append((x.detach(), routing_state.detach()))
+                    h_eval = (
+                        self.step_attn_res.aggregate_final(ar_hist, ar_partial, ar_in_block)
+                        if self.step_attn_res is not None
+                        else x
+                    )
+                    halt_states.append((h_eval.detach(), routing_state.detach()))
                 if use_cache:
                     next_steps_cache.append(new_sc)
                 if record_trace:
@@ -962,9 +1318,18 @@ class AdharaSRG(nn.Module):
                         trace_probes.append(probes.cpu())
 
                 if adaptive_halt and not self.training and steps_executed >= min_halt_step:
-                    h_prob = torch.sigmoid(self.halt_head(torch.cat([x, routing_state], dim=-1)).squeeze(-1))
+                    cur_x_eval = (
+                        self.step_attn_res.aggregate_final(ar_hist, ar_partial, ar_in_block)
+                        if self.step_attn_res is not None
+                        else x
+                    )
+                    h_prob = torch.sigmoid(self.halt_head(torch.cat([cur_x_eval, routing_state], dim=-1)).squeeze(-1))
                     if use_mor and mor_active is not None:
-                        mor_active = mor_active & (h_prob < float(self.config.halt_threshold))
+                        newly_halted = mor_active & (h_prob >= float(self.config.halt_threshold))
+                        if mor_halted_x is not None and mor_ever_halted is not None and bool(newly_halted.any().item()):
+                            mor_halted_x = torch.where(newly_halted.unsqueeze(-1), cur_x_eval, mor_halted_x)
+                            mor_ever_halted = mor_ever_halted | newly_halted
+                        mor_active = mor_active & (~newly_halted)
                         if not bool(mor_active.any().item()):
                             if use_cache:
                                 # Preserve prior deeper-step caches untouched (MoR selective KV skipping).
@@ -975,6 +1340,13 @@ class AdharaSRG(nn.Module):
                     elif not use_cache:
                         if float(h_prob.mean().item()) >= float(self.config.halt_threshold):
                             break
+
+            if self.step_attn_res is not None:
+                final_ar_x = self.step_attn_res.aggregate_final(ar_hist, ar_partial, ar_in_block)
+                if mor_halted_x is not None and mor_ever_halted is not None and bool(mor_ever_halted.any().item()):
+                    x = torch.where(mor_ever_halted.unsqueeze(-1), mor_halted_x, final_ar_x)
+                else:
+                    x = final_ar_x
 
         # Optional Huginn/LOOM coda sandwich after the recurrent SRG loop.
         next_coda_cache: list[dict[str, Any]] = []
@@ -1013,6 +1385,7 @@ class AdharaSRG(nn.Module):
         ce_loss: torch.Tensor | None = None
         z_loss: torch.Tensor | None = None
         halt_loss: torch.Tensor | None = None
+        mtp_loss: torch.Tensor | None = None
         if targets is not None:
             flat_logits = logits.reshape(-1, self.vocab_size).float()
             flat_targets = targets.reshape(-1)
@@ -1061,12 +1434,28 @@ class AdharaSRG(nn.Module):
                 halt_loss = torch.stack(halt_losses).mean()
                 loss = loss + float(halt_loss_weight) * halt_loss
 
+            if self.mtp_head is not None and float(self.config.mtp_loss_weight) > 0.0 and seq_len > 1:
+                mtp_loss, _ = self.mtp_head.compute_loss(
+                    x,
+                    targets,
+                    self.tok_emb,
+                    self._compute_logits,
+                    pos_coords=pos_coords,
+                    doc_ids=doc_ids,
+                    target_weights=target_weights,
+                    use_ckpt=use_ckpt,
+                    vocab_size=self.vocab_size,
+                )
+                if mtp_loss is not None:
+                    loss = loss + float(self.config.mtp_loss_weight) * mtp_loss
+
         out: dict[str, Any] = {
             "logits": logits,
             "loss": loss,
             "ce_loss": ce_loss,
             "z_loss": z_loss,
             "halt_loss": halt_loss,
+            "mtp_loss": mtp_loss,
             "steps_executed": steps_executed,
         }
         if mor_steps is not None:
@@ -1112,6 +1501,7 @@ class AdharaSRG(nn.Module):
         *,
         user_audio_codes: torch.Tensor | None = None,
         assistant_prev_audio_codes: torch.Tensor | None = None,
+        user_audio_waveform: torch.Tensor | None = None,
         target_text_ids: torch.Tensor | None = None,
         target_actions: torch.Tensor | None = None,
         target_audio_codes: torch.Tensor | None = None,
@@ -1126,7 +1516,7 @@ class AdharaSRG(nn.Module):
         adaptive_halt: bool = False,
         update_stats: bool | None = None,
     ) -> dict[str, Any]:
-        """Simultaneous dual-stream full-duplex forward pass (text today, reserved multi-codebook audio)."""
+        """Simultaneous dual-stream full-duplex forward pass (text today, reserved codec/raw-PCM audio)."""
         if self.duplex is None:
             raise RuntimeError("duplex is not enabled on this model; call model.enable_duplex() first")
         fused, activity = self.duplex.fuse_inputs(
@@ -1135,6 +1525,7 @@ class AdharaSRG(nn.Module):
             assistant_prev_ids,
             user_audio_codes=user_audio_codes,
             assistant_prev_audio_codes=assistant_prev_audio_codes,
+            user_audio_waveform=user_audio_waveform,
         )
         out = self.forward(
             inputs_embeds=fused,
@@ -1443,6 +1834,199 @@ class AdharaSRG(nn.Module):
         return generated
 
     @torch.no_grad()
+    def speculative_draft(
+        self,
+        prompt_ids: list[int] | torch.Tensor,
+        *,
+        draft_len: int = 3,
+        steps_override: int | None = None,
+        kv_cache: dict[str, Any] | None = None,
+        use_cache: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+        """Run one main forward pass and draft `draft_len` lookahead tokens with the MTP head."""
+        if self.mtp_head is None:
+            raise RuntimeError("MTP head is disabled (config.mtp_steps == 0)")
+        was_training = self.training
+        self.eval()
+        device = self.tok_emb.weight.device
+        if isinstance(prompt_ids, torch.Tensor):
+            ids = prompt_ids.to(device=device, dtype=torch.long)
+            if ids.dim() == 1:
+                ids = ids.unsqueeze(0)
+        else:
+            ids = torch.tensor([list(prompt_ids)], device=device, dtype=torch.long)
+
+        past_len = int(kv_cache.get("past_len", 0)) if kv_cache is not None else 0
+        out = self.forward(
+            ids,
+            steps_override=steps_override,
+            kv_cache=kv_cache,
+            use_cache=use_cache,
+            return_hidden=True,
+            update_stats=False,
+        )
+        first_token = out["logits"][:, -1, :].argmax(dim=-1, keepdim=True)
+        last_hidden = out["hidden"][:, -1:, :]
+        draft_tokens, _ = self.mtp_head.draft(
+            last_hidden,
+            first_token,
+            self.tok_emb,
+            self._compute_logits,
+            draft_len=draft_len,
+            past_pos=past_len + ids.shape[1],
+        )
+        if was_training:
+            self.train()
+        return first_token, draft_tokens, out
+
+    @torch.no_grad()
+    def generate_speculative(
+        self,
+        prompt_ids: list[int] | torch.Tensor,
+        *,
+        max_new_tokens: int = 64,
+        draft_len: int = 3,
+        stop_tokens: tuple[int, ...] = (EOS_ID,),
+        steps_override: int | None = None,
+        return_stats: bool = False,
+    ) -> list[int] | tuple[list[int], dict[str, float | int]]:
+        """Exact lossless greedy speculative decoding powered by the native MTP head.
+
+        Guarantees bit-identical token outputs to greedy `generate(temperature=0.0)` while
+        verifying up to `draft_len + 1` tokens in one parallel backbone pass whenever drafts match.
+        """
+        if self.mtp_head is None or draft_len <= 0:
+            gen = self.generate(
+                prompt_ids,
+                max_new_tokens=max_new_tokens,
+                temperature=0.0,
+                stop_tokens=stop_tokens,
+                steps_override=steps_override,
+                use_cache=True,
+            )
+            if return_stats:
+                return gen, {"drafted": 0, "accepted": 0, "backbone_calls": len(gen), "acceptance_rate": 0.0}
+            return gen
+
+        was_training = self.training
+        self.eval()
+        device = self.tok_emb.weight.device
+        if isinstance(prompt_ids, torch.Tensor):
+            ids = prompt_ids.to(device=device, dtype=torch.long)
+            if ids.dim() == 1:
+                ids = ids.unsqueeze(0)
+        else:
+            ids = torch.tensor([list(prompt_ids)], device=device, dtype=torch.long)
+
+        limit = max(0, int(max_new_tokens))
+        generated: list[int] = []
+        total_drafted = 0
+        total_accepted = 0
+        backbone_calls = 0
+
+        if limit > 0:
+            out = self.forward(
+                ids,
+                steps_override=steps_override,
+                use_cache=True,
+                return_hidden=True,
+                update_stats=False,
+            )
+            backbone_calls += 1
+            kv_cache = out["kv_cache"]
+            cur_hidden = out["hidden"][:, -1:, :]
+            cur_id = int(out["logits"][:, -1, :].argmax(dim=-1).item())
+            if cur_id not in stop_tokens:
+                generated.append(cur_id)
+                stopped = False
+                while len(generated) < limit and not stopped:
+                    k_draft = min(int(draft_len), limit - len(generated))
+                    cur_tok_t = torch.tensor([[cur_id]], device=device, dtype=torch.long)
+                    draft_t, _ = self.mtp_head.draft(
+                        cur_hidden,
+                        cur_tok_t,
+                        self.tok_emb,
+                        self._compute_logits,
+                        draft_len=k_draft,
+                        past_pos=int(kv_cache["past_len"]),
+                    )
+                    total_drafted += k_draft
+                    verify_in = torch.cat([cur_tok_t, draft_t], dim=1)  # (1, k_draft + 1)
+                    snap = _clone_kv_cache(kv_cache)
+                    v_out = self.forward(
+                        verify_in,
+                        steps_override=steps_override,
+                        kv_cache=kv_cache,
+                        use_cache=True,
+                        return_hidden=True,
+                        update_stats=False,
+                    )
+                    backbone_calls += 1
+                    v_preds = v_out["logits"][0].argmax(dim=-1).tolist()  # length k_draft + 1
+                    draft_list = draft_t[0].tolist()
+
+                    matched = 0
+                    for idx_d in range(k_draft):
+                        target_tok = int(v_preds[idx_d])
+                        if target_tok == int(draft_list[idx_d]):
+                            matched += 1
+                            if target_tok in stop_tokens:
+                                stopped = True
+                                break
+                            generated.append(target_tok)
+                            if len(generated) >= limit:
+                                stopped = True
+                                break
+                        else:
+                            if target_tok in stop_tokens:
+                                stopped = True
+                            else:
+                                generated.append(target_tok)
+                                cur_id = target_tok
+                            break
+                    else:
+                        # All k_draft tokens matched: emit the bonus token predicted at position k_draft.
+                        if len(generated) < limit:
+                            bonus = int(v_preds[k_draft])
+                            if bonus in stop_tokens:
+                                stopped = True
+                            else:
+                                generated.append(bonus)
+                                cur_id = bonus
+
+                    total_accepted += matched
+                    if stopped or len(generated) >= limit:
+                        break
+                    if matched == k_draft:
+                        kv_cache = v_out["kv_cache"]
+                        cur_hidden = v_out["hidden"][:, k_draft : k_draft + 1, :]
+                    else:
+                        # Replay only the accepted prefix from the snapshot for exact DeltaNet + KV parity.
+                        replay_out = self.forward(
+                            verify_in[:, : matched + 1],
+                            steps_override=steps_override,
+                            kv_cache=snap,
+                            use_cache=True,
+                            return_hidden=True,
+                            update_stats=False,
+                        )
+                        backbone_calls += 1
+                        kv_cache = replay_out["kv_cache"]
+                        cur_hidden = replay_out["hidden"][:, -1:, :]
+
+        if was_training:
+            self.train()
+        if return_stats:
+            rate = (total_accepted / float(total_drafted)) if total_drafted > 0 else 0.0
+            return generated, {
+                "drafted": total_drafted,
+                "accepted": total_accepted,
+                "backbone_calls": backbone_calls,
+                "acceptance_rate": rate,
+            }
+        return generated
+
+    @torch.no_grad()
     def reply(
         self,
         tokenizer: ByteBPETokenizer,
@@ -1545,6 +2129,12 @@ class AdharaSRG(nn.Module):
         episodic_params = (
             sum(p.numel() for p in self.episodic_memory.parameters()) if self.episodic_memory is not None else 0
         )
+        attn_res_params = (
+            sum(p.numel() for p in self.step_attn_res.parameters()) if self.step_attn_res is not None else 0
+        )
+        mtp_params = (
+            sum(p.numel() for p in self.mtp_head.parameters()) if self.mtp_head is not None else 0
+        )
         aux_params = (
             sum(p.numel() for p in self.routing_init.parameters())
             + (sum(p.numel() for p in self.aligned.parameters()) if self.aligned is not None else 0)
@@ -1556,6 +2146,8 @@ class AdharaSRG(nn.Module):
             + (sum(p.numel() for p in self.duplex.parameters()) if self.duplex is not None else 0)
             + sandwich_params
             + episodic_params
+            + attn_res_params
+            + mtp_params
         )
         pool_rep = self.unit_pool.parameter_report()
 

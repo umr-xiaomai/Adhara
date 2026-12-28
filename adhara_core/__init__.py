@@ -29,6 +29,7 @@ from .duplex import (
     DuplexTickResult,
     DuplexTrainConfig,
     DuplexTrainReport,
+    RawAudioFrameBridge,
     SentenceChunkedTextSink,
     TTSStreamSink,
     build_duplex_timeline,
@@ -39,7 +40,7 @@ from .kernels import KERNEL_BACKENDS, backend_capabilities
 from .updater import OfflineUpdater, UpdateReport
 from .skill_location import SkillData, SkillOptions, SkillPlan
 from .skill_training import SkillReport
-from .model import AdharaSRG, FixedStageOp, OnlineSlotWriteHead
+from .model import AdharaSRG, FixedStageOp, MTPStage, MultiTokenPredictor, OnlineSlotWriteHead, StepAttnRes
 from .sequence_ops import DeltaRecurrentOp, LatentAttnOp, SequenceOpPool
 from .tokenizer import ByteBPETokenizer
 from .streaming import TokenShards
@@ -93,7 +94,10 @@ __all__ = [
     "FixedStageOp",
     "KERNEL_BACKENDS",
     "LatentAttnOp",
+    "MTPStage",
+    "MultiTokenPredictor",
     "OfflineUpdater",
+    "RawAudioFrameBridge",
     "SFTTrainConfig",
     "SFTTrainReport",
     "SRGEpisodicMemoryBank",
@@ -102,6 +106,7 @@ __all__ = [
     "SkillOptions",
     "SkillPlan",
     "SkillReport",
+    "StepAttnRes",
     "OnlineSlotWriteHead",
     "PagedUnitPool",
     "SRGConfig",

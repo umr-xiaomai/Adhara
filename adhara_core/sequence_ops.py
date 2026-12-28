@@ -54,14 +54,25 @@ def build_text_pos_coords(
     return coords
 
 
+def _scale_free_v_norm(v: torch.Tensor, eps: float) -> torch.Tensor:
+    """Parameter-free RMSNorm on attention values (Gemma-4 style magnitude bound)."""
+    v_f = v.float()
+    return (v_f * torch.rsqrt(v_f.pow(2).mean(dim=-1, keepdim=True) + eps)).to(v.dtype)
+
+
 def compute_mrope_cos_sin(
     pos_coords: torch.Tensor,
     head_dim: int,
     *,
     theta: float = 10000.0,
+    partial_rotary_factor: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute M-RoPE (cos, sin) tables in FP32 so multiple ops and steps can share them."""
-    half = head_dim // 2
+    """Compute M-RoPE / Proportional M-RoPE (cos, sin) tables in FP32."""
+    if partial_rotary_factor >= 1.0:
+        rotary_dim = int(head_dim)
+    else:
+        rotary_dim = max(2, min(int(head_dim), int(head_dim * float(partial_rotary_factor)) & ~1))
+    half = rotary_dim // 2
     p_dims = pos_coords.shape[-1]
 
     if p_dims >= 3 and half >= 3:
@@ -91,19 +102,27 @@ def apply_mrope(
     *,
     theta: float = 10000.0,
     cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+    partial_rotary_factor: float = 1.0,
 ) -> torch.Tensor:
-    """Apply multi-dimensional rotary position embeddings (M-RoPE) in FP32."""
+    """Apply M-RoPE (or Proportional M-RoPE with trailing NoPE slice) in FP32."""
     _, _, _, head_dim = x.shape
-    half = head_dim // 2
     if cos_sin is None:
-        cos, sin = compute_mrope_cos_sin(pos_coords, head_dim, theta=theta)
+        cos, sin = compute_mrope_cos_sin(
+            pos_coords, head_dim, theta=theta, partial_rotary_factor=partial_rotary_factor
+        )
     else:
         cos, sin = cos_sin
 
+    half = int(cos.shape[-1])
+    rotary_dim = 2 * half
     x_f = x.float()
     x1 = x_f[..., :half]
-    x2 = x_f[..., half:]
-    out = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    x2 = x_f[..., half:rotary_dim]
+    rot = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    if rotary_dim < head_dim:
+        out = torch.cat([rot, x_f[..., rotary_dim:]], dim=-1)
+    else:
+        out = rot
     return out.to(x.dtype)
 
 
@@ -339,6 +358,9 @@ class LatentAttnOp(nn.Module):
         self.n_heads = int(config.attn_heads)
         self.head_dim = int(config.attn_head_dim)
         self.rope_theta = float(config.rope_theta)
+        self.rope_partial_factor = float(config.rope_partial_factor)
+        self.attn_v_norm = bool(config.attn_v_norm)
+        self.norm_eps = float(config.norm_eps)
         self.window = config.attention_window
         self.summary = config.summary_block
         self.decay = config.attention_decay
@@ -402,18 +424,42 @@ class LatentAttnOp(nn.Module):
                 q = self.q_proj(x_sub).view(bsz, eff_act, self.n_heads, self.head_dim).transpose(1, 2)
                 k = self.k_up(z_all).view(bsz, t_kv, self.n_heads, self.head_dim).transpose(1, 2)
                 v = self.v_up(z_all).view(bsz, t_kv, self.n_heads, self.head_dim).transpose(1, 2)
+                if self.attn_v_norm:
+                    v = _scale_free_v_norm(v, self.norm_eps)
 
                 if kv_cos_sin is not None:
                     cos_kv, sin_kv = kv_cos_sin
                     q_abs_idx = (past_len + idx_pad).unsqueeze(1).unsqueeze(-1).expand(bsz, 1, eff_act, cos_kv.shape[-1])
                     q_cs = (torch.gather(cos_kv, dim=2, index=q_abs_idx), torch.gather(sin_kv, dim=2, index=q_abs_idx))
-                    q = apply_mrope(self.q_norm(q), q_pos_coords, theta=self.rope_theta, cos_sin=q_cs)
-                    k = apply_mrope(self.k_norm(k), kv_pos_coords, theta=self.rope_theta, cos_sin=kv_cos_sin)
+                    q = apply_mrope(
+                        self.q_norm(q),
+                        q_pos_coords,
+                        theta=self.rope_theta,
+                        cos_sin=q_cs,
+                        partial_rotary_factor=self.rope_partial_factor,
+                    )
+                    k = apply_mrope(
+                        self.k_norm(k),
+                        kv_pos_coords,
+                        theta=self.rope_theta,
+                        cos_sin=kv_cos_sin,
+                        partial_rotary_factor=self.rope_partial_factor,
+                    )
                 else:
                     idx_p = idx_pad.unsqueeze(-1).expand(bsz, eff_act, q_pos_coords.shape[-1])
                     q_pos_sub = torch.gather(q_pos_coords, dim=1, index=idx_p)
-                    q = apply_mrope(self.q_norm(q), q_pos_sub, theta=self.rope_theta)
-                    k = apply_mrope(self.k_norm(k), kv_pos_coords, theta=self.rope_theta)
+                    q = apply_mrope(
+                        self.q_norm(q),
+                        q_pos_sub,
+                        theta=self.rope_theta,
+                        partial_rotary_factor=self.rope_partial_factor,
+                    )
+                    k = apply_mrope(
+                        self.k_norm(k),
+                        kv_pos_coords,
+                        theta=self.rope_theta,
+                        partial_rotary_factor=self.rope_partial_factor,
+                    )
 
                 q_abs = (past_len + idx_pad).unsqueeze(2)  # (B, eff_act, 1)
                 k_abs = torch.arange(0, t_kv, device=device).view(1, 1, t_kv)
@@ -450,14 +496,38 @@ class LatentAttnOp(nn.Module):
         q = self.q_proj(x_norm).view(bsz, t_q, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_up(z_all).view(bsz, t_kv, self.n_heads, self.head_dim).transpose(1, 2)
         v = self.v_up(z_all).view(bsz, t_kv, self.n_heads, self.head_dim).transpose(1, 2)
+        if self.attn_v_norm:
+            v = _scale_free_v_norm(v, self.norm_eps)
 
         if kv_cos_sin is not None:
             q_cs = (kv_cos_sin[0][:, :, past_len:], kv_cos_sin[1][:, :, past_len:])
-            q = apply_mrope(self.q_norm(q), q_pos_coords, theta=self.rope_theta, cos_sin=q_cs)
-            k = apply_mrope(self.k_norm(k), kv_pos_coords, theta=self.rope_theta, cos_sin=kv_cos_sin)
+            q = apply_mrope(
+                self.q_norm(q),
+                q_pos_coords,
+                theta=self.rope_theta,
+                cos_sin=q_cs,
+                partial_rotary_factor=self.rope_partial_factor,
+            )
+            k = apply_mrope(
+                self.k_norm(k),
+                kv_pos_coords,
+                theta=self.rope_theta,
+                cos_sin=kv_cos_sin,
+                partial_rotary_factor=self.rope_partial_factor,
+            )
         else:
-            q = apply_mrope(self.q_norm(q), q_pos_coords, theta=self.rope_theta)
-            k = apply_mrope(self.k_norm(k), kv_pos_coords, theta=self.rope_theta)
+            q = apply_mrope(
+                self.q_norm(q),
+                q_pos_coords,
+                theta=self.rope_theta,
+                partial_rotary_factor=self.rope_partial_factor,
+            )
+            k = apply_mrope(
+                self.k_norm(k),
+                kv_pos_coords,
+                theta=self.rope_theta,
+                partial_rotary_factor=self.rope_partial_factor,
+            )
 
         if has_doc_split is None:
             doc_split = (
@@ -854,11 +924,18 @@ class SequenceOpPool(nn.Module):
             weight = torch.stack([getattr(op, name).weight for op in ops])
             inv = torch.rsqrt(y.float().square().mean(-1, keepdim=True) + self.config.norm_eps)
             normalized = (y.float() * inv).to(y.dtype) * weight[None, :, None, None].to(y.dtype)
-            return apply_mrope(normalized.flatten(1, 2), coords, theta=ops[0].rope_theta)
+            return apply_mrope(
+                normalized.flatten(1, 2),
+                coords,
+                theta=ops[0].rope_theta,
+                partial_rotary_factor=ops[0].rope_partial_factor,
+            )
 
         q = norm(project("q_proj", x), "q_norm", pos)
         k = norm(project("k_up", z), "k_norm", kv_pos)
         v = project("v_up", z).flatten(1, 2)
+        if ops[0].attn_v_norm:
+            v = _scale_free_v_norm(v, self.config.norm_eps)
         mask = None
         if docs is not None and kv_docs is not None:
             mask = (docs[:, :, None] == kv_docs[:, None]).tril(diagonal=length-t)[:, None]
@@ -1112,7 +1189,12 @@ class SequenceOpPool(nn.Module):
             dx_total, dr_total = self._attention_group(
                 x_norm, z_all, pos_coords, kv_pos, doc_ids, kv_doc, dense_gates, ablate_transitions)
         kv_cs = (
-            compute_mrope_cos_sin(kv_pos, self.attn_ops[0].head_dim, theta=self.attn_ops[0].rope_theta)
+            compute_mrope_cos_sin(
+                kv_pos,
+                self.attn_ops[0].head_dim,
+                theta=self.attn_ops[0].rope_theta,
+                partial_rotary_factor=self.attn_ops[0].rope_partial_factor,
+            )
             if (not grouped and self.n_attn > 0)
             else None
         )
