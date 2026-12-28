@@ -11,13 +11,13 @@ Adhara-SRG 是用 PyTorch 从零训练的自回归语言模型。每个 Token �
 本仓库同时维护两条**职责严格隔离**的技术路线：
 
 - **原生路线 `Adhara-SRG`（`adhara_core/`，命名 `Adhara-<数字>`）**：从零训练的纯 PyTorch 无固定层自路由架构，严格保持零外部 LLM、分词器与数据库依赖；现已覆盖预训练（含面向 L40S 的 v4 预设 `srg_v4_0.5b` / `srg_v4_1.5b`，支持 Huginn/LOOM 前后三明治与输入重注入、MoR 逐 Token 早退、可选 Triton/`torch._grouped_mm` 与 FLA Gated DeltaNet 加速、以及 2/3/4 卡 24h 弹性无缝续训）、SFT（`--stage sft`）、情景写入元训练（`--stage meta`）、原生 EM 双门控无损情节记忆（`--stage episodic`）、局部技能分叉与可选文本全双工（`--stage duplex`，并预留原生语音多码本接口）。
-- **开源嫁接路线 `Adhara-EM`（`adhara_em/`，命名 `Adhara-EM-<模型参数>` / `Adhara3-EM-*`）**：在算力受限时，直接将 Adhara 的持续学习皮层（零初始化跨层共享 `SharedPagedMemoryBank`，支持双门写入/改口覆写及面向千槽容量的神经门控 IDF 词法混合重排；仅看用户输入的 `EMOnlineWriteHead`；零初始化专家残差局部分流 `ResidualBifurcationAdapter`）挂载到**冻结的开源 MoE 或稠密 CausalLM/VLM 基座**上。通过 `adhara_em/backbones/` 模块化插件注册表（`Qwen4MoeBackboneAdapter` + 通用 `BackboneAdapter`）自动适配不同模型家族；支持通过 `--config config/em_presets/*.json`（`35b_a3b_qwen4.json`、`4b_qwen3_1k_mem.json`、`4b_qwen35_1k_mem.json`）或内置 `--preset`（`35b_a3b`、`35b_a3b_q36`、`4b_qwen3`、`4b_qwen3_1k`、`tiny_test`）切换配置。
+- **开源插件路线 `Adhara-EM`（`adhara_em/`，命名 `Adhara-EM-<模型参数>` / `Adhara3-EM-*`）**：在算力受限时，直接将 Adhara 的持续适配模块（零初始化跨层共享 `SharedPagedMemoryBank`，支持双门写入/事实修订覆写及面向千槽容量的稠密粗排门控 IDF 词法混合重排；仅看用户输入的 `EMOnlineWriteHead`；零初始化条件残差局部分流 `ResidualBifurcationAdapter`）挂载到**冻结的开源 MoE 或稠密 CausalLM/VLM 基座**上。通过 `adhara_em/backbones/` 模块化插件注册表（`Qwen4MoeBackboneAdapter` + 通用 `BackboneAdapter`）自动适配不同模型家族；支持通过 `--config config/em_presets/*.json`（`35b_a3b_qwen4.json`、`4b_qwen3_1k_mem.json`、`4b_qwen35_1k_mem.json`）或内置 `--preset`（`35b_a3b`、`35b_a3b_q36`、`4b_qwen3`、`4b_qwen3_1k`、`tiny_test`）切换配置。
 
 | 对比项 | 原生 `Adhara-SRG` (`adhara_core/`) | 开源嫁接 `Adhara-EM` (`adhara_em/`) |
 |---|---|---|
 | 命名规则 | `Adhara-<数字>` | `Adhara-EM-<模型参数>` / `Adhara3-EM-*` |
 | 基座来源 | 从零自研预训练 | 冻结开源 MoE / CausalLM / VLM（仅在 `load_hf_base()` 内惰性导入 `transformers`） |
-| **EM 多了什么** | — | 用约 1% 算力直接获得强双语/代码/推理底座与长上下文；第 0 步 **0.00% 漂移**；单用户独立可携带小脑文件 `brain.pt`（35B-A3B 仅 **22.1 MiB**，4B 预设可扩展至 1,024 可写槽位） |
+| **EM 多了什么** | — | 用约 1% 算力直接获得强双语/代码/推理底座与长上下文；第 0 步 **0.00% 漂移**；单用户独立便携适配包文件 `brain.pt`（35B-A3B 仅 **22.1 MiB**，4B 预设可扩展至 1,024 可写槽位） |
 | **EM 少了什么** | — | 失去无固定层自路由图（退回固定 `L` 层堆叠）、失去逐 Token 动态深度与 `halt_head` 自适应早停、不再拥有从零训练的独立权重与词表 |
 
 ```bash
@@ -30,21 +30,21 @@ python scripts/train_srg.py --stage duplex --model-dir work/sft --duplex-file du
 # Adhara-EM：通过 JSON 预设适配 35B-A3B MoE 或 4B 千槽记忆模型
 python scripts/gen_em_data.py --out-dir work/em_data
 python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode audit
-python scripts/train_adhara_em.py --config config/em_presets/4b_qwen35_1k_mem.json --mode span-router --episodes work/em_data/episodes_train.jsonl --eval-episodes work/em_data/episodes_eval.jsonl --feature-cache work/em_cache.pt --queue-size 1024 --update-weight 0.6 --repel-weight 0.0 --brain-out work/em_brain
+python scripts/train_adhara_em.py --config config/em_presets/4b_qwen35_1k_mem.json --mode span-router --episodes work/em_data/episodes_train.jsonl --eval-episodes work/em_data/episodes_eval.jsonl --feature-cache work/em_cache.pt --queue-size 0 --update-weight 0.6 --repel-weight 0.0 --query-neg-weight 0.75 --self-align-weight 0.30 --sem-preserve-weight 0.20 --brain-out work/em_brain
 python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode skill-evolve --brain-in work/em_brain --skills skills.jsonl --anchors anchors.jsonl --brain-out work/em_brain_v2
 python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode eval --brain-in work/em_brain_v2 --eval-episodes work/em_data/episodes_eval.jsonl
 ```
 
 ### 开源权重发布：`Adhara3-EM-35B-A3B-Qwen4` 与 `Adhara3-EM-4B-Qwen3.5`
 
-两款通过完整盲评与消融验收的 Adhara-EM 开源权重（均支持 `trust_remote_code=True` 自动挂载，Apache-2.0 协议）已同步发布至 Hugging Face 与魔搭社区：
+两款通过完整盲评与消融验收的 Adhara-EM 开源权重（配套技术报告《Adhara-EM：面向冻结大语言模型的轻量插件式持续适配包》，均支持 `trust_remote_code=True` 自动挂载，Apache-2.0 协议；轻量适配包伴随仓沿用 `-BrainPack` 后缀）已同步发布至 Hugging Face 与魔搭社区：
 
-| 发布形态 | 规格与脑包 SHA-256 | Hugging Face | ModelScope（魔搭） |
+| 发布形态 | 规格与适配包 SHA-256 | Hugging Face | ModelScope（魔搭） |
 |---|---|---|---|
-| **`Adhara3-EM-35B-A3B-Qwen4`**（完整自动挂载主仓） | 冻结 `Qwen4-35B-A3B-FP8` + `22.1 MiB` V3.5-ACL `B42` 脑包（`82798643…`） | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4) |
-| **`Adhara3-EM-35B-A3B-Qwen4-BrainPack`**（22.1 MiB 脑包） | 适合本地已有 `Qwen4-35B-A3B-FP8` 的轻量插件脑包 | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack) |
-| **`Adhara3-EM-4B-Qwen3.5`**（完整自动挂载主仓，~8 GiB BF16） | 阶段一 BF16 `Qwen3.5-4B`（297/297 视觉张量零改动）+ `33.86 MiB` V4.3 千槽混合检索脑包（`91673697…`） | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5) | [Hoilai/Adhara3-EM-4B-Qwen3.5](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5) |
-| **`Adhara3-EM-4B-Qwen3.5-BrainPack`**（33.86 MiB 脑包 + 阶段一 LoRA） | 轻量脑包 + 阶段一身份 LoRA 与确定性合并脚本 `merge4.py`（适配本地 `Qwen3.5-4B`） | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack) | [Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack) |
+| **`Adhara3-EM-35B-A3B-Qwen4`**（完整自动挂载主仓） | 冻结 `Qwen4-35B-A3B-FP8` + `22.1 MiB` V3.5-ACL `B42` 适配包（`82798643…`） | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4) |
+| **`Adhara3-EM-35B-A3B-Qwen4-BrainPack`**（22.1 MiB 适配包） | 适合本地已有 `Qwen4-35B-A3B-FP8` 的轻量插件式持续适配包 | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack) |
+| **`Adhara3-EM-4B-Qwen3.5`**（完整自动挂载主仓，~8 GiB BF16） | 阶段一 BF16 `Qwen3.5-4B`（297/297 视觉张量零改动）+ `33.9 MiB` 千槽混合适配包：线上主分支 **V4.4**（`fdec3f0f…`，提问误写率 `0.00%`），历史提交保留论文 **V4.3** 快照（`91673697…`） | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5) | [Hoilai/Adhara3-EM-4B-Qwen3.5](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5) |
+| **`Adhara3-EM-4B-Qwen3.5-BrainPack`**（33.9 MiB 适配包 + 阶段一 LoRA） | 轻量插件式持续适配包 + 阶段一身份 LoRA 与确定性合并脚本 `merge4.py`（适配本地 `Qwen3.5-4B`） | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack) | [Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack) |
 
 ## 安装和运行
 
@@ -67,7 +67,7 @@ python scripts/train_srg.py --stage meta --model-dir work/base --meta-file episo
 ```
 
 - `--stage` 支持 `all | pretrain | sft | meta | duplex | episodic`。`--stage all` 默认先做语言建模，再做 8 步元训练；`--stage pretrain` 只预训练；`--stage sft`、`--stage meta`、`--stage duplex` 与 `--stage episodic` 均从 `--model-dir` 读取原权重和分词器。
-- `--stage episodic` 在冻结 SRG 隐状态上训练原生 EM 风格 `SRGEpisodicMemoryBank`（对称双塔 + null 拒召 + 双门 `write_beta`/`update_beta` 非对称覆写阈值 `0.80/0.97` + 神经门控 IDF 词法混合重排），零基座漂移（`--episodic-file`、`--episodic-epochs`、`--episodic-lr`）。
+- `--stage episodic` 在冻结 SRG 隐状态上训练原生 EM 风格 `SRGEpisodicMemoryBank`（对称双塔 + 拒召空槽 + 双门 `write_beta`/`update_beta` 非对称覆写阈值 `0.80/0.97` + 稠密粗排门控 IDF 词法混合重排），零基座漂移（`--episodic-file`、`--episodic-epochs`、`--episodic-lr`）。
 - **SRG v4 L40S 预训练与 2/3/4 卡弹性续训**：新增 `srg_v4_0.5b`（`499.66M → 811.24M`，计算激活 `166.05M`）与 `srg_v4_1.5b`（`1560.60M → 2724.84M`，计算激活 `415.26M`）预设，集成 Huginn/LOOM 前后三明治与输入重注入（`--prelude-steps`、`--coda-steps`、`--input-injection`）、MoR 逐 Token 早退（`--mor-token-exit`）、零同步 CUDA 分发后端（`--kernel-backend auto|triton|grouped_mm|pytorch` + 可选 `fla` Triton Gated DeltaNet + `--sparse-seq-dispatch`）、跨卡数弹性续训（`--elastic-resume`，在保持全局批大小不变的前提下跨 2/3/4 卡无损恢复 AdamW 动量，并支持 WSD 平台期动态调整总步数）及 24h 抢占前安全存盘（`--max-wall-minutes 1380` + `SIGUSR1`/`SIGTERM`）。配套测速与启动脚本见 `scripts/profile_srg_l40s.py` 与 `scripts/launch_srg_elastic.sh`。
 - `--stage sft` 只监督助手回复（并可通过 `--think-loss-weight` / `--no-supervise-thinking` 控制 `<MEM>` 思考段权重），支持 `--lr-schedule cosine|wsd`、`--halt-loss-weight` 与多卡 `--parallelism ddp|fsdp_zero2|fsdp_zero3`（预训练同样支持 FSDP 与 `--resume-weights-only`）。
 - `--stage duplex` 为已有 SRG 挂载零初始化的 `DuplexBridge`（`duplex_enabled=True`），训练双流文本全双工与四类话权动作（`LISTEN` / `SPEAK` / `BACKCHANNEL` / `YIELD`）。`--duplex-file` 接受每行一条 JSONL（含 `user_text`、`assistant_text`，可选 `interrupt_text`、`interrupt_after_tokens`、`post_interrupt_text`、`backchannel_text`），支持 `--duplex-tick-ms`（默认 `80`）、`--duplex-freeze-backbone`、`--duplex-control-weight`、`--duplex-yield-weight`，以及为未来原生语音预留的 `--duplex-audio-codebooks` 与 `--duplex-audio-vocab-size`。

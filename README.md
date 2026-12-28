@@ -11,7 +11,7 @@ By default, generation uses the current prompt and model weights. Optional bound
 This repository hosts two clearly separated tracks:
 
 - **Native `Adhara-SRG` (`adhara_core/`, named `Adhara-<number>`)**: Pure PyTorch layerless self-routing architecture trained from scratch with zero external LLM, tokenizer, or database libraries. Supports pretraining (including v4 L40S presets `srg_v4_0.5b` / `srg_v4_1.5b` with Huginn/LOOM prelude-coda sandwich, input injection, MoR per-token early exit, optional Triton/`torch._grouped_mm` & FLA Gated DeltaNet acceleration, and elastic 2/3/4-GPU 24h Slurm resume), SFT (`--stage sft`), episodic meta-writing (`--stage meta`), native EM-style dual-gate lossless episodic memory (`--stage episodic`), local skill bifurcation, and opt-in text full-duplex (`--stage duplex`, with reserved voice codebook hooks).
-- **Pragmatic `Adhara-EM` (`adhara_em/`, named `Adhara-EM-<params>` / `Adhara3-EM-*`)**: Low-compute graft that attaches Adhara's continual-learning cortex (zero-initialized cross-layer `SharedPagedMemoryBank` with dual-gate write/update-intent routing and optional coarse-to-fine neural-gated IDF lexical reranking, user-only `EMOnlineWriteHead`, and zero-initialized `ResidualBifurcationAdapter` expert branches) onto frozen open-source **MoE or dense CausalLM/VLM** backbones via the modular `adhara_em/backbones/` plugin registry (`Qwen4MoeBackboneAdapter` + generic `BackboneAdapter`). Model-family presets live under `config/em_presets/` (`35b_a3b_qwen4.json`, `4b_qwen3_1k_mem.json`, `4b_qwen35_1k_mem.json`), alongside built-in `--preset` shortcuts (`35b_a3b`, `35b_a3b_q36`, `4b_qwen3`, `4b_qwen3_1k`, `tiny_test`).
+- **Pragmatic `Adhara-EM` (`adhara_em/`, named `Adhara-EM-<params>` / `Adhara3-EM-*`)**: Low-compute modular attachment that mounts Adhara's continual adaptation module (zero-initialized cross-layer `SharedPagedMemoryBank` with dual-gate write/update-intent routing and optional coarse-to-fine dense-gated IDF lexical reranking, user-only `EMOnlineWriteHead`, and zero-initialized `ResidualBifurcationAdapter` conditional residual branches) onto frozen open-source **MoE or dense CausalLM/VLM** backbones via the modular `adhara_em/backbones/` plugin registry (`Qwen4MoeBackboneAdapter` + generic `BackboneAdapter`). Model-family presets live under `config/em_presets/` (`35b_a3b_qwen4.json`, `4b_qwen3_1k_mem.json`, `4b_qwen35_1k_mem.json`), alongside built-in `--preset` shortcuts (`35b_a3b`, `35b_a3b_q36`, `4b_qwen3`, `4b_qwen3_1k`, `tiny_test`).
 
 | Dimension | Native `Adhara-SRG` (`adhara_core/`) | Pragmatic `Adhara-EM` (`adhara_em/`) |
 |---|---|---|
@@ -30,21 +30,21 @@ python scripts/train_srg.py --stage duplex --model-dir work/sft --duplex-file du
 # Adhara-EM via JSON preset (35B-A3B MoE or 4B dense/VLM 1K-slot memory)
 python scripts/gen_em_data.py --out-dir work/em_data
 python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode audit
-python scripts/train_adhara_em.py --config config/em_presets/4b_qwen35_1k_mem.json --mode span-router --episodes work/em_data/episodes_train.jsonl --eval-episodes work/em_data/episodes_eval.jsonl --feature-cache work/em_cache.pt --queue-size 1024 --update-weight 0.6 --repel-weight 0.0 --brain-out work/em_brain
+python scripts/train_adhara_em.py --config config/em_presets/4b_qwen35_1k_mem.json --mode span-router --episodes work/em_data/episodes_train.jsonl --eval-episodes work/em_data/episodes_eval.jsonl --feature-cache work/em_cache.pt --queue-size 0 --update-weight 0.6 --repel-weight 0.0 --query-neg-weight 0.75 --self-align-weight 0.30 --sem-preserve-weight 0.20 --brain-out work/em_brain
 python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode skill-evolve --brain-in work/em_brain --skills skills.jsonl --anchors anchors.jsonl --brain-out work/em_brain_v2
 python scripts/train_adhara_em.py --config config/em_presets/35b_a3b_qwen4.json --mode eval --brain-in work/em_brain_v2 --eval-episodes work/em_data/episodes_eval.jsonl
 ```
 
 ### Open-Weight Releases: `Adhara3-EM-35B-A3B-Qwen4` & `Adhara3-EM-4B-Qwen3.5`
 
-Both verified Adhara-EM releases (with `trust_remote_code=True` auto-mount) are available on Hugging Face and ModelScope under Apache-2.0:
+Both verified Adhara-EM releases (accompanying *Adhara-EM: A Plug-in Continual Adaptation Package for Frozen Large Language Models*, with `trust_remote_code=True` auto-mount) are available on Hugging Face and ModelScope under Apache-2.0 (adapter-only companion repos use the `-BrainPack` suffix):
 
-| Distribution | Spec / Brain Pack SHA-256 | Hugging Face | ModelScope |
+| Distribution | Spec / Adapter Package SHA-256 | Hugging Face | ModelScope |
 |---|---|---|---|
 | **`Adhara3-EM-35B-A3B-Qwen4`** (Full Auto-Mount) | Frozen `Qwen4-35B-A3B-FP8` + `22.1 MiB` V3.5-ACL `B42` (`82798643…`) | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4) |
-| **`Adhara3-EM-35B-A3B-Qwen4-BrainPack`** (22.1 MiB) | Plug-in Brain Pack for local `Qwen4-35B-A3B-FP8` | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack) |
-| **`Adhara3-EM-4B-Qwen3.5`** (Full Auto-Mount, ~8 GiB BF16) | Stage-1 BF16 `Qwen3.5-4B` (297/297 vision intact) + `33.86 MiB` V4.3 `Q0_s42` 2K-slot hybrid pack (`91673697…`) | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5) | [Hoilai/Adhara3-EM-4B-Qwen3.5](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5) |
-| **`Adhara3-EM-4B-Qwen3.5-BrainPack`** (33.86 MiB + LoRA) | Plug-in Brain Pack + Stage-1 Identity LoRA & deterministic `merge4.py` for local `Qwen3.5-4B` | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack) | [Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack) |
+| **`Adhara3-EM-35B-A3B-Qwen4-BrainPack`** (22.1 MiB) | Plug-in continual adaptation package for local `Qwen4-35B-A3B-FP8` | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack) |
+| **`Adhara3-EM-4B-Qwen3.5`** (Full Auto-Mount, ~8 GiB BF16) | Stage-1 BF16 `Qwen3.5-4B` (297/297 vision intact) + `33.9 MiB` 2K-slot hybrid package: live **V4.4** (`fdec3f0f…`, 0.00% query false-write) & sealed paper **V4.3** (`91673697…`) in git history | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5) | [Hoilai/Adhara3-EM-4B-Qwen3.5](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5) |
+| **`Adhara3-EM-4B-Qwen3.5-BrainPack`** (33.9 MiB + LoRA) | Plug-in continual adaptation package + Stage-1 Identity LoRA & deterministic `merge4.py` for local `Qwen3.5-4B` | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack) | [Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack) |
 
 ## Run locally
 
