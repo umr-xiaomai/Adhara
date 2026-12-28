@@ -472,6 +472,7 @@ def train_with_expansion(
                             steps_override=steps_ov,
                             update_stats=True,
                             use_cache=False,
+                            return_logits=False,
                             halt_loss_weight=train_cfg.halt_loss_weight,
                         )
                         loss = out["loss"] / train_cfg.grad_accum
@@ -712,6 +713,7 @@ def train_sft(
                         steps_override=steps_ov,
                         update_stats=True,
                         use_cache=False,
+                        return_logits=False,
                         halt_loss_weight=sft_cfg.halt_loss_weight,
                     )
                     loss = out["loss"] / sft_cfg.grad_accum

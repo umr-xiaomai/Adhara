@@ -27,7 +27,14 @@ import torch.nn.functional as F
 
 from .config import SRGConfig
 from .bifurcation import BifurcationChildren, reference_dispatch
-from .kernels import can_use_fast_grouped_unit_kernel, grouped_linear_packed, grouped_linear_pages
+from .kernels import (
+    can_use_fast_grouped_unit_kernel,
+    fused_norm_swiglu_gate,
+    grouped_linear_gather,
+    grouped_linear_packed,
+    grouped_linear_pages,
+    grouped_linear_scatter_add,
+)
 
 
 class SpanRows(nn.Module):
@@ -583,15 +590,15 @@ class PagedUnitPool(nn.Module):
         self,
         *,
         precomputed_keys: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int, bool]]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int, bool]]:
         all_keys = (
             precomputed_keys
             if precomputed_keys is not None
             else torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0)
         )
         all_bias = torch.cat([p.balance_bias.float() for p in self.pages], dim=0)
-        # Cache static mask tensors and active/pair counts separately from balance_bias so
-        # per-step balance updates never force a GPU->CPU .tolist() synchronization.
+        # Cache static mask tensors, writable indices, and active/pair counts separately from
+        # balance_bias so per-step balance updates never force a GPU->CPU .tolist() sync.
         bufs = [
             t
             for p in self.pages
@@ -599,12 +606,13 @@ class PagedUnitPool(nn.Module):
         ]
         stamp = tuple((t.device, t.data_ptr(), t._version) for t in bufs if not t.is_inference())
         if len(stamp) == len(bufs) and self._meta_cache is not None and self._meta_cache[0] == stamp:
-            all_active, all_pairs, all_writable, counts_meta = self._meta_cache[1]
-            return all_keys, all_bias, all_active, all_pairs, all_writable, counts_meta
+            all_active, all_pairs, all_writable, writable_indices, counts_meta = self._meta_cache[1]
+            return all_keys, all_bias, all_active, all_pairs, all_writable, writable_indices, counts_meta
 
         all_active = torch.cat([p.active_mask for p in self.pages], dim=0)
         all_pairs = torch.cat([p.paired_global_id for p in self.pages], dim=0)
         all_writable = torch.cat([p.writable_mask for p in self.pages], dim=0)
+        writable_indices = torch.nonzero(all_active & all_writable, as_tuple=False).squeeze(-1)
         total_slots = all_keys.shape[0]
         has_pair = (all_pairs >= 0) & (all_pairs < total_slots)
         n_writable_act, n_locked_act, paired = torch.stack(
@@ -612,8 +620,8 @@ class PagedUnitPool(nn.Module):
         ).tolist()
         counts_meta = (int(n_writable_act), int(n_locked_act), bool(paired))
         if len(stamp) == len(bufs):
-            self._meta_cache = (stamp, (all_active, all_pairs, all_writable, counts_meta))
-        return all_keys, all_bias, all_active, all_pairs, all_writable, counts_meta
+            self._meta_cache = (stamp, (all_active, all_pairs, all_writable, writable_indices, counts_meta))
+        return all_keys, all_bias, all_active, all_pairs, all_writable, writable_indices, counts_meta
 
     def _resolve_exclusion_pairs(
         self,
@@ -663,12 +671,12 @@ class PagedUnitPool(nn.Module):
         x_sample: torch.Tensor,
         *,
         ablate_transitions: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
-        """Build once-per-forward fused BF16/FP16 unit weights and normalized routing keys.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Build once-per-forward fused BF16/FP16 UG and VE weight banks plus routing keys.
 
-        Reusing ``(all_keys, ug_all, v_all, e_all)`` across all ``n_steps`` recurrent routing
-        steps eliminates repeated FP32->BF16 weight casting (8x-16x less HBM traffic) and
-        fuses ``U`` and ``G`` into a single CUTLASS ``torch._grouped_mm`` call.
+        Reusing ``(all_keys, ug_all, ve_all, keys_lowp)`` across all ``n_steps`` recurrent routing
+        steps eliminates repeated FP32->BF16 weight casting, fuses ``U+G`` and ``V+E`` into
+        single gather/scatter-add Triton launches, and enables BF16 Tensor Core routing scores.
         """
         if not self.config.fast_dispatch or len(self.bifurcation_children) > 0:
             return None
@@ -687,62 +695,67 @@ class PagedUnitPool(nn.Module):
             else x_sample.dtype
         )
         all_keys = torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0)
+        keys_lowp = all_keys.to(matmul_dtype)
         ug_all = torch.cat([torch.cat((p.U.to(matmul_dtype), p.G.to(matmul_dtype)), dim=1) for p in self.pages], dim=0)
-        v_all = torch.cat([p.V.to(matmul_dtype) for p in self.pages], dim=0)
-        e_all = None if ablate_transitions else torch.cat([p.E.to(matmul_dtype) for p in self.pages], dim=0)
-        return all_keys, ug_all, v_all, e_all
+        if ablate_transitions:
+            ve_all = torch.cat([p.V.to(matmul_dtype) for p in self.pages], dim=0)
+        else:
+            ve_all = torch.cat([torch.cat((p.V.to(matmul_dtype), p.E.to(matmul_dtype)), dim=1) for p in self.pages], dim=0)
+        return all_keys, ug_all, ve_all, keys_lowp
 
     def _zero_sync_kernel_dispatch(self, x, ids, gates, ablate, *, packed_weights=None):
-        """Zero-CPU-sync grouped unit execution via Triton Grouped GEMM or native torch._grouped_mm."""
+        """Zero-CPU-sync fused gather-UG + norm-SwiGLU-gate + scatter-add VE dispatch."""
         n, k = ids.shape
         flat = ids.flatten()
-        order = flat.to(torch.int32).argsort() if x.is_cuda else flat.argsort()
-        counts = flat.new_zeros(self.total_slots).scatter_add_(0, flat, torch.ones_like(flat))
+        if x.is_cuda:
+            order = flat.to(torch.int16).argsort() if self.total_slots <= 32767 else flat.to(torch.int32).argsort()
+        else:
+            order = flat.argsort()
+        counts = torch.bincount(flat, minlength=self.total_slots)
         offs = counts.cumsum(0).to(torch.int32)
-        tokens = order // k
+        tokens = (order // k).to(torch.int32)
 
         acc_dtype = torch.float32 if (x.is_cuda and x.dtype in (torch.bfloat16, torch.float16)) else x.dtype
         matmul_dtype = x.dtype
         if x.is_cuda and torch.is_autocast_enabled():
             matmul_dtype = torch.get_autocast_dtype("cuda")
 
-        x_sorted = x.to(matmul_dtype).index_select(0, tokens)
-        g_sorted = gates.flatten().to(matmul_dtype).index_select(0, order).unsqueeze(-1)
-
+        g_sorted = gates.flatten().to(matmul_dtype).index_select(0, order)
         backend = self.config.kernel_backend
-        if packed_weights is not None:
-            ug_all, v_all, e_all = packed_weights
-            ug_out = grouped_linear_packed(x_sorted, offs, ug_all, backend=backend)
-            a1, a2 = ug_out.chunk(2, dim=-1)
-            # Keep normalized activation in matmul_dtype (BF16/FP16) so V and E run on Tensor Cores
-            # without upcasting v_all/e_all back to FP32 on every step.
-            h = F.normalize(F.silu(a2.float()) * a1.float(), dim=-1, eps=1e-6).to(matmul_dtype) * g_sorted
-            values = grouped_linear_packed(h, offs, v_all, backend=backend)
-            dx = torch.zeros((n, self.d_model), device=x.device, dtype=acc_dtype)
-            dx.index_add_(0, tokens, values.to(acc_dtype))
-            dr = torch.zeros((n, self.d_routing), device=x.device, dtype=acc_dtype)
-            if not ablate and e_all is not None:
-                change = grouped_linear_packed(h, offs, e_all, backend=backend)
-                dr.index_add_(0, tokens, change.to(acc_dtype))
-            return dx.to(x.dtype), dr.to(x.dtype)
 
+        if packed_weights is not None:
+            ug_all, ve_all = packed_weights
+            x_mm = x if x.dtype == matmul_dtype else x.to(matmul_dtype)
+            # Gather-in-kernel UG eliminates [M, d_model] x_sorted allocation & HBM traffic.
+            ug_out = grouped_linear_gather(x_mm, tokens, offs, ug_all, backend=backend)
+            # Single-kernel fused SwiGLU + L2-Normalize + scalar gate in FP32 registers.
+            h = fused_norm_swiglu_gate(ug_out, g_sorted, eps=1e-6, backend=backend)
+            # Fused VE scatter-add-in-kernel eliminates [M, d_model] values & FP32 cast buffers.
+            ve_acc = grouped_linear_scatter_add(h, tokens, offs, ve_all, n, backend=backend)
+            if ablate or ve_all.shape[1] == self.d_model:
+                dr = torch.zeros((n, self.d_routing), device=x.device, dtype=x.dtype)
+                return ve_acc.to(x.dtype), dr
+            dx_acc, dr_acc = ve_acc.split((self.d_model, self.d_routing), dim=-1)
+            return dx_acc.to(x.dtype), dr_acc.to(x.dtype)
+
+        x_sorted = x.to(matmul_dtype).index_select(0, tokens.long())
         u_pages = tuple(p.U for p in self.pages)
         g_pages = tuple(p.G for p in self.pages)
         v_pages = tuple(p.V for p in self.pages)
 
         a1 = grouped_linear_pages(x_sorted, offs, u_pages, backend=backend)
         a2 = grouped_linear_pages(x_sorted, offs, g_pages, backend=backend)
-        h = F.normalize(F.silu(a2.float()) * a1.float(), dim=-1, eps=1e-6).to(matmul_dtype) * g_sorted
+        h = (F.normalize(F.silu(a2.float()) * a1.float(), p=2.0, dim=-1, eps=1e-6) * g_sorted.unsqueeze(-1).float()).to(matmul_dtype)
 
         values = grouped_linear_pages(h, offs, v_pages, backend=backend)
         dx = torch.zeros((n, self.d_model), device=x.device, dtype=acc_dtype)
-        dx.index_add_(0, tokens, values.to(acc_dtype))
+        dx.index_add_(0, tokens.long(), values.to(acc_dtype))
 
         dr = torch.zeros((n, self.d_routing), device=x.device, dtype=acc_dtype)
         if not ablate:
             e_pages = tuple(p.E for p in self.pages)
             change = grouped_linear_pages(h, offs, e_pages, backend=backend)
-            dr.index_add_(0, tokens, change.to(acc_dtype))
+            dr.index_add_(0, tokens.long(), change.to(acc_dtype))
         return dx.to(x.dtype), dr.to(x.dtype)
 
     def _grouped_dispatch(self, x, ids, gates, ablate, *, packed_weights=None):
@@ -929,15 +942,16 @@ class PagedUnitPool(nn.Module):
         key_cache: list[torch.Tensor] | None = None,
         active_token_mask: torch.Tensor | None = None,
         precomputed_keys: torch.Tensor | None = None,
-        packed_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
+        precomputed_keys_lowp: torch.Tensor | None = None,
+        packed_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Execute one routing step across the unified paged unit pool."""
         bsz, seq_len, _ = x_norm.shape
         device = x_norm.device
         dtype = x_norm.dtype
 
-        all_keys, all_bias, all_active, all_pairs, all_writable, counts_meta = self._collect_routing_tensors(
-            precomputed_keys=precomputed_keys
+        all_keys, all_bias, all_active, all_pairs, all_writable, writable_indices, counts_meta = (
+            self._collect_routing_tensors(precomputed_keys=precomputed_keys)
         )
         if key_cache is not None and not key_cache:
             key_cache.append(all_keys.detach())
@@ -945,7 +959,19 @@ class PagedUnitPool(nn.Module):
         if unit_damping.shape[-1] < total_slots:
             unit_damping = F.pad(unit_damping, (0, total_slots - unit_damping.shape[-1]), value=0.0)
 
-        raw_cos = torch.matmul(routing_state.float(), all_keys.transpose(0, 1))
+        if (
+            x_norm.is_cuda
+            and self.config.fast_dispatch
+            and precomputed_keys_lowp is not None
+            and not slot_overrides
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            raw_cos = torch.matmul(
+                routing_state.to(precomputed_keys_lowp.dtype),
+                precomputed_keys_lowp.transpose(0, 1),
+            ).float()
+        else:
+            raw_cos = torch.matmul(routing_state.float(), all_keys.transpose(0, 1))
 
         if slot_overrides:
             raw_cos = raw_cos.clone()
@@ -1012,9 +1038,12 @@ class PagedUnitPool(nn.Module):
                 k_l = min(k_eff - k_w, n_locked_act)
                 if k_w > 0 and k_l > 0:
                     scores_locked = scores.masked_fill(~active_locked_mask.view(1, 1, total_slots), float("-inf"))
-                    scores_writable = scores.masked_fill(~active_writable_mask.view(1, 1, total_slots), float("-inf"))
                     _, top_l = torch.topk(scores_locked, k=k_l, dim=-1)
-                    _, top_w = torch.topk(scores_writable, k=k_w, dim=-1)
+                    # Narrow writable topk directly over the small active writable subset instead of
+                    # allocating a second full-width [B, T, total_slots] masked copy.
+                    w_scores = scores.index_select(-1, writable_indices)
+                    _, rel_w = torch.topk(w_scores, k=k_w, dim=-1)
+                    top_w = writable_indices[rel_w]
                     top_idx = torch.cat([top_l, top_w], dim=-1)
                 else:
                     _, top_idx = torch.topk(scores, k=k_eff, dim=-1)

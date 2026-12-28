@@ -603,3 +603,129 @@ def test_raw_audio_frame_bridge_zero_shock_and_gradients(tmp_path):
     reloaded, _ = AdharaSRG.load_checkpoint(ckpt_dir)
     assert reloaded.duplex is not None and reloaded.duplex.raw_audio_bridge is not None
     assert reloaded.duplex.raw_audio_bridge.frame_samples == 640
+
+
+def test_v44_fused_kernels_gather_scatter_swiglu_and_chunked_ce_parity():
+    from adhara_core.kernels import (
+        chunked_linear_ce_zloss,
+        fused_norm_swiglu_gate,
+        grouped_linear_gather,
+        grouped_linear_scatter_add,
+    )
+
+    torch.manual_seed(71)
+    n_tok, k_top, e_cnt, d_model, r_dim, d_route = 10, 3, 6, 32, 24, 16  # r_dim=24 tests non-power-of-2
+    x_ref = torch.randn(n_tok, d_model, requires_grad=True)
+    ids = torch.randint(0, e_cnt, (n_tok, k_top))
+    gates_ref = torch.rand(n_tok, k_top, requires_grad=True)
+    ug_ref = torch.randn(e_cnt, 2 * r_dim, d_model, requires_grad=True)
+    ve_ref = torch.randn(e_cnt, d_model + d_route, r_dim, requires_grad=True)
+
+    # Explicit reference via materialized x_sorted and values
+    flat = ids.flatten()
+    order = flat.argsort()
+    counts = torch.bincount(flat, minlength=e_cnt)
+    offs = counts.cumsum(0).to(torch.int32)
+    tokens = (order // k_top).to(torch.int32)
+
+    x_sorted = x_ref.index_select(0, tokens.long())
+    g_sorted_ref = gates_ref.flatten().index_select(0, order)
+    ends = offs.tolist()
+    ug_parts = []
+    prev = 0
+    for e, end in enumerate(ends):
+        if end > prev:
+            ug_parts.append(x_sorted[prev:end] @ ug_ref[e].T)
+        prev = end
+    ug_out_ref = torch.cat(ug_parts, dim=0)
+    a1, a2 = ug_out_ref.chunk(2, dim=-1)
+    h_ref = torch.nn.functional.normalize(torch.nn.functional.silu(a2) * a1, p=2.0, dim=-1, eps=1e-6) * g_sorted_ref.unsqueeze(-1)
+    ve_parts = []
+    prev = 0
+    for e, end in enumerate(ends):
+        if end > prev:
+            ve_parts.append(h_ref[prev:end] @ ve_ref[e].T)
+        prev = end
+    ve_sorted_ref = torch.cat(ve_parts, dim=0)
+    out_ref = torch.zeros(n_tok, d_model + d_route)
+    out_ref.index_add_(0, tokens.long(), ve_sorted_ref)
+
+    # Fused gather -> fused_norm_swiglu_gate -> scatter_add path
+    x_test = x_ref.detach().clone().requires_grad_(True)
+    gates_test = gates_ref.detach().clone().requires_grad_(True)
+    ug_test = ug_ref.detach().clone().requires_grad_(True)
+    ve_test = ve_ref.detach().clone().requires_grad_(True)
+    g_sorted_test = gates_test.flatten().index_select(0, order)
+
+    ug_out_test = grouped_linear_gather(x_test, tokens, offs, ug_test, backend="pytorch")
+    h_test = fused_norm_swiglu_gate(ug_out_test, g_sorted_test, eps=1e-6, backend="pytorch")
+    out_test = grouped_linear_scatter_add(h_test, tokens, offs, ve_test, n_tok, backend="pytorch")
+
+    assert torch.allclose(out_ref, out_test, atol=1e-5)
+    grad_out = torch.randn_like(out_ref)
+    out_ref.backward(grad_out)
+    out_test.backward(grad_out)
+    assert torch.allclose(x_ref.grad, x_test.grad, atol=1e-5)
+    assert torch.allclose(gates_ref.grad, gates_test.grad, atol=1e-5)
+    assert torch.allclose(ug_ref.grad, ug_test.grad, atol=1e-5)
+    assert torch.allclose(ve_ref.grad, ve_test.grad, atol=1e-5)
+
+    # Chunked Linear CE + Z-Loss parity (uniform and weighted with ignore_index=-100)
+    n_seq, d_h, vocab = 37, 24, 97
+    for weighted in (False, True):
+        h0 = torch.randn(n_seq, d_h, requires_grad=True)
+        w0 = torch.randn(vocab, d_h, requires_grad=True)
+        h1 = h0.detach().clone().requires_grad_(True)
+        w1 = w0.detach().clone().requires_grad_(True)
+        tgt = torch.randint(0, vocab, (n_seq,))
+        tgt[::5] = -100
+        tw = torch.rand(n_seq) if weighted else None
+        if tw is not None:
+            tw[1::7] = 0.0
+
+        logits_ref = torch.nn.functional.linear(h0, w0)
+        lse_ref = torch.logsumexp(logits_ref, dim=-1)
+        if tw is None:
+            ce_ref = torch.nn.functional.cross_entropy(logits_ref, tgt, ignore_index=-100)
+            valid = (tgt != -100).float()
+            z_ref = (lse_ref.square() * valid).sum() / valid.sum().clamp_min(1.0)
+        else:
+            per = torch.nn.functional.cross_entropy(logits_ref, tgt, ignore_index=-100, reduction="none")
+            w_eff = tw * (tgt != -100).float()
+            ce_ref = (per * w_eff).sum() / w_eff.sum().clamp_min(1.0)
+            z_ref = (lse_ref.square() * (w_eff > 0).float()).sum() / (w_eff > 0).float().sum().clamp_min(1.0)
+        loss_ref = ce_ref + 0.05 * z_ref
+        loss_ref.backward()
+
+        ce_ch, z_ch, pt_ch = chunked_linear_ce_zloss(
+            h1, w1, tgt, target_weights=tw, chunk_size=11, return_per_token_ce=True
+        )
+        loss_ch = ce_ch + 0.05 * z_ch
+        loss_ch.backward()
+
+        assert torch.allclose(ce_ref, ce_ch, atol=1e-5)
+        assert torch.allclose(z_ref, z_ch, atol=1e-5)
+        assert torch.allclose(h0.grad, h1.grad, atol=1e-5)
+        assert torch.allclose(w0.grad, w1.grad, atol=1e-5)
+        pt_ref = torch.nn.functional.cross_entropy(logits_ref.detach(), tgt, ignore_index=-100, reduction="none")
+        assert torch.allclose(pt_ref, pt_ch, atol=1e-5)
+
+    # End-to-end AdharaSRG forward/backward parity: return_logits=False vs return_logits=True
+    m_a = _make_v4_tiny(seed=73, attn_res_enabled=True, rope_partial_factor=0.5, attn_v_norm=True, mtp_steps=1)
+    m_b = _make_v4_tiny(seed=73, attn_res_enabled=True, rope_partial_factor=0.5, attn_v_norm=True, mtp_steps=1)
+    m_b.load_state_dict(m_a.state_dict(), strict=True)
+    m_a.train()
+    m_b.train()
+    seq = torch.tensor([[BOS_ID, 14, 15, 16, 17, 18, 19, 20]], dtype=torch.long)
+    out_a = m_a(seq[:, :-1], targets=seq[:, 1:], update_stats=False, return_logits=True, halt_loss_weight=0.2)
+    out_b = m_b(seq[:, :-1], targets=seq[:, 1:], update_stats=False, return_logits=False, halt_loss_weight=0.2)
+    assert out_b["logits"] is None
+    assert torch.allclose(out_a["ce_loss"], out_b["ce_loss"], atol=1e-5)
+    assert torch.allclose(out_a["z_loss"], out_b["z_loss"], atol=1e-5)
+    assert torch.allclose(out_a["halt_loss"], out_b["halt_loss"], atol=1e-5)
+    assert torch.allclose(out_a["mtp_loss"], out_b["mtp_loss"], atol=1e-5)
+    assert torch.allclose(out_a["loss"], out_b["loss"], atol=1e-5)
+    out_a["loss"].backward()
+    out_b["loss"].backward()
+    assert torch.allclose(m_a.tok_emb.weight.grad, m_b.tok_emb.weight.grad, atol=1e-5)
+    assert torch.allclose(m_a.step_attn_res.final_query.grad, m_b.step_attn_res.final_query.grad, atol=1e-5)

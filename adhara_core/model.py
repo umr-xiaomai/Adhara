@@ -26,6 +26,7 @@ from .config import AI_ID, BOS_ID, EOS_ID, MEM_ID, PAD_ID, SEP_ID, SRGConfig
 from .contextual import SpanTransition, unit
 from .duplex import DuplexBridge
 from .episodic_memory import SRGEpisodicMemoryBank
+from .kernels import chunked_linear_ce_zloss
 from .sequence_ops import DeltaRecurrentOp, LatentAttnOp, RMSNorm, SequenceOpPool, build_text_pos_coords, ensure_sdpa_backend
 from .tokenizer import ByteBPETokenizer
 from .unit_pool import PagedUnitPool, UnitPage
@@ -246,21 +247,21 @@ class MultiTokenPredictor(nn.Module):
         main_hidden: torch.Tensor,
         targets: torch.Tensor,
         tok_emb: nn.Embedding,
-        compute_logits_fn: Any,
+        final_norm_fn: Any,
+        out_weight: torch.Tensor,
         *,
         pos_coords: torch.Tensor,
         doc_ids: torch.Tensor | None,
         target_weights: torch.Tensor | None = None,
         use_ckpt: bool = False,
         vocab_size: int,
-    ) -> tuple[torch.Tensor | None, list[torch.Tensor]]:
+    ) -> torch.Tensor | None:
         cur_h = main_hidden
         cur_targets = targets
         cur_pos = pos_coords
         cur_docs = doc_ids
         cur_weights = target_weights
         stage_losses: list[torch.Tensor] = []
-        stage_logits: list[torch.Tensor] = []
 
         for stage in self.mtp_stages:
             if cur_h.shape[1] <= 1:
@@ -312,19 +313,22 @@ class MultiTokenPredictor(nn.Module):
                     need_cache=False,
                 )
 
-            logits_k = compute_logits_fn(h_mtp)
-            stage_logits.append(logits_k)
-            flat_logits = logits_k.reshape(-1, vocab_size).float()
             flat_tgt = eff_tgt.reshape(-1)
             if next_weights is None:
-                valid_any = bool((flat_tgt != -100).any().item())
-                if valid_any:
-                    stage_losses.append(F.cross_entropy(flat_logits, flat_tgt, ignore_index=-100))
+                has_valid = bool((flat_tgt != -100).any().item())
             else:
-                w_eff = next_weights.reshape(-1).to(flat_logits.dtype) * (flat_tgt != -100).to(flat_logits.dtype)
-                if float(w_eff.sum().item()) > 0.0:
-                    per_tok = F.cross_entropy(flat_logits, flat_tgt, ignore_index=-100, reduction="none")
-                    stage_losses.append((per_tok * w_eff).sum() / w_eff.sum().clamp_min(1.0))
+                w_eff = next_weights.reshape(-1).float() * (flat_tgt != -100).float()
+                has_valid = float(w_eff.sum().item()) > 0.0
+            if has_valid:
+                h_normed = final_norm_fn(h_mtp)
+                ce_k, _, _ = chunked_linear_ce_zloss(
+                    h_normed,
+                    out_weight,
+                    eff_tgt,
+                    target_weights=next_weights,
+                    ignore_index=-100,
+                )
+                stage_losses.append(ce_k)
 
             cur_h = h_mtp
             cur_targets = eff_tgt
@@ -333,8 +337,8 @@ class MultiTokenPredictor(nn.Module):
             cur_weights = next_weights
 
         if not stage_losses:
-            return None, stage_logits
-        return torch.stack(stage_losses).mean(), stage_logits
+            return None
+        return torch.stack(stage_losses).mean()
 
     @torch.no_grad()
     def draft(
@@ -727,11 +731,12 @@ class AdharaSRG(nn.Module):
             self.duplex = DuplexBridge(self.config).to(device=dev, dtype=dtype)
         return self.duplex
 
+    def _output_weight(self) -> torch.Tensor:
+        return self.tok_emb.weight if self.lm_head is None else self.lm_head.weight
+
     def _compute_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         h = self.final_norm(hidden)
-        if self.lm_head is None:
-            return F.linear(h, self.tok_emb.weight.to(h.dtype))
-        return self.lm_head(h)
+        return F.linear(h, self._output_weight().to(h.dtype))
 
     def _merge_span_logits(self, logits: torch.Tensor, read: torch.Tensor) -> torch.Tensor:
         if self.config.competitive_read:
@@ -773,7 +778,8 @@ class AdharaSRG(nn.Module):
         step_idx: int = 0,
         active_token_mask: torch.Tensor | None = None,
         precomputed_keys: torch.Tensor | None = None,
-        packed_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
+        precomputed_keys_lowp: torch.Tensor | None = None,
+        packed_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any],
                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         scale = 1.0 / math.sqrt(max(1.0, float(n_steps_active)))
@@ -814,6 +820,7 @@ class AdharaSRG(nn.Module):
             key_cache=key_cache,
             active_token_mask=active_token_mask,
             precomputed_keys=precomputed_keys,
+            precomputed_keys_lowp=precomputed_keys_lowp,
             packed_weights=packed_weights,
         )
 
@@ -883,6 +890,7 @@ class AdharaSRG(nn.Module):
         update_stats: bool | None = None,
         slot_overrides: dict[int, dict[str, torch.Tensor]] | None = None,
         return_hidden: bool = False,
+        return_logits: bool = True,
         target_weights: torch.Tensor | None = None,
         halt_loss_weight: float = 0.0,
     ) -> dict[str, Any]:
@@ -973,11 +981,10 @@ class AdharaSRG(nn.Module):
             else None
         )
         pre_keys: torch.Tensor | None = packed_step_cache[0] if packed_step_cache is not None else None
-        packed_w: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = (
-            (packed_step_cache[1], packed_step_cache[2], packed_step_cache[3])
-            if packed_step_cache is not None
-            else None
+        packed_w: tuple[torch.Tensor, torch.Tensor] | None = (
+            (packed_step_cache[1], packed_step_cache[2]) if packed_step_cache is not None else None
         )
+        pre_keys_lowp: torch.Tensor | None = packed_step_cache[3] if packed_step_cache is not None else None
 
         op_damping = torch.zeros((bsz, seq_len, self.sequence_ops.n_total), device=device, dtype=torch.float32)
         unit_damping = torch.zeros((bsz, seq_len, self.unit_pool.total_slots), device=device, dtype=torch.float32)
@@ -1069,9 +1076,9 @@ class AdharaSRG(nn.Module):
                     accum: torch.Tensor,
                     anc_in: torch.Tensor,
                     pk_in: torch.Tensor,
+                    pkl_in: torch.Tensor,
                     ug_in: torch.Tensor,
-                    v_in: torch.Tensor,
-                    e_in: torch.Tensor,
+                    ve_in: torch.Tensor,
                     hb_in: torch.Tensor,
                     part_in: torch.Tensor,
                     _start: int = start_s,
@@ -1079,7 +1086,6 @@ class AdharaSRG(nn.Module):
                     _seen: list[bool] = seen,
                     _routes=saved_routes,
                     _has_packed: bool = (packed_w is not None),
-                    _has_e: bool = (packed_w is not None and packed_w[2] is not None),
                     _init_ib: int = seg_in_block,
                 ) -> tuple[torch.Tensor, ...]:
                     xc, rc, od, ud = x_in, r_in, od_in, ud_in
@@ -1087,7 +1093,8 @@ class AdharaSRG(nn.Module):
                     is_initial_pass = not _seen[0]
                     _seen[0] = True
                     seg_pk = pk_in if _has_packed else None
-                    seg_pw = (ug_in, v_in, (e_in if _has_e else None)) if _has_packed else None
+                    seg_pkl = pkl_in if _has_packed else None
+                    seg_pw = (ug_in, ve_in) if _has_packed else None
                     for offset, step in enumerate(range(_start, _end)):
                         f_op, f_unit, f_member = (None, None, None) if is_initial_pass else _routes[offset]
                         step_keys: list[torch.Tensor] | None = (
@@ -1116,6 +1123,7 @@ class AdharaSRG(nn.Module):
                             x_anchor=(anc_in if self.input_inj_proj is not None else None),
                             step_idx=step,
                             precomputed_keys=seg_pk,
+                            precomputed_keys_lowp=seg_pkl,
                             packed_weights=seg_pw,
                         )
                         if self.step_attn_res is not None:
@@ -1147,9 +1155,9 @@ class AdharaSRG(nn.Module):
                 anc_arg = x_anchor if x_anchor is not None else x.new_zeros(())
                 dummy_t = x.new_zeros(())
                 pk_arg = pre_keys if pre_keys is not None else dummy_t
+                pkl_arg = pre_keys_lowp if pre_keys_lowp is not None else dummy_t
                 ug_arg = packed_w[0] if packed_w is not None else dummy_t
-                v_arg = packed_w[1] if packed_w is not None else dummy_t
-                e_arg = packed_w[2] if (packed_w is not None and packed_w[2] is not None) else dummy_t
+                ve_arg = packed_w[1] if packed_w is not None else dummy_t
                 x, routing_state, op_damping, unit_damping, readout, ar_hist, ar_partial = grad_checkpoint(
                     _seg_fn,
                     x,
@@ -1159,9 +1167,9 @@ class AdharaSRG(nn.Module):
                     readout,
                     anc_arg,
                     pk_arg,
+                    pkl_arg,
                     ug_arg,
-                    v_arg,
-                    e_arg,
+                    ve_arg,
                     ar_hist,
                     ar_partial,
                     use_reentrant=False,
@@ -1255,6 +1263,7 @@ class AdharaSRG(nn.Module):
                         step_idx=s,
                         active_token_mask=(None if mor_all_active else mor_active),
                         precomputed_keys=pre_keys,
+                        precomputed_keys_lowp=pre_keys_lowp,
                         packed_weights=packed_w,
                     )
                     if self.step_attn_res is not None:
@@ -1371,83 +1380,127 @@ class AdharaSRG(nn.Module):
                     if use_cache:
                         next_coda_cache.append(new_cc)
 
-        logits = self._compute_logits(x)
-        if ctx is not None:
-            read, weights, forecast, confidence, tail = ctx.read(
-                spans, energies, x, doc_ids, prev_ctx[1] if prev_ctx else None,
-            )
-            logits = self._merge_span_logits(logits, read)
-            route_cache = (histories, tail)
-        if self.aligned is not None:
-            logits = weights[..., :1].to(logits.dtype) * logits + 30 * F.linear(readout, basis).to(logits.dtype)
-
+        use_chunked_ce = (
+            not return_logits
+            and targets is not None
+            and ctx is None
+            and self.aligned is None
+        )
+        logits: torch.Tensor | None = None
         loss: torch.Tensor | None = None
         ce_loss: torch.Tensor | None = None
         z_loss: torch.Tensor | None = None
         halt_loss: torch.Tensor | None = None
         mtp_loss: torch.Tensor | None = None
-        if targets is not None:
-            flat_logits = logits.reshape(-1, self.vocab_size).float()
+        if use_chunked_ce:
+            assert targets is not None
+            h_normed = self.final_norm(x)
+            ce_loss, z_raw, final_ce_pt = chunked_linear_ce_zloss(
+                h_normed,
+                self._output_weight(),
+                targets,
+                target_weights=target_weights,
+                ignore_index=-100,
+                return_per_token_ce=bool(train_halt and halt_states),
+            )
+            loss = ce_loss
+            if self.config.z_loss_weight > 0.0:
+                z_loss = z_raw
+                loss = loss + float(self.config.z_loss_weight) * z_loss
             flat_targets = targets.reshape(-1)
             if target_weights is None:
-                ce_loss = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100)
-                loss = ce_loss
-                if self.config.z_loss_weight > 0.0:
-                    valid_mask = flat_targets != -100
-                    lse = torch.logsumexp(flat_logits, dim=-1)
-                    z_loss = (lse.square() * valid_mask).sum() / valid_mask.sum().clamp_min(1)
-                    loss = loss + float(self.config.z_loss_weight) * z_loss
                 halt_mask = (flat_targets != -100).float()
             else:
-                per_tok = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100, reduction="none")
-                w_flat = target_weights.reshape(-1).to(dtype=flat_logits.dtype) * (flat_targets != -100).to(
-                    dtype=flat_logits.dtype
-                )
-                ce_loss = (per_tok * w_flat).sum() / w_flat.sum().clamp_min(1.0)
-                loss = ce_loss
-                if self.config.z_loss_weight > 0.0:
-                    valid_mask = w_flat > 0
-                    lse = torch.logsumexp(flat_logits, dim=-1)
-                    z_loss = (lse.square() * valid_mask).sum() / valid_mask.sum().clamp_min(1)
-                    loss = loss + float(self.config.z_loss_weight) * z_loss
+                w_flat = target_weights.reshape(-1).float() * (flat_targets != -100).float()
                 halt_mask = (w_flat > 0).float()
-
             if train_halt and halt_states:
-                with torch.no_grad():
-                    final_ce = F.cross_entropy(
-                        logits.detach().reshape(-1, self.vocab_size).float(),
-                        flat_targets,
-                        ignore_index=-100,
-                        reduction="none",
-                    )
                 halt_losses: list[torch.Tensor] = []
                 for x_s, r_s in halt_states:
                     with torch.no_grad():
                         s_logits = self._compute_logits(x_s).reshape(-1, self.vocab_size).float()
                         s_pred = s_logits.argmax(dim=-1)
                         s_ce = F.cross_entropy(s_logits, flat_targets, ignore_index=-100, reduction="none")
-                        s_target = ((s_pred == flat_targets) & (s_ce <= final_ce + 0.1)).float()
+                        s_target = ((s_pred == flat_targets) & (s_ce <= final_ce_pt + 0.1)).float()
                         del s_logits
                     h_logit = self.halt_head(torch.cat([x_s, r_s], dim=-1)).reshape(-1).float()
                     per_tok_halt = F.binary_cross_entropy_with_logits(h_logit, s_target, reduction="none")
                     halt_losses.append((per_tok_halt * halt_mask).sum() / halt_mask.sum().clamp_min(1.0))
                 halt_loss = torch.stack(halt_losses).mean()
                 loss = loss + float(halt_loss_weight) * halt_loss
-
-            if self.mtp_head is not None and float(self.config.mtp_loss_weight) > 0.0 and seq_len > 1:
-                mtp_loss, _ = self.mtp_head.compute_loss(
-                    x,
-                    targets,
-                    self.tok_emb,
-                    self._compute_logits,
-                    pos_coords=pos_coords,
-                    doc_ids=doc_ids,
-                    target_weights=target_weights,
-                    use_ckpt=use_ckpt,
-                    vocab_size=self.vocab_size,
+        else:
+            logits = self._compute_logits(x)
+            if ctx is not None:
+                read, weights, forecast, confidence, tail = ctx.read(
+                    spans, energies, x, doc_ids, prev_ctx[1] if prev_ctx else None,
                 )
-                if mtp_loss is not None:
-                    loss = loss + float(self.config.mtp_loss_weight) * mtp_loss
+                logits = self._merge_span_logits(logits, read)
+                route_cache = (histories, tail)
+            if self.aligned is not None:
+                logits = weights[..., :1].to(logits.dtype) * logits + 30 * F.linear(readout, basis).to(logits.dtype)
+
+            if targets is not None:
+                flat_logits = logits.reshape(-1, self.vocab_size).float()
+                flat_targets = targets.reshape(-1)
+                if target_weights is None:
+                    ce_loss = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100)
+                    loss = ce_loss
+                    if self.config.z_loss_weight > 0.0:
+                        valid_mask = flat_targets != -100
+                        lse = torch.logsumexp(flat_logits, dim=-1)
+                        z_loss = (lse.square() * valid_mask).sum() / valid_mask.sum().clamp_min(1)
+                        loss = loss + float(self.config.z_loss_weight) * z_loss
+                    halt_mask = (flat_targets != -100).float()
+                else:
+                    per_tok = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100, reduction="none")
+                    w_flat = target_weights.reshape(-1).to(dtype=flat_logits.dtype) * (flat_targets != -100).to(
+                        dtype=flat_logits.dtype
+                    )
+                    ce_loss = (per_tok * w_flat).sum() / w_flat.sum().clamp_min(1.0)
+                    loss = ce_loss
+                    if self.config.z_loss_weight > 0.0:
+                        valid_mask = w_flat > 0
+                        lse = torch.logsumexp(flat_logits, dim=-1)
+                        z_loss = (lse.square() * valid_mask).sum() / valid_mask.sum().clamp_min(1)
+                        loss = loss + float(self.config.z_loss_weight) * z_loss
+                    halt_mask = (w_flat > 0).float()
+
+                if train_halt and halt_states:
+                    with torch.no_grad():
+                        final_ce = F.cross_entropy(
+                            logits.detach().reshape(-1, self.vocab_size).float(),
+                            flat_targets,
+                            ignore_index=-100,
+                            reduction="none",
+                        )
+                    halt_losses = []
+                    for x_s, r_s in halt_states:
+                        with torch.no_grad():
+                            s_logits = self._compute_logits(x_s).reshape(-1, self.vocab_size).float()
+                            s_pred = s_logits.argmax(dim=-1)
+                            s_ce = F.cross_entropy(s_logits, flat_targets, ignore_index=-100, reduction="none")
+                            s_target = ((s_pred == flat_targets) & (s_ce <= final_ce + 0.1)).float()
+                            del s_logits
+                        h_logit = self.halt_head(torch.cat([x_s, r_s], dim=-1)).reshape(-1).float()
+                        per_tok_halt = F.binary_cross_entropy_with_logits(h_logit, s_target, reduction="none")
+                        halt_losses.append((per_tok_halt * halt_mask).sum() / halt_mask.sum().clamp_min(1.0))
+                    halt_loss = torch.stack(halt_losses).mean()
+                    loss = loss + float(halt_loss_weight) * halt_loss
+
+        if targets is not None and self.mtp_head is not None and float(self.config.mtp_loss_weight) > 0.0 and seq_len > 1:
+            mtp_loss = self.mtp_head.compute_loss(
+                x,
+                targets,
+                self.tok_emb,
+                self.final_norm,
+                self._output_weight(),
+                pos_coords=pos_coords,
+                doc_ids=doc_ids,
+                target_weights=target_weights,
+                use_ckpt=use_ckpt,
+                vocab_size=self.vocab_size,
+            )
+            if mtp_loss is not None:
+                loss = mtp_loss * float(self.config.mtp_loss_weight) if loss is None else (loss + float(self.config.mtp_loss_weight) * mtp_loss)
 
         out: dict[str, Any] = {
             "logits": logits,

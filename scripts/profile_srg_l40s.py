@@ -57,7 +57,7 @@ def profile_one(
     for _ in range(max(1, warmup)):
         opt.zero_grad(set_to_none=True)
         with autocast_context(device, amp_dtype):
-            out = model(x, targets=y, update_stats=True, use_cache=False)
+            out = model(x, targets=y, update_stats=True, use_cache=False, return_logits=False)
             loss = out["loss"]
         loss.backward()
         model._flush_pending_ckpt_stats()
@@ -76,7 +76,7 @@ def profile_one(
         _sync()
         t0 = time.perf_counter()
         with autocast_context(device, amp_dtype):
-            out = model(x, targets=y, update_stats=True, use_cache=False)
+            out = model(x, targets=y, update_stats=True, use_cache=False, return_logits=False)
             loss = out["loss"]
         _sync()
         t1 = time.perf_counter()
@@ -149,7 +149,7 @@ def profile_one(
             with torch.no_grad(), autocast_context(device, amp_dtype):
                 _sync()
                 t_all0 = time.perf_counter()
-                _ = model(x, targets=y, update_stats=False, use_cache=False)
+                _ = model(x, targets=y, update_stats=False, use_cache=False, return_logits=False)
                 _sync()
                 total_hook_ms = (time.perf_counter() - t_all0) * 1000.0
         finally:

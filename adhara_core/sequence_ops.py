@@ -25,8 +25,11 @@ from .device_utils import autocast_disabled
 from .kernels import try_fla_gated_delta_recurrence
 
 
+_HAS_F_RMS_NORM = hasattr(F, "rms_norm")
+
+
 class RMSNorm(nn.Module):
-    """Minimal FP32-safe RMSNorm."""
+    """Minimal FP32-safe RMSNorm (uses fused CUDA/ATen F.rms_norm when available)."""
 
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
@@ -34,6 +37,8 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _HAS_F_RMS_NORM:
+            return F.rms_norm(x, (x.shape[-1],), self.weight.to(x.dtype), self.eps)
         x_f = x.float()
         inv_rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (x_f * inv_rms).to(x.dtype) * self.weight.to(x.dtype)
@@ -56,6 +61,8 @@ def build_text_pos_coords(
 
 def _scale_free_v_norm(v: torch.Tensor, eps: float) -> torch.Tensor:
     """Parameter-free RMSNorm on attention values (Gemma-4 style magnitude bound)."""
+    if _HAS_F_RMS_NORM:
+        return F.rms_norm(v, (v.shape[-1],), None, eps)
     v_f = v.float()
     return (v_f * torch.rsqrt(v_f.pow(2).mean(dim=-1, keepdim=True) + eps)).to(v.dtype)
 
