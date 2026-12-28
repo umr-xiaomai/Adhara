@@ -262,6 +262,7 @@ def _eval_span_router_dev(
     pos_upd_list: list[float] = []
     pos_keys_list: list[torch.Tensor] = []
     pos_q_list: list[torch.Tensor] = []
+    query_false = 0
     for i in range(0, len(pos_seqs), 64):
         h, mask = _pad_write_batch(pos_seqs[i : i + 64], device)
         prop = graft.write_head.propose(h, token_mask=mask)
@@ -276,6 +277,8 @@ def _eval_span_router_dev(
 
         qh, qm = _pad_write_batch(pos_q_seqs[i : i + 64], device)
         pos_q_list.append(graft.memory.encode_query_seq(qh, token_mask=qm))
+        q_prop = graft.write_head.propose(qh, token_mask=qm)
+        query_false += int((q_prop["slot_betas"].amax(dim=-1) >= gate_thr).sum().item())
 
     neg_false = 0
     for i in range(0, len(neg_seqs), 64):
@@ -290,6 +293,7 @@ def _eval_span_router_dev(
     written_mask = b_all >= gate_thr
     pos_write_rate = float(written_mask.float().mean().item())
     neg_false_rate = float(neg_false) / float(max(1, len(neg_seqs)))
+    query_false_rate = float(query_false) / float(max(1, len(pos_q_seqs)))
 
     update_tpr = 0.0
     update_fpr = 0.0
@@ -375,6 +379,7 @@ def _eval_span_router_dev(
     score = (
         pos_write_rate
         - 2.0 * neg_false_rate
+        - 2.0 * query_false_rate
         + single_recall_rate
         + 0.5 * multi_acc
         + 0.5 * multi_exact_rate
@@ -385,6 +390,7 @@ def _eval_span_router_dev(
     metrics = {
         "pos_write_rate": round(pos_write_rate, 4),
         "neg_false_write_rate": round(neg_false_rate, 4),
+        "query_false_write_rate": round(query_false_rate, 4),
         "single_recall_rate": round(single_recall_rate, 4),
         "multifact_top1_acc": round(multi_acc, 4),
         "multifact_exact_single_acc": round(multi_exact_rate, 4),
@@ -410,6 +416,40 @@ def _eval_span_router_dev(
     return metrics
 
 
+def _compute_centered_svd_basis(
+    seqs: list[torch.Tensor],
+    key_dim: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Compute corpus mean and mu-orthogonal top-K right singular basis for zero-bias semantic anchoring."""
+    if not seqs:
+        return None
+    means = torch.stack([s.float().mean(dim=0) for s in seqs], dim=0)
+    if means.shape[0] < 4:
+        return None
+    mu = means.mean(dim=0)
+    mu_norm = mu.norm()
+    if float(mu_norm.item()) > 1e-6:
+        u_mu = mu / mu_norm
+        orth = means - (means @ u_mu).unsqueeze(-1) * u_mu.unsqueeze(0)
+    else:
+        u_mu = None
+        orth = means - mu.unsqueeze(0)
+    # Use PCA on CPU float32 for deterministic, memory-light SVD regardless of VRAM cap.
+    try:
+        _, _, vh = torch.linalg.svd(orth.cpu(), full_matrices=False)
+    except RuntimeError:
+        return None
+    if vh.shape[0] < key_dim:
+        return None
+    basis = vh[:key_dim].clone()
+    if u_mu is not None:
+        u_cpu = u_mu.cpu()
+        basis = basis - (basis @ u_cpu).unsqueeze(-1) * u_cpu.unsqueeze(0)
+        basis = F.normalize(basis, dim=-1, eps=1e-6)
+    return mu.to(device=device, dtype=torch.float32), basis.to(device=device, dtype=torch.float32)
+
+
 def _train_span_router(
     graft: AdharaEMGraft,
     tokenizer: Any,
@@ -423,6 +463,10 @@ def _train_span_router(
     gate_weight: float,
     repel_weight: float = 0.5,
     update_weight: float = 0.6,
+    query_neg_weight: float = 0.75,
+    self_align_weight: float = 0.30,
+    sem_preserve_weight: float = 0.20,
+    svd_init: bool = True,
     queue_size: int = 0,
     dropout: float = 0.2,
     max_null_logit: float = 2.4,
@@ -440,13 +484,20 @@ def _train_span_router(
             pos_teach_seqs = list(cached["pos_teach"])
             pos_query_seqs = list(cached["pos_query"])
             pos_query_keys = list(cached["pos_qkeys"])
+            pos_teach_keys = (
+                list(cached["pos_tkeys"])
+                if "pos_tkeys" in cached and len(cached["pos_tkeys"]) == len(pos_teach_seqs)
+                else [str(i) for i in range(len(pos_teach_seqs))]
+            )
             neg_teach_seqs = list(cached["neg_teach"])
             anchor_seqs = list(cached["anchor_seqs"])
             if "pos_is_update" in cached and len(cached["pos_is_update"]) == len(pos_teach_seqs):
                 pos_is_update = [bool(x) for x in cached["pos_is_update"]]
             else:
                 ep_pos_rows = [r for r in episodes if bool(r.get("should_write", True))]
-                ep_pos_qkeys = [str(r["query"]).strip().lower() for r in ep_pos_rows]
+                ep_pos_qkeys = [
+                    str(r.get("group_key") or r["query"]).strip().lower() for r in ep_pos_rows
+                ]
                 if len(ep_pos_qkeys) == len(pos_query_keys) and ep_pos_qkeys == pos_query_keys:
                     pos_is_update = [
                         bool(r.get("is_update", r.get("topic") == "correction")) for r in ep_pos_rows
@@ -467,6 +518,7 @@ def _train_span_router(
         pos_teach_seqs = []
         pos_query_seqs = []
         pos_query_keys = []
+        pos_teach_keys = []
         pos_is_update = []
         neg_teach_seqs = []
         anchor_seqs = []
@@ -476,7 +528,8 @@ def _train_span_router(
             if should_write:
                 pos_teach_seqs.append(_get_seq(row["teach"]))
                 pos_query_seqs.append(_get_seq(row["query"]))
-                pos_query_keys.append(str(row["query"]).strip().lower())
+                pos_query_keys.append(str(row.get("group_key") or row["query"]).strip().lower())
+                pos_teach_keys.append(str(row["teach"]).strip().lower())
                 pos_is_update.append(bool(row.get("is_update", row.get("topic") == "correction")))
             else:
                 neg_teach_seqs.append(_get_seq(row["teach"]))
@@ -492,6 +545,7 @@ def _train_span_router(
                     "pos_teach": pos_teach_seqs,
                     "pos_query": pos_query_seqs,
                     "pos_qkeys": pos_query_keys,
+                    "pos_tkeys": pos_teach_keys,
                     "pos_is_update": pos_is_update,
                     "neg_teach": neg_teach_seqs,
                     "anchor_seqs": anchor_seqs,
@@ -505,7 +559,7 @@ def _train_span_router(
     cache_seconds = round(perf_counter() - started, 3)
     rng = random.Random(seed)
 
-    # Strictly disjoint 90/10 train/dev split grouped by query text (zero query or negative overlap).
+    # Strictly disjoint 90/10 train/dev split grouped by query/fact group key (zero paraphrase leakage).
     q_groups: dict[str, list[int]] = {}
     for idx, qk in enumerate(pos_query_keys):
         q_groups.setdefault(qk, []).append(idx)
@@ -541,6 +595,7 @@ def _train_span_router(
         tr_pos_seqs = [pos_teach_seqs[i] for i in tr_pos_idx]
         tr_pos_q = [pos_query_seqs[i] for i in tr_pos_idx]
         tr_pos_qkeys = [pos_query_keys[i] for i in tr_pos_idx]
+        tr_pos_tkeys = [pos_teach_keys[i] for i in tr_pos_idx]
         tr_pos_upd = [pos_is_update[i] for i in tr_pos_idx]
         tr_neg_only = [neg_teach_seqs[i] for i in n_idx[n_cut:]]
         tr_anc_only = [anchor_seqs[i] for i in a_idx[a_cut:]]
@@ -551,11 +606,26 @@ def _train_span_router(
         tr_pos_seqs = pos_teach_seqs
         tr_pos_q = pos_query_seqs
         tr_pos_qkeys = pos_query_keys
+        tr_pos_tkeys = pos_teach_keys
         tr_pos_upd = pos_is_update
         tr_neg_seqs = neg_teach_seqs + anchor_seqs
         tr_unrel_seqs = anchor_seqs + neg_teach_seqs[:600]
 
     has_update_labels = any(tr_pos_upd) and not all(tr_pos_upd)
+
+    # Compute mu-orthogonal frozen-backbone SVD basis from train split only to preserve pretrained semantics.
+    svd_anchor = (
+        _compute_centered_svd_basis(
+            tr_pos_seqs + tr_pos_q + tr_neg_seqs[: min(len(tr_neg_seqs), 2000)],
+            graft.memory.key_dim,
+            device,
+        )
+        if (svd_init or sem_preserve_weight > 0.0)
+        else None
+    )
+    if svd_init and svd_anchor is not None:
+        with torch.no_grad():
+            graft.memory.q_proj.weight.copy_(svd_anchor[1].to(graft.memory.q_proj.weight))
 
     # Freeze uniform positive layer_scales and storage buffers; train only Layer-40 symmetric router + write_head.
     n_taps = len(graft.config.tap_layers)
@@ -615,13 +685,15 @@ def _train_span_router(
                 pg["lr"] = cur_lr
 
             opt.zero_grad(set_to_none=True)
-            pos_h, pos_mask = _pad_write_batch([tr_pos_seqs[i] for i in batch_pos], device)
+            pos_h_raw, pos_mask = _pad_write_batch([tr_pos_seqs[i] for i in batch_pos], device)
             neg_h, neg_mask = _pad_write_batch([tr_neg_seqs[i] for i in batch_neg], device)
-            q_h, q_mask = _pad_write_batch([tr_pos_q[i] for i in batch_pos], device)
+            q_h_raw, q_mask = _pad_write_batch([tr_pos_q[i] for i in batch_pos], device)
             if dropout > 0.0:
-                pos_h = F.dropout(pos_h, p=dropout, training=True)
+                pos_h = F.dropout(pos_h_raw, p=dropout, training=True)
                 neg_h = F.dropout(neg_h, p=dropout, training=True)
-                q_h = F.dropout(q_h, p=dropout, training=True)
+                q_h = F.dropout(q_h_raw, p=dropout, training=True)
+            else:
+                pos_h, q_h = pos_h_raw, q_h_raw
 
             pos_prop = graft.write_head.propose(pos_h, token_mask=pos_mask)
             neg_prop = graft.write_head.propose(neg_h, token_mask=neg_mask)
@@ -632,8 +704,14 @@ def _train_span_router(
             neg_peak = neg_betas.amax(dim=-1).clamp(1e-6, 1.0 - 1e-6)
             gate_pos = F.binary_cross_entropy(pos_peak, torch.ones_like(pos_peak))
             gate_neg = F.binary_cross_entropy(neg_peak, torch.zeros_like(neg_peak)) + 0.5 * neg_betas.pow(2).mean()
+            gate_q_neg = pos_betas.new_zeros(())
+            if query_neg_weight > 0.0:
+                q_write_prop = graft.write_head.propose(q_h, token_mask=q_mask)
+                q_betas = q_write_prop["slot_betas"]
+                q_peak = q_betas.amax(dim=-1).clamp(1e-6, 1.0 - 1e-6)
+                gate_q_neg = F.binary_cross_entropy(q_peak, torch.zeros_like(q_peak)) + 0.5 * q_betas.pow(2).mean()
             slot_sparsity = (pos_betas.sum(dim=-1) - pos_peak).clamp(min=0.0).mean()
-            gate_loss = gate_pos + gate_neg + 0.1 * slot_sparsity
+            gate_loss = gate_pos + gate_neg + float(query_neg_weight) * gate_q_neg + 0.1 * slot_sparsity
 
             slot_w = F.softmax(pos_betas * 10.0, dim=-1).unsqueeze(-1)
             k_batch = F.normalize((slot_w * pos_prop["slot_keys"]).sum(dim=1), dim=-1, eps=1e-6)
@@ -642,8 +720,12 @@ def _train_span_router(
             log_beta = torch.log(pos_peak.clamp(min=1e-4, max=1.0))
 
             q_labels = [tr_pos_qkeys[i] for i in batch_pos]
+            t_labels = [tr_pos_tkeys[i] for i in batch_pos]
             same_pairs = [
-                (i, j) for i in range(b_cur) for j in range(i + 1, b_cur) if q_labels[i] == q_labels[j]
+                (i, j)
+                for i in range(b_cur)
+                for j in range(i + 1, b_cur)
+                if q_labels[i] == q_labels[j] or t_labels[i] == t_labels[j]
             ]
             collision_mask = torch.zeros((b_cur, b_cur), device=device, dtype=torch.bool)
             for ia, ib in same_pairs:
@@ -711,6 +793,26 @@ def _train_span_router(
                 # Class-weighted BCE (2x on corrections) protects overwrite recall without relaxing new-fact separation.
                 update_loss = -(2.0 * upd_tgt * torch.log(upd_probs) + (1.0 - upd_tgt) * torch.log(1.0 - upd_probs)).mean()
 
+            # Shared-space self-alignment keeps write_head keys aligned with query_encoder representations of the same text.
+            self_align_loss = k_batch.new_zeros(())
+            if self_align_weight > 0.0:
+                q_of_teach = graft.memory.encode_query_seq(pos_h, token_mask=pos_mask)
+                self_align_loss = (1.0 - (k_batch * q_of_teach).sum(dim=-1)).mean()
+
+            # Frozen-backbone semantic anchor preserves zero-shot hypernym/implicit geometry against InfoNCE overfitting.
+            sem_preserve_loss = k_batch.new_zeros(())
+            if sem_preserve_weight > 0.0 and svd_anchor is not None:
+                mu_v, basis_v = svd_anchor
+                pos_w = pos_mask.float().unsqueeze(-1)
+                q_w = q_mask.float().unsqueeze(-1)
+                pos_mean = (pos_h_raw.float() * pos_w).sum(dim=1) / pos_w.sum(dim=1).clamp(min=1.0)
+                q_mean = (q_h_raw.float() * q_w).sum(dim=1) / q_w.sum(dim=1).clamp(min=1.0)
+                a_t = F.normalize((pos_mean - mu_v.unsqueeze(0)) @ basis_v.T, dim=-1, eps=1e-6)
+                a_q = F.normalize((q_mean - mu_v.unsqueeze(0)) @ basis_v.T, dim=-1, eps=1e-6)
+                sem_preserve_loss = 0.5 * (
+                    (1.0 - (k_batch * a_t).sum(dim=-1)).mean() + (1.0 - (q_batch * a_q).sum(dim=-1)).mean()
+                )
+
             loss = (
                 gate_weight * gate_loss
                 + nce_loss
@@ -718,6 +820,8 @@ def _train_span_router(
                 + 0.5 * align_loss
                 + float(repel_weight) * kk_repel
                 + float(update_weight) * update_loss
+                + float(self_align_weight) * self_align_loss
+                + float(sem_preserve_weight) * sem_preserve_loss
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(train_params, 1.0)
@@ -849,6 +953,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gate-weight", type=float, default=1.0)
     parser.add_argument("--repel-weight", type=float, default=0.5)
     parser.add_argument("--update-weight", type=float, default=0.6)
+    parser.add_argument("--query-neg-weight", type=float, default=0.75)
+    parser.add_argument("--self-align-weight", type=float, default=0.30)
+    parser.add_argument("--sem-preserve-weight", type=float, default=0.20)
+    parser.add_argument("--no-svd-init", action="store_true")
     parser.add_argument("--queue-size", type=int, default=0, help="FIFO historical key queue size for high-density InfoNCE (e.g. 1024)")
     parser.add_argument("--kl-weight", type=float, default=0.5)
     parser.add_argument("--max-anchor-degradation", type=float, default=0.03)
@@ -1022,6 +1130,10 @@ def main(argv: list[str] | None = None) -> int:
             gate_weight=args.gate_weight,
             repel_weight=args.repel_weight,
             update_weight=args.update_weight,
+            query_neg_weight=args.query_neg_weight,
+            self_align_weight=args.self_align_weight,
+            sem_preserve_weight=args.sem_preserve_weight,
+            svd_init=not args.no_svd_init,
             queue_size=args.queue_size,
             dropout=args.router_dropout,
             max_null_logit=args.max_null_logit,

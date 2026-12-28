@@ -186,11 +186,14 @@ class SharedPagedMemoryBank(nn.Module):
             ranked_legacy.sort(key=lambda item: (float(item["weight"]), float(item["cosine"])), reverse=True)
             return ranked_legacy[: max(1, k_req)]
 
-        # Coarse-to-fine high-density retrieval: neural cosine floor gates out unrelated queries first.
+        # Coarse-to-fine high-density retrieval: allow a slightly softer neural pre-floor when lexical rerank
+        # is active so exact entity tokens (e.g. colloquial paraphrases) are not dropped before IDF scoring,
+        # while still gating the final hybrid score against c_thr and w_thr.
+        pre_floor = min(c_thr, max(0.05, c_thr - 0.5 * lex_alpha)) if lex_alpha > 0.0 else c_thr
         raw_cands = [
             (sid, cos)
             for sid, _w, cos in self.query_slots_from_vector(q_vec, top_k=k_cand)
-            if sid in self.slot_spans and cos >= c_thr
+            if sid in self.slot_spans and cos >= pre_floor
         ]
         if not raw_cands:
             return []
@@ -204,7 +207,10 @@ class SharedPagedMemoryBank(nn.Module):
         for sid, cos in raw_cands:
             lex = float(lex_map.get(sid, 0.0))
             eff_cos = cos + lex_alpha * lex
-            scored.append((eff_cos, cos, lex, sid))
+            if eff_cos >= c_thr:
+                scored.append((eff_cos, cos, lex, sid))
+        if not scored:
+            return []
         scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
         top_scored = scored[: max(1, k_req)]
 

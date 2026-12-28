@@ -764,3 +764,72 @@ def test_em_coarse_to_fine_hybrid_rerank_boosts_dense_bank_and_keeps_null_absten
     q_unrel = torch.zeros(bank_hyb.key_dim)
     q_unrel[15] = 1.0
     assert bank_hyb.retrieve_from_vector(q_unrel, query_token_ids=[1, 77, 88]) == []
+
+    # Mild-cosine semantic paraphrase (cos=0.14) with strong rare entity overlap is rescued by hybrid scoring.
+    q_para = torch.zeros(bank_hyb.key_dim)
+    q_para[0] = 0.14
+    q_para[10] = (1.0 - 0.14**2) ** 0.5
+    # Verify dot product with k_gold (0.28 on dim0, sqrt(1-0.28^2) on dim10) -> let's use exact cos=0.14 directly.
+    k_g = bank_hyb.keys[5].clone()
+    q_para = 0.14 * k_g + (1.0 - 0.14**2) ** 0.5 * q_unrel
+    q_para = F.normalize(q_para, dim=-1)
+    rescued = bank_hyb.retrieve_from_vector(q_para, query_token_ids=[1, 77, 88])
+    assert rescued and rescued[0]["slot_id"] == 5 and rescued[0]["hybrid_score"] >= 0.20
+
+
+def test_em_v44_query_as_negative_and_svd_anchor_training(tmp_path):
+    from scripts.train_adhara_em import _compute_centered_svd_basis, _train_span_router
+
+    torch.manual_seed(123)
+    base = _TinyMoELM(vocab=64, hidden=32, layers=4)
+    cfg = EMConfig.from_preset("tiny_test", memory_read_mode="span", span_query_source="final", memory_key_dim=8)
+    graft = AdharaEMGraft(base, cfg)
+
+    class _Tok:
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            return [((ord(ch) * 7 + i * 3) % 60) + 1 for i, ch in enumerate(text[:16])]
+
+    eps = [
+        {"teach": "remember_cat_mochi", "query": "cat_name_q1", "group_key": "g_cat", "answer": "mochi", "should_write": True},
+        {"teach": "remember_cat_mochi", "query": "what_pets_q2", "group_key": "g_cat", "answer": "mochi", "should_write": True},
+        {"teach": "allergy_peanuts_fact", "query": "diet_q1", "group_key": "g_diet", "answer": "peanut", "should_write": True},
+        {"teach": "project_code_star", "query": "proj_q1", "group_key": "g_proj", "answer": "star", "should_write": True},
+        {"teach": "chitchat_weather", "query": "", "answer": "", "should_write": False},
+    ]
+    anc = [{"prompt": "capital_france", "answer": "paris"}]
+
+    basis_res = _compute_centered_svd_basis([torch.randn(5, 32) + 3.0 for _ in range(16)], 8, torch.device("cpu"))
+    assert basis_res is not None
+    mu, basis = basis_res
+    assert basis.shape == (8, 32)
+    # Every SVD basis row must be orthogonal to mu so q_proj(h) == q_proj(h - mu) without a bias term.
+    assert float((basis @ F.normalize(mu, dim=-1)).abs().max().item()) < 1e-4
+
+    stats = _train_span_router(
+        graft,
+        _Tok(),
+        eps,
+        anc,
+        torch.device("cpu"),
+        epochs=18,
+        batch_size=4,
+        lr=8e-3,
+        gate_weight=1.0,
+        repel_weight=0.0,
+        update_weight=0.0,
+        query_neg_weight=1.0,
+        self_align_weight=0.3,
+        sem_preserve_weight=0.2,
+        svd_init=True,
+        dropout=0.0,
+        feature_cache=tmp_path / "v44_cache.pt",
+        seed=42,
+    )
+    assert stats["optimizer_steps"] > 0 and stats["final_loss"] < stats["initial_loss"]
+    tok = _Tok()
+    q_ids = torch.tensor([tok.encode("cat_name_q1")], dtype=torch.long)
+    t_ids = torch.tensor([tok.encode("remember_cat_mochi")], dtype=torch.long)
+    q_obs = graft.observe_user_turn(q_ids, allow_write=True, commit=False)
+    t_obs = graft.observe_user_turn(t_ids, allow_write=True, commit=False)
+    assert t_obs["max_beta"] > 0.5 and q_obs["max_beta"] < 0.5
+    graft.remove_hooks()
