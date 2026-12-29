@@ -1,6 +1,6 @@
 cff-version: 1.2.0
-title: "Project Adhara: Adhara-SRG (Layerless Self-Routing Graph) & Adhara-EM (Plug-in Continual Adaptation)"
-message: "If you use Adhara-SRG, Adhara-EM, or released weights in academic research or derivative works, please cite this repository and the accompanying technical reports."
+title: "Adhara Model Open Source"
+message: "If you use Adhara architectures, code, or released weights in academic research or derivative works, please cite this repository and the accompanying technical reports."
 type: software
 license: Apache-2.0
 repository-code: "https://github.com/umr-xiaomai/Adhara"
@@ -22,10 +22,6 @@ authors:
     given-names: "Jiatong"
     orcid: "https://orcid.org/0009-0008-6224-6571"
     affiliation: "Xi'an Hoilai Technology Co., Ltd."
-  - family-names: "Wang"
-    given-names: "Zixin"
-    orcid: "https://orcid.org/0009-0003-6738-4942"
-    affiliation: "Jilin University"
 references:
   - type: article
     title: "Adhara-EM: A Plug-in Continual Adaptation Package for Frozen Large Language Models"
@@ -38,8 +34,6 @@ references:
         given-names: "Xinyang"
       - family-names: "Wu"
         given-names: "Jiatong"
-      - family-names: "Wang"
-        given-names: "Zixin"
     year: 2026
     journal: "Preprints.org"
   - type: report
@@ -53,8 +47,6 @@ references:
         given-names: "Xinyang"
       - family-names: "Wu"
         given-names: "Jiatong"
-      - family-names: "Wang"
-        given-names: "Zixin"
     year: 2026
     institution:
       name: "Xi'an Hoilai Technology Co., Ltd. (StarLifeAI / Adhara Lab)"

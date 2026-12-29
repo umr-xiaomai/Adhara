@@ -1,4 +1,4 @@
-# Adhara-SRG architecture
+# Adhara Architecture & Empirical Ledger
 
 [English](README.md) · [中文](README_ZH.md) · [Contributing](CONTRIBUTING.md)
 
@@ -60,7 +60,7 @@ Each non-reentrant checkpoint segment binds its own first-entry flag. Only the o
 
 ### 3.2 Supervised writer training
 
-`scripts/train_srg.py --stage` supports five modes: `all`, `pretrain`, `sft`, `meta`, and `duplex`. `--stage all` runs language pretraining and `train_episodic_correction_meta`. `--stage pretrain` skips the latter. `--stage sft`, `--stage meta`, and `--stage duplex` load an existing portable checkpoint from `--model-dir` (see [Section 12](#12-post-sprint-5-extensions-and-adhara-em) for SFT/FSDP and full-duplex details). Explicit `--meta-file` rows contain `teach`, `query`, `answer` and optional `distractor`, `category` and `should_write`. A teaching turn produces a differentiable slot overlay. The answer loss is computed on a separate prompt without history. A negative episode penalizes the write gates. Categories balance the batch sampler. `--gate-weight` adds BCE on the peak slot gate. `--writer-only` selects the writer parameters. Legacy training updates all trainable parameters by default. The paged writer trains only the write head as described in section 10. It sets `online_write_trained` only after supervised writer gradients. `model.pt` carries this flag. The in-memory update path and the writer training path are tested separately.
+`scripts/train_srg.py --stage` supports six modes: `all`, `pretrain`, `sft`, `meta`, `episodic`, and `duplex`. `--stage all` runs language pretraining and `train_episodic_correction_meta`. `--stage pretrain` skips the latter. `--stage sft`, `--stage meta`, `--stage episodic`, and `--stage duplex` load an existing portable checkpoint from `--model-dir` (see [Section 12](#12-post-sprint-5-extensions-and-adhara-em) for SFT/FSDP, native `SRGEpisodicMemoryBank`, and full-duplex details). Explicit `--meta-file` rows contain `teach`, `query`, `answer` and optional `distractor`, `category` and `should_write`. A teaching turn produces a differentiable slot overlay. The answer loss is computed on a separate prompt without history. A negative episode penalizes the write gates. Categories balance the batch sampler. `--gate-weight` adds BCE on the peak slot gate. `--writer-only` selects the writer parameters. Legacy training updates all trainable parameters by default. The paged writer trains only the write head as described in section 10. It sets `online_write_trained` only after supervised writer gradients. `model.pt` carries this flag. The in-memory update path and the writer training path are tested separately.
 
 ### 3.3 Bounded growth and activation accounting
 

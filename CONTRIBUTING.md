@@ -1,8 +1,8 @@
-# Contributing to Adhara-SRG / 参与贡献指南
+# Contributing to Adhara / 参与贡献指南
 
-Thank you for contributing to **Adhara-SRG (Self-Routing Graph)**! Both code and released weights are licensed under **Apache-2.0**.
+Thank you for contributing to **Adhara Model Open Source** (covering native `Adhara-SRG` and plug-in `Adhara-EM`)! Both code and released weights are licensed under **Apache-2.0**.
 
-感谢你关注并参与 **Adhara-SRG（弧矢七自路由图架构）** 开源共创！本项目代码与发布权重均基于 **Apache-2.0** 协议开源。
+感谢你关注并参与 **Adhara Model Open Source**（涵盖原生 `Adhara-SRG` 与插件式 `Adhara-EM`）开源共创！本项目代码与发布权重均基于 **Apache-2.0** 协议开源。
 
 ---
 
@@ -64,6 +64,9 @@ python -B -m pytest -q -p no:cacheprovider tests/test_sprint6a.py
 # Text full-duplex (DuplexBridge, DuplexSession, HTTP/WS endpoints, reserved voice hooks)
 python -B -m pytest -q -p no:cacheprovider tests/test_srg_duplex.py
 
+# SRG v4.3-v4.4 upgrades (sandwich, Block AttnRes, p-RoPE/V-Norm, MTP, fused kernels, native episodic memory)
+python -B -m pytest -q -p no:cacheprovider tests/test_srg_v4_upgrades.py
+
 # Pragmatic Adhara-EM adapters, modular backbone plugins, and 1K-slot hybrid reranking
 python -B -m pytest -q -p no:cacheprovider tests/test_adhara_em.py
 
@@ -81,8 +84,8 @@ python -c 'from pathlib import Path; bad = [str(p) for p in Path("scripts").rglo
 
 ## 3. High-Impact Areas Welcoming Contributions / 重点欢迎贡献的方向
 
-- **Scaling & Distributed Training**: Extending existing `--parallelism ddp | fsdp_zero2 | fsdp_zero3` (`adhara_core/training_state.py`) with PyTorch FSDP2 (`fully_shard`) and multi-node NCCL scaling for `scripts/train_srg.py` across `verify_0.1b`, `assistant_1.5b_128k`, and `scale_10b` presets while keeping SSE page growth and AdamW moment transfer (`sync_optimizer_after_expansion`) seamless.
-- **Voice Full-Duplex Codecs**: Binding streaming neural audio codecs (e.g. 12.5 Hz RVQ) to the reserved `DuplexModalityCodec` protocol and training `AudioCodebookBridge` in `adhara_core/duplex.py`.
+- **Scaling & Distributed Training**: Extending existing `--parallelism ddp | fsdp_zero2 | fsdp_zero3` (`adhara_core/training_state.py`) with PyTorch FSDP2 (`fully_shard`) and multi-node NCCL scaling for `scripts/train_srg.py` across `verify_0.1b`, `adhara3_0.5b`, `srg_v4_1.5b`, and `scale_10b` presets while keeping SSE page growth and AdamW moment transfer (`sync_optimizer_after_expansion`) seamless.
+- **Voice Full-Duplex Codecs**: Binding streaming neural audio codecs (e.g. 12.5 Hz RVQ) to `DuplexModalityCodec` / `AudioCodebookBridge` or training encoder-free 16 kHz PCM streaming on `RawAudioFrameBridge` in `adhara_core/duplex.py`.
 - **Modular `Adhara-EM` Backbone Plugins**: Adding new model-family adapters under `adhara_em/backbones/` and verified presets under `config/em_presets/` without modifying existing backbone code.
 - **Kernel & Hardware Backends**: Triton / FlashAttention / grouped-BMM kernel acceleration for `adhara_core/unit_pool.py` and `adhara_core/sequence_ops.py`, plus CUDA / ROCm / MPS / Ascend NPU optimizations in `adhara_core/device_utils.py`.
 - **Quantization & Page Freezing**: INT4/INT8/FP8 page compression and on-demand dequantization improvements for `UnitPage.freeze_page_int8()` so large page pools run on single-GPU setups.
