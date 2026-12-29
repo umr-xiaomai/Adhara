@@ -22,9 +22,6 @@ authors:
     given-names: "Jiatong"
     orcid: "https://orcid.org/0009-0008-6224-6571"
     affiliation: "Xi'an Hoilai Technology Co., Ltd."
-  - family-names: "Di"
-    given-names: "Xiaoliang"
-    affiliation: "Shijiazhuang College of Applied Technology"
   - family-names: "Wang"
     given-names: "Zixin"
     orcid: "https://orcid.org/0009-0003-6738-4942"
@@ -41,8 +38,6 @@ references:
         given-names: "Xinyang"
       - family-names: "Wu"
         given-names: "Jiatong"
-      - family-names: "Di"
-        given-names: "Xiaoliang"
       - family-names: "Wang"
         given-names: "Zixin"
     year: 2026
@@ -58,8 +53,6 @@ references:
         given-names: "Xinyang"
       - family-names: "Wu"
         given-names: "Jiatong"
-      - family-names: "Di"
-        given-names: "Xiaoliang"
       - family-names: "Wang"
         given-names: "Zixin"
     year: 2026
