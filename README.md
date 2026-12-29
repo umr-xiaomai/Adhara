@@ -432,4 +432,11 @@ Earlier RTX 3080 Ti measurements are preserved in [ARCHITECTURE.md](ARCHITECTURE
 | [scripts/bench_implicit.py](scripts/bench_implicit.py) | Implicit relation questions and a training-family adaptation control |
 | [docs/gwt_reuse_research.md](docs/gwt_reuse_research.md) | Isolated research record of GWT/Eden reuse experiments (Rounds 1–4; kept out of default training) |
 | [tests/](tests/) | Regression suites & firewalls (`test_source_policy.py`, `test_srg_core.py`, `test_srg_duplex.py`, `test_adhara_em.py`, `test_sft_fsdp_halt.py`, `test_sprint6a.py`, `test_gwt_research_isolation.py`, etc.) |
-| [LICENSE](LICENSE) | Project license |
+| [LICENSE](LICENSE) · [NOTICE](NOTICE) · [CITATION.cff](CITATION.cff) | Official Apache-2.0 license, mandatory attribution notice, and citation metadata |
+
+---
+
+## License, Attribution & Citation
+
+- **License**: Released under the official [Apache License 2.0](LICENSE). Under Section 4 of Apache-2.0, any redistribution of this work or derivative works must include a copy of the license, clearly state modifications made to files, and retain the attribution notices in [NOTICE](NOTICE).
+- **Academic Use & Prior Art**: Reproduction and baseline comparison in academic research are warmly welcomed. In accordance with academic integrity and [CITATION.cff](CITATION.cff), please cite the repository and accompanying papers when using the architecture, code, or weights—do not strip copyright/attribution notices or present unmodified public designs as independent inventions. All public commits, tagged releases, and preprints constitute timestamped public prior art.

@@ -1,0 +1,67 @@
+cff-version: 1.2.0
+title: "Project Adhara: Adhara-SRG (Layerless Self-Routing Graph) & Adhara-EM (Plug-in Continual Adaptation)"
+message: "If you use Adhara-SRG, Adhara-EM, or released weights in academic research or derivative works, please cite this repository and the accompanying technical reports."
+type: software
+license: Apache-2.0
+repository-code: "https://github.com/umr-xiaomai/Adhara"
+authors:
+  - family-names: "Zhang"
+    given-names: "Zijian"
+    orcid: "https://orcid.org/0009-0007-2035-5860"
+    affiliation: "Xi'an Hoilai Technology Co., Ltd."
+    email: "xiaomai@hoilai.com"
+  - family-names: "Tian"
+    given-names: "Ray"
+    orcid: "https://orcid.org/0009-0007-2626-9912"
+    affiliation: "University of Waterloo"
+  - family-names: "Li"
+    given-names: "Xinyang"
+    orcid: "https://orcid.org/0009-0004-8970-2443"
+    affiliation: "Xi'an Hoilai Technology Co., Ltd."
+  - family-names: "Wu"
+    given-names: "Jiatong"
+    orcid: "https://orcid.org/0009-0008-6224-6571"
+    affiliation: "Xi'an Hoilai Technology Co., Ltd."
+  - family-names: "Di"
+    given-names: "Xiaoliang"
+    affiliation: "Shijiazhuang College of Applied Technology"
+  - family-names: "Wang"
+    given-names: "Zixin"
+    orcid: "https://orcid.org/0009-0003-6738-4942"
+    affiliation: "Jilin University"
+references:
+  - type: article
+    title: "Adhara-EM: A Plug-in Continual Adaptation Package for Frozen Large Language Models"
+    authors:
+      - family-names: "Zhang"
+        given-names: "Zijian"
+      - family-names: "Tian"
+        given-names: "Ray"
+      - family-names: "Li"
+        given-names: "Xinyang"
+      - family-names: "Wu"
+        given-names: "Jiatong"
+      - family-names: "Di"
+        given-names: "Xiaoliang"
+      - family-names: "Wang"
+        given-names: "Zixin"
+    year: 2026
+    journal: "Preprints.org"
+  - type: report
+    title: "Adhara-SRG: A Layerless Self-Routing World-Brain Architecture for Dynamic Computation, Live Expansion, and Deterministic Physical Grounding"
+    authors:
+      - family-names: "Zhang"
+        given-names: "Zijian"
+      - family-names: "Tian"
+        given-names: "Ray"
+      - family-names: "Li"
+        given-names: "Xinyang"
+      - family-names: "Wu"
+        given-names: "Jiatong"
+      - family-names: "Di"
+        given-names: "Xiaoliang"
+      - family-names: "Wang"
+        given-names: "Zixin"
+    year: 2026
+    institution:
+      name: "Xi'an Hoilai Technology Co., Ltd. (StarLifeAI / Adhara Lab)"

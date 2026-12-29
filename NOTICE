@@ -1,0 +1,17 @@
+Project Adhara (Adhara-SRG & Adhara-EM)
+Copyright 2026 Xi'an Hoilai Technology Co., Ltd. (StarLifeAI / Adhara Lab) and Project Adhara Contributors.
+
+This product includes original software and neural architecture designs developed by
+Xi'an Hoilai Technology Co., Ltd. (https://github.com/umr-xiaomai/Adhara), including:
+- Adhara-SRG (Layerless Self-Routing Graph Architecture, Subspace Split Expansion (SSE),
+  Unified PagedUnitPool, Native SRGEpisodicMemoryBank, SM89 Triton Kernels, and DuplexBridge)
+- Adhara-EM (Plug-in Continual Adaptation Package for Frozen Large Language Models)
+
+Pursuant to Section 4(d) of the Apache License, Version 2.0, any redistribution of this Work
+or Derivative Works must retain the attribution notices contained in this NOTICE file.
+
+Pursuant to Section 6 of the Apache License, Version 2.0, this license does not grant
+permission to use the trade names, trademarks, service marks, or product names of
+Xi'an Hoilai Technology Co., Ltd., StarLifeAI, HoiLai, or Adhara, except as required for
+reasonable and customary use in describing the origin of the Work and reproducing the
+content of this NOTICE file.

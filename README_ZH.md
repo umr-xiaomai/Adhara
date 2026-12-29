@@ -444,4 +444,11 @@ $$r_t^{(s+1)} = \operatorname{Norm}\!\Big(\alpha_r r_t^{(s)} + \Delta r_{t,\text
 | [scripts/bench_implicit.py](scripts/bench_implicit.py) | 省略中间关系的问法与训练人物补充训练对照 |
 | [docs/gwt_reuse_research.md](docs/gwt_reuse_research.md) | GWT/Eden 复用试验隔离记录（1–4 轮，不进入默认训练） |
 | [tests/](tests/) | 回归测试与防火墙（`test_source_policy.py`、`test_srg_core.py`、`test_srg_duplex.py`、`test_adhara_em.py`、`test_sft_fsdp_halt.py`、`test_sprint6a.py`、`test_gwt_research_isolation.py` 等） |
-| [LICENSE](LICENSE) | 开源协议 |
+| [LICENSE](LICENSE) · [NOTICE](NOTICE) · [CITATION.cff](CITATION.cff) | 官方 Apache-2.0 开源协议、强制归属声明与学术引用元数据 |
+
+---
+
+## 开源协议、归属与学术引用
+
+- **开源协议**：本项目采用官方标准 [Apache License 2.0](LICENSE)。依据协议第 4 条，任何二次分发或衍生作品必须附带协议副本、在修改文件中显著标注改动，并完整保留 [NOTICE](NOTICE) 中的版权与归属声明。
+- **学术规范与现有技术说明**：非常欢迎高校与研究团队直接复现或作为基线对比。请遵循学术诚信与 [CITATION.cff](CITATION.cff) 规范明确标注出处与原论文，严禁抹除版权/归属声明或将已公开架构冒充原创成果。本仓库全部公开提交记录、Release 标签及配套预印本均构成具公开时间戳的全球现有技术（Prior Art）。
