@@ -90,7 +90,7 @@ def _episodes(args: argparse.Namespace, tok: ByteBPETokenizer, length: int) -> l
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train Adhara-SRG from scratch with SSE page expansion")
     parser.add_argument("--preset", type=str, default="verify_0.1b",
-                        help="tiny | small | verify_0.1b | adhara3_0.5b | srg_v4_0.5b | srg_v4_1.5b | assistant_1.5b_128k | scale_10b")
+                        help="tiny | small | verify_0.1b | adhara3_0.5b | adhara3.1_0.5b | srg_v4_0.5b | srg_v4_1.5b | assistant_1.5b_128k | scale_10b")
     parser.add_argument("--shards", type=Path, nargs="+", help="Ordered packed int32/uint16 files")
     parser.add_argument("--tokenizer", type=Path)
     parser.add_argument("--resume", type=Path)

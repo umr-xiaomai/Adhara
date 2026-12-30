@@ -413,10 +413,11 @@ class SRGConfig:
                 write_top_k=4,
                 preset_name="assistant_1.5b_128k",
             ),
-            # Adhara3-0.5B / SRG v4.4 language-balanced L40S sweet-spot (~480M init -> ~792M max SSE):
-            # 4+6+4 Huginn sandwich (~82M distinct hybrid stages) + 2A+2D dynamic seq routing +
-            # step conditioning + Block AttnRes + p-RoPE/V-Norm + rank-128 Tensor-Core unit pool
-            # (2.1% density, 50/50 shared-vs-routed FFN) + MTP speculative head + MoR + EM memory.
+            # Adhara3-0.5B / Adhara3.1 System-1 core (SRG v4.4 language-balanced L40S sweet-spot,
+            # ~480M init -> ~792M max SSE): 4+6+4 Huginn sandwich (~82M distinct hybrid stages) +
+            # 2A+2D dynamic seq routing + step conditioning + Block AttnRes + p-RoPE/V-Norm +
+            # rank-128 Tensor-Core unit pool (2.1% density, 50/50 shared-vs-routed FFN) +
+            # MTP speculative head + MoR + dual-track native EM memory + optional WSV bridge.
             "srg_v4_0.5b": dict(
                 vocab_size=49152,
                 d_model=1024,
@@ -554,13 +555,19 @@ class SRGConfig:
                 preset_name="scale_10b",
             ),
         }
-        if key == "adhara3_0.5b":
-            params = dict(presets["srg_v4_0.5b"])
-            params["preset_name"] = "adhara3_0.5b"
+        aliases = {
+            "adhara3_0.5b": "srg_v4_0.5b",
+            "adhara3.1_0.5b": "srg_v4_0.5b",
+            "adhara31_0.5b": "srg_v4_0.5b",
+            "adhara3.1": "srg_v4_0.5b",
+        }
+        if key in aliases:
+            params = dict(presets[aliases[key]])
+            params["preset_name"] = key
             params.update(overrides)
             return cls(**params)
         if key not in presets:
-            raise ValueError(f"unknown preset {name!r}; expected one of {sorted([*presets, 'adhara3_0.5b'])}")
+            raise ValueError(f"unknown preset {name!r}; expected one of {sorted([*presets, *aliases])}")
         params = dict(presets[key])
         params.update(overrides)
         return cls(**params)

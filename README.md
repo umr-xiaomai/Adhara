@@ -12,7 +12,7 @@ This repository hosts our continual-learning model architectures, training pipel
 
 | Line | Codebase | Status | Overview |
 |---|---|---|---|
-| **Native `Adhara-SRG`** *(Self-Routing Graph)* | [`adhara_core/`](adhara_core/) | **Active Flagship** | Pure-PyTorch layerless self-routing architecture trained from scratch with zero external LLM, tokenizer, or database dependencies. Unifies dynamic-depth sequence mixing (`LatentAttnOp` + Gated DeltaNet over `SharedLatentKV`), `PagedUnitPool` with live Subspace Split Expansion (SSE) and INT8 page freezing, native dual-gate `SRGEpisodicMemoryBank`, SM89 Triton/FLA kernels, `80 ms` full-duplex (`DuplexBridge` + `RawAudioFrameBridge`), and elastic multi-GPU 24h resume. Current presets include `adhara3_0.5b` (`srg_v4_0.5b`) and `srg_v4_1.5b`. |
+| **Native `Adhara-SRG`** *(Self-Routing Graph · **`Adhara3.1`** System-1 Brain)* | [`adhara_core/`](adhara_core/) | **Active Flagship** | Pure-PyTorch layerless self-routing architecture trained from scratch with zero external LLM, tokenizer, or database dependencies. Powers **`Adhara3.1`** (`StarLife-WSV + JEPA + Adhara-SRG` dual-layer world brain), unifying dynamic-depth sequence mixing (`LatentAttnOp` + Gated DeltaNet over `SharedLatentKV`), `PagedUnitPool` with live Subspace Split Expansion (SSE) and INT8 page freezing, dual-track `SRGEpisodicMemoryBank` (entity-ID slots + shallow visual prototypes + text spans), SM89 Triton/FLA kernels, `80 ms` full-duplex (`DuplexBridge` + zero-init `WorldStateFrameBridge` + `RawAudioFrameBridge`), and elastic multi-GPU 24h resume. Presets include `adhara3.1_0.5b` / `adhara3_0.5b` (`srg_v4_0.5b`) and `srg_v4_1.5b`. |
 | **Plug-in `Adhara-EM`** *(Episodic Memory Package)* | [`adhara_em/`](adhara_em/) | **Mature Open Releases** | Lightweight (`22–34 MiB`) modular continual adaptation packages (`SharedPagedMemoryBank`, user-only `EMOnlineWriteHead`, zero-initialized `ResidualBifurcationAdapter`) grafted onto frozen open-weight MoE / CausalLM / VLM backbones via [`adhara_em/backbones/`](adhara_em/backbones/) and [`config/em_presets/`](config/em_presets/). Its verified dual-gate verbatim episodic memory mechanism has been natively absorbed into `Adhara-SRG` (`SRGEpisodicMemoryBank`). |
 
 ---
@@ -27,7 +27,7 @@ Verified open-weight distributions (with `trust_remote_code=True` auto-mount on 
 | **`Adhara3-EM-35B-A3B-Qwen4-BrainPack`** *(22.1 MiB)* | Plug-in continual adaptation package for local `Qwen4-35B-A3B-FP8` | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack) |
 | **`Adhara3-EM-4B-Qwen3.5`** *(Full Auto-Mount, ~8 GiB BF16)* | Stage-1 BF16 `Qwen3.5-4B` (297/297 vision intact) + `33.9 MiB` 2K-slot hybrid package: live **V4.4** (`fdec3f0f…`, `0.00%` query false-write) & sealed paper **V4.3** (`91673697…`) in git history | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5) | [Hoilai/Adhara3-EM-4B-Qwen3.5](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5) |
 | **`Adhara3-EM-4B-Qwen3.5-BrainPack`** *(33.9 MiB + LoRA)* | Plug-in continual adaptation package + Stage-1 Identity LoRA & deterministic `merge4.py` for local `Qwen3.5-4B` | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack) | [Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack) |
-| **`Adhara3-0.5B`** *(Native `Adhara-SRG`)* | `480.36M → 791.86M` layerless self-routing preset (`4+6+4` sandwich, `Block AttnRes`, `MTP`, native `SRGEpisodicMemoryBank`, `80 ms` full-duplex) | *In pretraining pipeline* | *In pretraining pipeline* |
+| **`Adhara3-0.5B` / `Adhara3.1`** *(Native `Adhara-SRG` · `WSV + JEPA + SRG`)* | `480.36M → 791.86M` layerless self-routing core (`adhara3.1_0.5b` / `adhara3_0.5b`: `4+6+4` sandwich, `Block AttnRes`, `MTP`, dual-track `SRGEpisodicMemoryBank`, `80 ms` full-duplex + `WorldStateFrameBridge` for `StarLife-WSV` / `V-JEPA 2` System-0 coupling) | *In pretraining pipeline* | *In pretraining pipeline* |
 
 **Accompanying Technical Reports**:
 - *Adhara-EM: A Plug-in Continual Adaptation Package for Frozen Large Language Models* (Preprints.org, 2026)
@@ -78,7 +78,10 @@ python scripts/train_srg.py --stage duplex --model-dir work/sft --duplex-file du
 python -B -m scripts.pack_parquet corpus/*.parquet --tokenizer vocab.json --out work/packed
 
 # Profile SM89 Triton / FLA throughput & VRAM on L40S
-python scripts/profile_srg_l40s.py --presets adhara3_0.5b --backends auto pytorch --batch-size 4 --seq-len 2048
+python scripts/profile_srg_l40s.py --presets adhara3.1_0.5b --backends auto pytorch --batch-size 4 --seq-len 2048
+
+# Matched-FLOPs 4-arm LM benchmark (Dense vs. Layered MoE vs. SRG v4.4 Static vs. SRG v4.4 + Live SSE)
+python scripts/bench_m2_matched_arms.py --scale m2_150m --packed-dir work/packed --out-dir work/m2 --include-ablations
 
 # Elastic multi-GPU launch (preserves full AdamW moments across 1/2/3/4 GPUs at constant global batch)
 bash scripts/launch_srg_elastic.sh

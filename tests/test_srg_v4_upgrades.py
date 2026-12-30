@@ -84,7 +84,14 @@ def _write_shards(tmp_path: Path, n_tokens: int = 256) -> list[Path]:
 
 
 def test_v4_presets_config_and_anatomy_compliance():
-    for preset, lo_m, hi_m in (("adhara3_0.5b", 350, 700), ("srg_v4_0.5b", 350, 700), ("srg_v4_1.5b", 1200, 2200)):
+    for preset, lo_m, hi_m in (
+        ("adhara3_0.5b", 350, 700),
+        ("adhara3.1_0.5b", 350, 700),
+        ("adhara31_0.5b", 350, 700),
+        ("adhara3.1", 350, 700),
+        ("srg_v4_0.5b", 350, 700),
+        ("srg_v4_1.5b", 1200, 2200),
+    ):
         cfg = SRGConfig.from_preset(preset)
         assert cfg.preset_name == preset
         assert cfg.prelude_steps == 4 and cfg.coda_steps == 4

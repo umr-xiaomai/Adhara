@@ -12,7 +12,7 @@
 
 | 路线 | 代码目录 | 当前状态 | 架构与能力说明 |
 |---|---|---|---|
-| **原生架构 `Adhara-SRG`**（自路由图） | [`adhara_core/`](adhara_core/) | **主力旗舰路线** | 从零训练的纯 PyTorch 无固定层自路由基础模型，零外部 LLM、分词器与数据库依赖。统一动态深度异构序列路由（`SharedLatentKV` 总线上的 `LatentAttnOp` + Gated DeltaNet）、支持在线可写槽与恒定激活量实时扩容（SSE + 页级 INT8 冻结）的 `PagedUnitPool`、原生双门控无损情节记忆 `SRGEpisodicMemoryBank`、SM89 Triton/FLA 融合算子、`80 ms` 文本全双工（`DuplexBridge` + 预留 16 kHz `RawAudioFrameBridge`）及跨卡数 24h 弹性续训。最新预设含 `adhara3_0.5b`（别名 `srg_v4_0.5b`）与 `srg_v4_1.5b`。 |
+| **原生架构 `Adhara-SRG`**（自路由图 · **`Adhara3.1`** 内脑） | [`adhara_core/`](adhara_core/) | **主力旗舰路线** | 从零训练的纯 PyTorch 无固定层自路由基础模型，零外部 LLM、分词器与数据库依赖。驱动 **`Adhara3.1`**（`StarLife-WSV + JEPA + Adhara-SRG` 双层世界大脑），统一动态深度异构序列路由（`SharedLatentKV` 总线上的 `LatentAttnOp` + Gated DeltaNet）、支持在线可写槽与恒定激活量实时扩容（SSE + 页级 INT8 冻结）的 `PagedUnitPool`、双轨无损情景记忆 `SRGEpisodicMemoryBank`（确定性实体槽 + 浅层视觉原型 + 文本槽）、SM89 Triton/FLA 融合算子、`80 ms` 文本全双工（`DuplexBridge` + 零漂移 `WorldStateFrameBridge` + 预留 16 kHz `RawAudioFrameBridge`）及跨卡数 24h 弹性续训。预设含 `adhara3.1_0.5b` / `adhara3_0.5b`（别名 `srg_v4_0.5b`）与 `srg_v4_1.5b`。 |
 | **插件发行线 `Adhara-EM`**（情景记忆包） | [`adhara_em/`](adhara_em/) | **成熟开源发行版** | 面向冻结开源 MoE / CausalLM / VLM 的轻量模块化持续适配包（`22–34 MiB` 便携 `brain.pt`），集成跨层 `SharedPagedMemoryBank`、仅看用户输入的 `EMOnlineWriteHead` 与零初始化条件分叉 `ResidualBifurcationAdapter`，经 [`adhara_em/backbones/`](adhara_em/backbones/) 与 [`config/em_presets/`](config/em_presets/) 适配多家族底座。其验证通过的双门控情景记忆机制现已完整原生并入 `Adhara-SRG`（`SRGEpisodicMemoryBank`）。 |
 
 ---
@@ -27,7 +27,7 @@
 | **`Adhara3-EM-35B-A3B-Qwen4-BrainPack`**（22.1 MiB） | 适合本地已有 `Qwen4-35B-A3B-FP8` 的轻量插件式持续适配包 | [hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-35B-A3B-Qwen4-BrainPack) | [Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-35B-A3B-Qwen4-BrainPack) |
 | **`Adhara3-EM-4B-Qwen3.5`**（完整自动挂载主仓，~8 GiB BF16） | 阶段一 BF16 `Qwen3.5-4B`（297/297 视觉张量零改动）+ `33.9 MiB` 千槽混合适配包：线上主分支 **V4.4**（`fdec3f0f…`，提问误写率 `0.00%`），历史提交保留论文 **V4.3** 快照（`91673697…`） | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5) | [Hoilai/Adhara3-EM-4B-Qwen3.5](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5) |
 | **`Adhara3-EM-4B-Qwen3.5-BrainPack`**（33.9 MiB + LoRA） | 轻量插件式持续适配包 + 阶段一身份 LoRA 与确定性合并脚本 `merge4.py`（适配本地 `Qwen3.5-4B`） | [hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack](https://huggingface.co/hoilai-ltd/Adhara3-EM-4B-Qwen3.5-BrainPack) | [Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack](https://modelscope.cn/models/Hoilai/Adhara3-EM-4B-Qwen3.5-BrainPack) |
-| **`Adhara3-0.5B`**（原生 `Adhara-SRG`） | `480.36M → 791.86M` 无层自路由旗舰预设（`4+6+4` 三明治、`Block AttnRes`、`MTP`、原生 `SRGEpisodicMemoryBank`、`80 ms` 全双工） | *预训练队列中* | *预训练队列中* |
+| **`Adhara3-0.5B` / `Adhara3.1`**（原生 `Adhara-SRG` · `WSV + JEPA + SRG`） | `480.36M → 791.86M` 无层自路由核心（`adhara3.1_0.5b` / `adhara3_0.5b`：`4+6+4` 三明治、`Block AttnRes`、`MTP`、双轨 `SRGEpisodicMemoryBank`、`80 ms` 全双工 + 面向 `StarLife-WSV` / `V-JEPA 2` 的 `WorldStateFrameBridge`） | *预训练队列中* | *预训练队列中* |
 
 **配套技术报告**：
 - *Adhara-EM: A Plug-in Continual Adaptation Package for Frozen Large Language Models*（Preprints.org，2026）
@@ -78,7 +78,10 @@ python scripts/train_srg.py --stage duplex --model-dir work/sft --duplex-file du
 python -B -m scripts.pack_parquet corpus/*.parquet --tokenizer vocab.json --out work/packed
 
 # L40S (SM89) Triton / FLA 算子吞吐与显存测速
-python scripts/profile_srg_l40s.py --presets adhara3_0.5b --backends auto pytorch --batch-size 4 --seq-len 2048
+python scripts/profile_srg_l40s.py --presets adhara3.1_0.5b --backends auto pytorch --batch-size 4 --seq-len 2048
+
+# 等 FLOPs 四臂对照基准（Dense vs Layered MoE vs SRG v4.4 Static vs SRG v4.4 + 在线 SSE）
+python scripts/bench_m2_matched_arms.py --scale m2_150m --packed-dir work/packed --out-dir work/m2 --include-ablations
 
 # 跨 1/2/3/4 卡弹性续训启动脚本（保持全局批大小恒定、完整恢复 AdamW 动量）
 bash scripts/launch_srg_elastic.sh
