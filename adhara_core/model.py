@@ -700,6 +700,7 @@ class AdharaSRG(nn.Module):
         audio_vocab_size: int | None = None,
         raw_audio_frame_samples: int | None = None,
         raw_audio_hop_samples: int | None = None,
+        world_state_dim: int | None = None,
     ) -> DuplexBridge:
         """Attach or upgrade the dual-stream full-duplex bridge on an existing AdharaSRG checkpoint."""
         self.config.duplex_enabled = True
@@ -713,6 +714,8 @@ class AdharaSRG(nn.Module):
             self.config.duplex_raw_audio_frame_samples = int(raw_audio_frame_samples)
         if raw_audio_hop_samples is not None:
             self.config.duplex_raw_audio_hop_samples = int(raw_audio_hop_samples)
+        if world_state_dim is not None:
+            self.config.duplex_world_state_dim = int(world_state_dim)
         self.config.__post_init__()
         dev = self.tok_emb.weight.device
         dtype = self.tok_emb.weight.dtype
@@ -733,9 +736,22 @@ class AdharaSRG(nn.Module):
                     or self.duplex.raw_audio_bridge.frame_samples != self.config.duplex_raw_audio_frame_samples
                 )
             )
+            or (
+                self.config.duplex_world_state_dim > 0
+                and (
+                    self.duplex.world_state_bridge is None
+                    or self.duplex.world_state_bridge.state_dim != self.config.duplex_world_state_dim
+                )
+            )
         )
         if needs_new:
-            self.duplex = DuplexBridge(self.config).to(device=dev, dtype=dtype)
+            prev_sd = self.duplex.state_dict() if self.duplex is not None else None
+            new_bridge = DuplexBridge(self.config).to(device=dev, dtype=dtype)
+            if prev_sd is not None:
+                cur_sd = new_bridge.state_dict()
+                compatible = {k: v for k, v in prev_sd.items() if k in cur_sd and cur_sd[k].shape == v.shape}
+                new_bridge.load_state_dict(compatible, strict=False)
+            self.duplex = new_bridge
         return self.duplex
 
     def _output_weight(self) -> torch.Tensor:
@@ -1572,6 +1588,7 @@ class AdharaSRG(nn.Module):
         user_audio_codes: torch.Tensor | None = None,
         assistant_prev_audio_codes: torch.Tensor | None = None,
         user_audio_waveform: torch.Tensor | None = None,
+        world_state_frames: torch.Tensor | None = None,
         target_text_ids: torch.Tensor | None = None,
         target_actions: torch.Tensor | None = None,
         target_audio_codes: torch.Tensor | None = None,
@@ -1586,7 +1603,7 @@ class AdharaSRG(nn.Module):
         adaptive_halt: bool = False,
         update_stats: bool | None = None,
     ) -> dict[str, Any]:
-        """Simultaneous dual-stream full-duplex forward pass (text today, reserved codec/raw-PCM audio)."""
+        """Simultaneous dual-stream full-duplex forward pass (text today, reserved codec/raw-PCM/WSV bridges)."""
         if self.duplex is None:
             raise RuntimeError("duplex is not enabled on this model; call model.enable_duplex() first")
         fused, activity = self.duplex.fuse_inputs(
@@ -1596,6 +1613,7 @@ class AdharaSRG(nn.Module):
             user_audio_codes=user_audio_codes,
             assistant_prev_audio_codes=assistant_prev_audio_codes,
             user_audio_waveform=user_audio_waveform,
+            world_state_frames=world_state_frames,
         )
         out = self.forward(
             inputs_embeds=fused,
@@ -2265,6 +2283,7 @@ class AdharaSRG(nn.Module):
         }
         if self.episodic_memory is not None:
             payload["episodic_spans"] = self.episodic_memory.export_spans()
+            payload["episodic_meta"] = self.episodic_memory.export_metadata()
         torch.save(payload, target / "model.pt")
         return target
 
@@ -2312,6 +2331,8 @@ class AdharaSRG(nn.Module):
         model.load_state_dict(payload["state_dict"], strict=True)
         if model.episodic_memory is not None and "episodic_spans" in payload:
             model.episodic_memory.load_spans(payload["episodic_spans"])
+        if model.episodic_memory is not None and "episodic_meta" in payload:
+            model.episodic_memory.load_metadata(payload["episodic_meta"])
         model.unit_pool.bifurcation_children.validate(model.unit_pool)
         model.to(device)
         return model, tok

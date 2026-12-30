@@ -191,6 +191,42 @@ class RawAudioFrameBridge(nn.Module):
         return self.out_proj(self.frame_norm(self.frame_proj(frames.to(self.frame_proj.weight.dtype))))
 
 
+class WorldStateFrameBridge(nn.Module):
+    """Zero-shock explicit physical world-state frame bridge (StarLife-WSV -> Adhara-SRG).
+
+    Projects compact per-tick explicit world-state summaries (e.g. active pose deltas,
+    Horizon ``collapse_risk``, ``margin_mm``, discrete topology event flags, and abstention bits)
+    into ``d_model`` via RMSNorm + SiLU + zero-initialized residual output projection,
+    preserving exact 0.0 step-0 text logit drift when attached to any pretrained SRG checkpoint.
+    """
+
+    def __init__(self, d_model: int, state_dim: int, norm_eps: float = 1e-6) -> None:
+        super().__init__()
+        if state_dim < 1:
+            raise ValueError("state_dim must be positive")
+        self.d_model = int(d_model)
+        self.state_dim = int(state_dim)
+        self.state_norm = RMSNorm(self.state_dim, eps=norm_eps)
+        self.in_proj = nn.Linear(self.state_dim, self.d_model, bias=False)
+        nn.init.normal_(self.in_proj.weight, std=0.02)
+        self.out_norm = RMSNorm(self.d_model, eps=norm_eps)
+        self.out_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+
+    def embed_state_frames(self, state_frames: torch.Tensor) -> torch.Tensor:
+        """Project explicit world-state frames ``(B, T, state_dim)`` or ``(B, state_dim)`` to ``(B, T, d_model)``."""
+        if state_frames.ndim == 2:
+            state_frames = state_frames.unsqueeze(1)
+        if state_frames.ndim != 3:
+            raise ValueError(
+                f"expected 2D (B, D) or 3D (B, T, D) world_state_frames, got shape {tuple(state_frames.shape)}"
+            )
+        if int(state_frames.shape[-1]) != self.state_dim:
+            raise ValueError(f"expected state_dim={self.state_dim}, got {int(state_frames.shape[-1])}")
+        h = F.silu(self.in_proj(self.state_norm(state_frames.to(self.in_proj.weight.dtype))))
+        return self.out_proj(self.out_norm(h))
+
+
 # ============================================================================
 # 2. Low-Latency TTS Streaming Sink Interface
 # ============================================================================
@@ -298,6 +334,13 @@ class DuplexBridge(nn.Module):
                 hop_samples=config.duplex_raw_audio_hop_samples or None,
                 norm_eps=config.norm_eps,
             )
+        self.world_state_bridge: WorldStateFrameBridge | None = None
+        if config.duplex_world_state_dim > 0:
+            self.world_state_bridge = WorldStateFrameBridge(
+                self.d_model,
+                config.duplex_world_state_dim,
+                norm_eps=config.norm_eps,
+            )
 
     def fuse_inputs(
         self,
@@ -308,6 +351,7 @@ class DuplexBridge(nn.Module):
         user_audio_codes: torch.Tensor | None = None,
         assistant_prev_audio_codes: torch.Tensor | None = None,
         user_audio_waveform: torch.Tensor | None = None,
+        world_state_frames: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fuse simultaneous user & assistant streams into one (B, T, d_model) SRG input tensor.
 
@@ -349,6 +393,14 @@ class DuplexBridge(nn.Module):
             elif raw_delta.shape[1] > t_fused:
                 raw_delta = raw_delta[:, :t_fused, :]
             fused = fused + raw_delta.to(dtype=fused.dtype)
+        if self.world_state_bridge is not None and world_state_frames is not None:
+            wsv_delta = self.world_state_bridge.embed_state_frames(world_state_frames)
+            t_fused = fused.shape[1]
+            if wsv_delta.shape[1] < t_fused:
+                wsv_delta = F.pad(wsv_delta, (0, 0, 0, t_fused - wsv_delta.shape[1]))
+            elif wsv_delta.shape[1] > t_fused:
+                wsv_delta = wsv_delta[:, :t_fused, :]
+            fused = fused + wsv_delta.to(dtype=fused.dtype)
         return fused, activity
 
     def predict_outputs(self, norm_hidden: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
@@ -441,6 +493,7 @@ class DuplexSession:
         *,
         user_audio_codes: list[int] | None = None,
         raw_audio_chunk: Any | None = None,
+        world_state_frame: torch.Tensor | list[float] | None = None,
         temperature: float = 0.0,
         top_k: int = 40,
         steps_override: int | None = None,
@@ -471,6 +524,17 @@ class DuplexSession:
             else None
         )
 
+        wsv_t = None
+        if world_state_frame is not None:
+            if isinstance(world_state_frame, torch.Tensor):
+                wsv_t = world_state_frame.to(device=device, dtype=self.model.tok_emb.weight.dtype)
+                if wsv_t.ndim == 1:
+                    wsv_t = wsv_t.view(1, 1, -1)
+                elif wsv_t.ndim == 2:
+                    wsv_t = wsv_t.unsqueeze(1)
+            else:
+                wsv_t = torch.tensor([[list(world_state_frame)]], device=device, dtype=self.model.tok_emb.weight.dtype)
+
         # Keep one continuous document stream across ticks within a duplex session.
         doc_t = torch.zeros((1, 1), device=device, dtype=torch.long)
         out = self.model.forward_duplex(
@@ -478,6 +542,7 @@ class DuplexSession:
             a_t,
             user_audio_codes=u_aud_t,
             assistant_prev_audio_codes=a_aud_t,
+            world_state_frames=wsv_t,
             doc_ids=doc_t,
             steps_override=steps_override,
             kv_cache=self.kv_cache,

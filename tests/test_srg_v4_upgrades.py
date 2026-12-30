@@ -746,3 +746,157 @@ def test_v44_fused_kernels_gather_scatter_swiglu_and_chunked_ce_parity():
     out_b["loss"].backward()
     assert torch.allclose(m_a.tok_emb.weight.grad, m_b.tok_emb.weight.grad, atol=1e-5)
     assert torch.allclose(m_a.step_attn_res.final_query.grad, m_b.step_attn_res.final_query.grad, atol=1e-5)
+
+
+def test_dual_track_episodic_entity_map_visual_prototypes_and_checkpoint_roundtrip(tmp_path):
+    tok = ByteBPETokenizer(regex_version="v2")
+    model = _make_v4_tiny(seed=81, vocab_size=tok.vocab_size)
+    model.eval()
+    bank = model.episodic_memory
+    assert bank is not None
+
+    # Force identical neural keys to verify deterministic entity_slot_map prevents same-template cross-entity clobbering.
+    h_same = torch.ones(1, 4, bank.d_model)
+    proto_a = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    proto_b = torch.tensor([0.0, 1.0, 0.0, 0.0])
+
+    r1 = bank.commit_entity_state(
+        "track_obj_01",
+        h_same,
+        tok.encode("obj_01 is M6 titanium locknut inside blue_box_03", allow_special=False),
+        visual_prototype=proto_a,
+    )
+    r2 = bank.commit_entity_state(
+        "track_obj_02",
+        h_same,
+        tok.encode("obj_02 is ceramic mug on table", allow_special=False),
+        visual_prototype=proto_b,
+    )
+    assert r1["wrote"] and r2["wrote"]
+    assert r1["slot_id"] != r2["slot_id"]
+    assert not r2["overwrote"]
+
+    # Same track_id updates in place with 0 cross-entity overwrites
+    r1_upd = bank.commit_entity_state(
+        "track_obj_01",
+        h_same,
+        tok.encode("obj_01 is M6 titanium locknut moved to tray_01", allow_special=False),
+    )
+    assert r1_upd["overwrote"] and r1_upd["slot_id"] == r1["slot_id"]
+    assert bank.entity_slot_map["track_obj_01"] == r1["slot_id"]
+    assert bank.entity_slot_map["track_obj_02"] == r2["slot_id"]
+
+    # Visual prototype lookup matches confident prototype and abstains on ambiguous / OOD vectors
+    m_hit = bank.match_visual_prototype(torch.tensor([0.99, 0.10, 0.0, 0.0]), min_cosine=0.80, min_margin=0.10)
+    assert m_hit["matched"] and not m_hit["abstained"]
+    assert m_hit["entity_id"] == "track_obj_01" and m_hit["slot_id"] == r1["slot_id"]
+
+    m_amb = bank.match_visual_prototype(torch.tensor([0.71, 0.70, 0.0, 0.0]), min_cosine=0.60, min_margin=0.10)
+    assert not m_amb["matched"] and m_amb["abstained"] and m_amb["reason"] == "low_margin"
+
+    m_ood = bank.match_visual_prototype(torch.tensor([0.0, 0.0, 1.0, 0.0]), min_cosine=0.65, min_margin=0.05)
+    assert not m_ood["matched"] and m_ood["abstained"] and m_ood["reason"] == "low_cosine"
+
+    # Consolidate writable -> locked preserves entity_slot_map and visual_prototypes
+    cons = bank.consolidate_to_locked()
+    assert cons["migrated"] == 2
+    assert bank.entity_slot_map["track_obj_01"] >= bank.n_writable
+    m_after = bank.match_visual_prototype(torch.tensor([0.99, 0.10, 0.0, 0.0]), min_cosine=0.80, min_margin=0.10)
+    assert m_after["matched"] and m_after["entity_id"] == "track_obj_01"
+
+    # Checkpoint save/load roundtrip preserves dual-track metadata cleanly
+    ckpt = model.save_checkpoint(tmp_path / "dual_track_ckpt", tok)
+    reloaded, _ = AdharaSRG.load_checkpoint(ckpt, device="cpu")
+    assert reloaded.episodic_memory is not None
+    assert reloaded.episodic_memory.entity_slot_map == bank.entity_slot_map
+    m_reload = reloaded.episodic_memory.match_visual_prototype(
+        torch.tensor([0.99, 0.10, 0.0, 0.0]), min_cosine=0.80, min_margin=0.10
+    )
+    assert m_reload["matched"] and m_reload["entity_id"] == "track_obj_01"
+
+
+def test_world_state_frame_bridge_zero_step_drift_grad_and_duplex_session(tmp_path):
+    from adhara_core import DUPLEX_SILENCE_ID, DuplexSession, WorldStateFrameBridge
+
+    torch.manual_seed(83)
+    tok = ByteBPETokenizer(regex_version="v2")
+    cfg = SRGConfig.from_preset("tiny", vocab_size=tok.vocab_size, duplex_enabled=True, duplex_tick_ms=80)
+    model = AdharaSRG(cfg)
+    model.eval()
+
+    u_ids = torch.tensor([[12, 13, 14]], dtype=torch.long)
+    a_ids = torch.full_like(u_ids, DUPLEX_SILENCE_ID)
+    base_out = model.forward_duplex(u_ids, a_ids, update_stats=False)
+
+    bridge = model.enable_duplex(world_state_dim=16)
+    assert isinstance(bridge.world_state_bridge, WorldStateFrameBridge)
+    assert anatomy_report(model)["passed"]
+
+    # Zero-initialized WorldStateFrameBridge guarantees exact 0.0 step-0 text & control logit drift
+    wsv_frames = torch.randn(1, 3, 16)
+    wsv_out = model.forward_duplex(u_ids, a_ids, world_state_frames=wsv_frames, update_stats=False)
+    assert float((wsv_out["logits"] - base_out["logits"]).abs().max().item()) == 0.0
+    assert float((wsv_out["control_logits"] - base_out["control_logits"]).abs().max().item()) == 0.0
+
+    # Gradients flow into WorldStateFrameBridge during duplex training
+    model.train()
+    tr = model.forward_duplex(
+        u_ids,
+        a_ids,
+        world_state_frames=wsv_frames,
+        target_text_ids=torch.tensor([[13, 14, 15]], dtype=torch.long),
+        target_actions=torch.tensor([[0, 1, 3]], dtype=torch.long),
+        update_stats=False,
+    )
+    tr["loss"].backward()
+    assert bridge.world_state_bridge.out_proj.weight.grad is not None
+    assert float(bridge.world_state_bridge.out_proj.weight.grad.abs().sum().item()) > 0.0
+
+    # Streaming DuplexSession accepts explicit world_state_frame + checkpoint roundtrip
+    model.eval()
+    sess = DuplexSession(model, tok)
+    tick = sess.step(12, world_state_frame=[0.1] * 16)
+    assert tick.tick_index == 0 and sess.tick_index == 1
+    ckpt = model.save_checkpoint(tmp_path / "wsv_duplex_ckpt", tok)
+    reloaded, _ = AdharaSRG.load_checkpoint(ckpt, device="cpu")
+    assert reloaded.duplex is not None and reloaded.duplex.world_state_bridge is not None
+    assert reloaded.config.duplex_world_state_dim == 16
+
+
+def test_m2_matched_arms_benchmark_tiny_smoke_and_packed_shards(tmp_path):
+    from scripts import bench_m2_matched_arms
+
+    shard_paths = _write_shards(tmp_path)
+    out_dir = tmp_path / "m2_out"
+    args = bench_m2_matched_arms.build_parser().parse_args(
+        [
+            "--scale",
+            "tiny",
+            "--packed-dir",
+            str(shard_paths[0].parent),
+            "--steps",
+            "4",
+            "--val-batches",
+            "2",
+            "--batch-size",
+            "2",
+            "--seq-len",
+            "8",
+            "--dtype",
+            "fp32",
+            "--device",
+            "cpu",
+            "--include-ablations",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    report = bench_m2_matched_arms.run_benchmark(args)
+    arms_done = [r["arm"] for r in report["results"]]
+    assert arms_done == list(bench_m2_matched_arms.PRIMARY_ARMS) + list(bench_m2_matched_arms.ABLATION_ARMS)
+    sse_res = next(r for r in report["results"] if r["arm"] == "srg_v44_sse")
+    assert len(sse_res["sse_events"]) == 1
+    assert sse_res["sse_events"][0]["splits"] > 0
+    assert sse_res["final_total_params"] > sse_res["init_total_params"]
+    assert (out_dir / "m2_report.json").is_file()
+    assert (out_dir / "m2_report.md").is_file()

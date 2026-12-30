@@ -139,6 +139,7 @@ class SRGConfig:
     duplex_audio_vocab_size: int = 0
     duplex_raw_audio_frame_samples: int = 0  # Encoder-free 16 kHz raw PCM frame (e.g. 640 = 40 ms)
     duplex_raw_audio_hop_samples: int = 0
+    duplex_world_state_dim: int = 0  # Optional zero-init explicit WSV state-frame bridge dim (0 disables)
 
     # Native EM-style dual-gate lossless episodic memory (0.0 step-0 drift when empty)
     episodic_memory_enabled: bool = False

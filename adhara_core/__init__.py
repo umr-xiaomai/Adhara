@@ -32,6 +32,7 @@ from .duplex import (
     RawAudioFrameBridge,
     SentenceChunkedTextSink,
     TTSStreamSink,
+    WorldStateFrameBridge,
     build_duplex_timeline,
     train_duplex,
 )
@@ -113,6 +114,7 @@ __all__ = [
     "SequenceOpPool",
     "TTSStreamSink",
     "UnitPage",
+    "WorldStateFrameBridge",
     "TokenShards",
     "UpdateReport",
     "anatomy_report",

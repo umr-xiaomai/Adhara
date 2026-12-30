@@ -86,6 +86,10 @@ class SRGEpisodicMemoryBank(nn.Module):
 
         # Verbatim token-ID spans keyed by integer slot ID
         self.slot_spans: dict[int, list[int]] = {}
+        # Deterministic physical-entity index (track_id -> slot_id) preventing same-template collisions
+        self.entity_slot_map: dict[str, int] = {}
+        # Normalized shallow-feature visual prototypes keyed by slot_id for O(K) OOD object registration
+        self.visual_prototypes: dict[int, torch.Tensor] = {}
 
     def occupied_count(self) -> int:
         return len(self.slot_spans)
@@ -97,6 +101,12 @@ class SRGEpisodicMemoryBank(nn.Module):
         for sid in list(self.slot_spans):
             if sid < self.n_writable:
                 del self.slot_spans[sid]
+        for eid, sid in list(self.entity_slot_map.items()):
+            if sid < self.n_writable:
+                del self.entity_slot_map[eid]
+        for sid in list(self.visual_prototypes):
+            if sid < self.n_writable:
+                del self.visual_prototypes[sid]
 
     def export_spans(self) -> dict[int, list[int]]:
         return {int(k): [int(t) for t in v] for k, v in self.slot_spans.items()}
@@ -109,6 +119,187 @@ class SRGEpisodicMemoryBank(nn.Module):
             sid = int(k)
             if 0 <= sid < self.n_slots:
                 self.slot_spans[sid] = [int(t) for t in v[: self.max_span_tokens]]
+
+    def export_metadata(self) -> dict[str, Any]:
+        """Export dual-track deterministic entity index and normalized visual prototypes."""
+        return {
+            "entity_slot_map": {str(eid): int(sid) for eid, sid in self.entity_slot_map.items()},
+            "visual_prototypes": {
+                int(sid): vec.detach().cpu().float() for sid, vec in self.visual_prototypes.items()
+            },
+        }
+
+    def load_metadata(self, meta: dict[str, Any] | None) -> None:
+        """Restore dual-track entity index and visual prototypes (backward-compatible)."""
+        self.entity_slot_map = {}
+        self.visual_prototypes = {}
+        if not meta:
+            return
+        for eid, sid in (meta.get("entity_slot_map") or {}).items():
+            sid_i = int(sid)
+            if 0 <= sid_i < self.n_slots:
+                self.entity_slot_map[str(eid)] = sid_i
+        for sid, vec in (meta.get("visual_prototypes") or {}).items():
+            sid_i = int(sid)
+            if 0 <= sid_i < self.n_slots and isinstance(vec, torch.Tensor) and vec.numel() > 0:
+                flat = vec.detach().cpu().float().reshape(-1)
+                self.visual_prototypes[sid_i] = F.normalize(flat, dim=-1, eps=1e-6)
+
+    def _prune_slot_bindings(self, sid: int, *, keep_entity_id: str | None = None) -> None:
+        for eid, mapped in list(self.entity_slot_map.items()):
+            if mapped == sid and eid != keep_entity_id:
+                del self.entity_slot_map[eid]
+        if keep_entity_id is None:
+            self.visual_prototypes.pop(sid, None)
+
+    @torch.no_grad()
+    def register_visual_prototype(self, slot_id: int, feature: torch.Tensor) -> None:
+        """Attach a unit-normalized shallow visual prototype vector to a memory slot."""
+        sid = int(slot_id)
+        if not (0 <= sid < self.n_slots):
+            raise ValueError(f"slot_id {sid} out of range [0, {self.n_slots})")
+        flat = feature.detach().cpu().float().reshape(-1)
+        if flat.numel() == 0:
+            raise ValueError("visual prototype feature must be non-empty")
+        self.visual_prototypes[sid] = F.normalize(flat, dim=-1, eps=1e-6)
+
+    @torch.no_grad()
+    def commit_entity_state(
+        self,
+        entity_id: str,
+        h_seq: torch.Tensor,
+        span_token_ids: Sequence[int],
+        *,
+        token_mask: torch.Tensor | None = None,
+        visual_prototype: torch.Tensor | None = None,
+        beta: float = 1.0,
+    ) -> dict[str, Any]:
+        """Deterministic in-place physical-entity track avoiding same-template neural overwrite collisions.
+
+        Same ``entity_id`` always updates its bound slot in place (0% cross-entity clobbering), while
+        storing its neural key and verbatim span so natural-language queries still retrieve it via
+        standard bi-encoder + IDF hybrid search.
+        """
+        eid = str(entity_id).strip()
+        if not eid or not span_token_ids:
+            return {"wrote": False, "slot_id": -1, "overwrote": False, "entity_id": eid}
+
+        prop = self.propose_write(h_seq, token_mask=token_mask)
+        key = prop["key"][0].to(device=self.keys.device, dtype=torch.float32)
+
+        chosen_sid = self.entity_slot_map.get(eid, -1)
+        overwrote = False
+        if chosen_sid >= 0 and chosen_sid < self.n_writable:
+            overwrote = True
+        else:
+            chosen_sid = -1
+            w_free = self.writable_mask & (~self.slot_occupied)
+            free_ids = torch.nonzero(w_free, as_tuple=False).squeeze(-1)
+            if free_ids.numel() > 0:
+                chosen_sid = int(free_ids[0].item())
+            else:
+                # Prefer evicting a non-entity writable slot before touching another tracked entity.
+                w_occ = self.writable_mask & self.slot_occupied
+                occ_ids = torch.nonzero(w_occ, as_tuple=False).squeeze(-1)
+                if occ_ids.numel() == 0:
+                    return {"wrote": False, "slot_id": -1, "overwrote": False, "entity_id": eid}
+                bound = set(self.entity_slot_map.values())
+                non_entity = [int(i) for i in occ_ids.tolist() if int(i) not in bound]
+                cand_ids = (
+                    torch.tensor(non_entity, device=self.keys.device, dtype=torch.long)
+                    if non_entity
+                    else occ_ids
+                )
+                k_cand = F.normalize(self.keys.index_select(0, cand_ids).float(), dim=-1, eps=1e-6)
+                min_pos = int(torch.argmin(torch.matmul(k_cand, key)).item())
+                chosen_sid = int(cand_ids[min_pos].item())
+                overwrote = True
+
+        self._prune_slot_bindings(chosen_sid, keep_entity_id=eid)
+        self.keys.data[chosen_sid].copy_(key.to(self.keys.dtype))
+        self.slot_occupied[chosen_sid] = True
+        self.active_mask[chosen_sid] = True
+        self.slot_betas[chosen_sid] = max(1e-4, min(1.0, float(beta)))
+        self.slot_spans[chosen_sid] = [int(t) for t in list(span_token_ids)[: self.max_span_tokens]]
+        self.entity_slot_map[eid] = chosen_sid
+        if visual_prototype is not None:
+            self.register_visual_prototype(chosen_sid, visual_prototype)
+        return {
+            "wrote": True,
+            "committed": 1,
+            "slot_id": chosen_sid,
+            "overwrote": overwrote,
+            "entity_id": eid,
+            "has_visual_prototype": chosen_sid in self.visual_prototypes,
+        }
+
+    @torch.no_grad()
+    def match_visual_prototype(
+        self,
+        feature: torch.Tensor,
+        *,
+        top_k: int = 3,
+        min_cosine: float = 0.65,
+        min_margin: float = 0.05,
+    ) -> dict[str, Any]:
+        """Match a shallow visual crop vector against registered prototypes with margin abstention."""
+        if not self.visual_prototypes:
+            return {
+                "matched": False,
+                "abstained": True,
+                "reason": "empty_prototypes",
+                "slot_id": -1,
+                "entity_id": None,
+                "cosine": 0.0,
+                "margin": 0.0,
+                "token_ids": [],
+                "candidates": [],
+            }
+        q = F.normalize(feature.detach().cpu().float().reshape(-1), dim=-1, eps=1e-6)
+        rev_entity = {sid: eid for eid, sid in self.entity_slot_map.items()}
+        scored: list[tuple[float, int]] = []
+        for sid, proto in self.visual_prototypes.items():
+            if proto.numel() != q.numel() or sid not in self.slot_spans:
+                continue
+            scored.append((float(torch.dot(q, proto).item()), sid))
+        if not scored:
+            return {
+                "matched": False,
+                "abstained": True,
+                "reason": "dimension_mismatch",
+                "slot_id": -1,
+                "entity_id": None,
+                "cosine": 0.0,
+                "margin": 0.0,
+                "token_ids": [],
+                "candidates": [],
+            }
+        scored.sort(key=lambda item: item[0], reverse=True)
+        top_list = scored[: max(1, int(top_k))]
+        best_cos, best_sid = top_list[0]
+        second_cos = top_list[1][0] if len(top_list) > 1 else -1.0
+        margin = best_cos - second_cos if len(top_list) > 1 else best_cos
+        abstained = (best_cos < float(min_cosine)) or (len(top_list) > 1 and margin < float(min_margin))
+        candidates = [
+            {
+                "slot_id": sid,
+                "entity_id": rev_entity.get(sid),
+                "cosine": float(cos),
+                "token_ids": list(self.slot_spans.get(sid, ())),
+            }
+            for cos, sid in top_list
+        ]
+        return {
+            "matched": not abstained,
+            "abstained": abstained,
+            "reason": None if not abstained else ("low_cosine" if best_cos < float(min_cosine) else "low_margin"),
+            "slot_id": -1 if abstained else best_sid,
+            "entity_id": None if abstained else rev_entity.get(best_sid),
+            "cosine": float(best_cos),
+            "margin": float(margin),
+            "token_ids": [] if abstained else list(self.slot_spans.get(best_sid, ())),
+            "candidates": candidates,
+        }
 
     def _pool(self, h_seq: torch.Tensor, attn_proj: nn.Linear, token_mask: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
         h_n = self.in_norm(h_seq)
@@ -208,6 +399,7 @@ class SRGEpisodicMemoryBank(nn.Module):
                 return {"wrote": False, "slot_id": -1, "overwrote": False, "write_beta": w_beta, "update_beta": u_beta}
 
         if commit:
+            self._prune_slot_bindings(chosen_sid, keep_entity_id=None)
             self.keys.data[chosen_sid].copy_(key.to(self.keys.dtype))
             self.slot_occupied[chosen_sid] = True
             self.active_mask[chosen_sid] = True
@@ -349,6 +541,11 @@ class SRGEpisodicMemoryBank(nn.Module):
             self.slot_betas[dst] = self.slot_betas[src]
             if src in self.slot_spans:
                 self.slot_spans[dst] = list(self.slot_spans.pop(src))
+            for eid, sid in list(self.entity_slot_map.items()):
+                if sid == src:
+                    self.entity_slot_map[eid] = dst
+            if src in self.visual_prototypes:
+                self.visual_prototypes[dst] = self.visual_prototypes.pop(src)
             self.slot_occupied[src] = False
             self.slot_betas[src] = 1.0
             migrated += 1
