@@ -692,6 +692,37 @@ class AdharaSRG(nn.Module):
             MultiTokenPredictor(config) if config.mtp_steps > 0 else None
         )
 
+    def enable_episodic_memory(
+        self,
+        *,
+        slots: int | None = None,
+        writable_slots: int | None = None,
+        key_dim: int | None = None,
+        max_span_tokens: int | None = None,
+    ) -> SRGEpisodicMemoryBank:
+        """Attach or upgrade native dual-track SRGEpisodicMemoryBank on an existing checkpoint."""
+        self.config.episodic_memory_enabled = True
+        if slots is not None:
+            self.config.episodic_slots = int(slots)
+        if writable_slots is not None:
+            self.config.episodic_writable_slots = int(writable_slots)
+        if key_dim is not None:
+            self.config.episodic_key_dim = int(key_dim)
+        if max_span_tokens is not None:
+            self.config.episodic_max_span_tokens = int(max_span_tokens)
+        self.config.__post_init__()
+        dev = self.tok_emb.weight.device
+        dtype = self.tok_emb.weight.dtype
+        needs_new = (
+            self.episodic_memory is None
+            or self.episodic_memory.n_slots != self.config.episodic_slots
+            or self.episodic_memory.n_writable != self.config.episodic_writable_slots
+            or self.episodic_memory.key_dim != self.config.episodic_key_dim
+        )
+        if needs_new:
+            self.episodic_memory = SRGEpisodicMemoryBank(self.config).to(device=dev, dtype=dtype)
+        return self.episodic_memory
+
     def enable_duplex(
         self,
         *,

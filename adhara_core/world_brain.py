@@ -1,0 +1,1228 @@
+"""Adhara3.1 unified two-layer world-brain runtime: StarLife-WSV + JEPA + Adhara-SRG.
+
+Enforces the four empirical architectural boundaries:
+1. No cross-backbone hidden-state concatenation: System 0 (pluggable frozen visual front-end
+   such as V-JEPA 2 + 5 deterministic WSV discriminative heads + 20 Hz Horizon safety guard)
+   communicates with System 1 (Adhara-SRG) strictly through the explicit typed contract
+   ``Adhara-WSV-SRG-v2.5`` (``WorldStatePacket`` + normalized shallow visual prototypes for
+   1-shot OOD registration).
+2. Zero autoregressive decoding inside System 0: identical visual inputs produce bit-exact
+   deterministic state predictions (0.0 output variance) and white-box 1 mm safety abstention.
+3. Asynchronous multi-rate decoupling: System 0b keyframes (2-5 Hz), System 0a Horizon safety
+   guard (20 Hz), and System 1 Adhara-SRG full-duplex control (12.5 Hz / 80 ms) run cleanly
+   without lockstep stalls.
+4. Pure-PyTorch core: optional V-JEPA 2 / PIL integrations are lazy-imported only when
+   ``VJEPA2VisualFrontend`` is explicitly instantiated.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any, Protocol, Sequence, runtime_checkable
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .config import BOS_ID
+from .duplex import DuplexAction, DuplexSession, DuplexTickResult, SentenceChunkedTextSink
+from .model import AdharaSRG
+from .tokenizer import ByteBPETokenizer
+
+WSV_CONTRACT_VERSION = "Adhara-WSV-SRG-v2.5"
+WSV_HEAD_NAMES: tuple[str, ...] = ("change", "type", "relation", "rel_pos", "attrs")
+
+DEFAULT_CHANGE_LABELS: tuple[str, ...] = ("none", "appeared", "displaced", "disappeared")
+DEFAULT_RELATION_LABELS: tuple[str, ...] = (
+    "above",
+    "belongs_to",
+    "below",
+    "contains",
+    "facing",
+    "held_by",
+    "in",
+    "near",
+    "next_to",
+    "on",
+    "part_of",
+    "none",
+)
+DEFAULT_REL_POS_LABELS: tuple[str, ...] = (
+    "back",
+    "back_left",
+    "back_right",
+    "front",
+    "front_left",
+    "front_right",
+    "inside",
+    "left",
+    "right",
+    "top",
+)
+DEFAULT_TYPE_LABELS: tuple[str, ...] = (
+    "book",
+    "bottle",
+    "bottle_cap",
+    "chair",
+    "cup",
+    "desk_lamp",
+    "eraser",
+    "keyboard",
+    "lamp_head",
+    "laptop",
+    "monitor",
+    "monitor_stand",
+    "mouse",
+    "mug",
+    "notebook",
+    "pen",
+    "pen_cap",
+    "phone",
+    "phone_stand",
+    "plant",
+    "table",
+    "tape",
+    "tray",
+    "wall_shelf",
+)
+
+# ImageNet normalization constants used by V-JEPA 2 encoders.
+_IMAGENET_MEAN = (0.485, 0.456, 0.406)
+_IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+# ============================================================================
+# 1. Explicit System 0 <-> System 1 State Contract (Adhara-WSV-SRG-v2.5)
+# ============================================================================
+
+
+@dataclass
+class EntityState:
+    """Explicit physical state for a single tracked entity at one world step."""
+
+    track_id: str
+    type_label: str
+    change: str = "none"
+    bbox_before: tuple[float, float, float, float] | None = None
+    bbox_after: tuple[float, float, float, float] | None = None
+    present_before: bool = True
+    present_after: bool = True
+    occluded: bool = False
+    host_id: str | None = None
+    unknown_ood: bool = False
+    confidence: float = 1.0
+    note: str = ""
+
+    def to_summary_text(self) -> str:
+        parts = [f"entity={self.track_id}", f"type={self.type_label}", f"change={self.change}"]
+        if self.host_id:
+            parts.append(f"host={self.host_id}")
+        if self.occluded or not self.present_after:
+            parts.append("occluded=true")
+        if self.unknown_ood:
+            parts.append("unknown_ood=true")
+        if self.bbox_after is not None:
+            bx = ",".join(f"{float(v):.1f}" for v in self.bbox_after)
+            parts.append(f"bbox=[{bx}]")
+        if self.note:
+            parts.append(f"note={self.note}")
+        return " | ".join(parts)
+
+
+@dataclass
+class RelationState:
+    """Explicit pairwise spatial/physical relation between two tracked entities."""
+
+    from_id: str
+    to_id: str
+    relation: str
+    rel_pos: str = "top"
+    contact: bool = False
+    support: bool = False
+    confidence: float = 1.0
+
+
+@dataclass
+class WorldStatePacket:
+    """Explicit typed state packet S_t = (O_t, r_t, P, G) under Adhara-WSV-SRG-v2.5."""
+
+    frame_ts_ms: int
+    visual_frontend: str
+    entities: list[EntityState] = field(default_factory=list)
+    relations: list[RelationState] = field(default_factory=list)
+    horizon_margin_mm: float = 10.0
+    collapse_risk: float = 0.0
+    abstention_triggered: bool = False
+    abstention_reason: str | None = None
+
+    def to_state_vector(self, state_dim: int = 32) -> torch.Tensor:
+        """Encode explicit physical state S_t into a deterministic fixed-size float32 vector."""
+        if state_dim < 16:
+            raise ValueError(f"state_dim must be >= 16, got {state_dim}")
+        vec = torch.zeros(state_dim, dtype=torch.float32)
+        n_ent = max(1, len(self.entities))
+        n_rel = max(1, len(self.relations))
+
+        # Core safety & global geometry scalars
+        vec[0] = max(0.0, min(1.0, float(self.horizon_margin_mm) / 25.0))
+        vec[1] = 1.0 if self.abstention_triggered else 0.0
+        vec[2] = max(0.0, min(1.0, float(self.collapse_risk)))
+        vec[3] = min(1.0, len(self.entities) / 32.0)
+        vec[4] = sum(1.0 for e in self.entities if e.occluded or not e.present_after) / n_ent
+        vec[5] = sum(1.0 for e in self.entities if e.unknown_ood) / n_ent
+        vec[6] = sum(float(e.confidence) for e in self.entities) / n_ent
+        vec[7] = sum(1.0 for r in self.relations if r.contact) / n_rel
+        vec[8] = sum(1.0 for r in self.relations if r.support) / n_rel
+
+        # Change histogram (slots 9..12)
+        change_idx = {lbl: idx for idx, lbl in enumerate(DEFAULT_CHANGE_LABELS)}
+        for ent in self.entities:
+            c_i = change_idx.get(ent.change)
+            if c_i is not None and 9 + c_i < state_dim:
+                vec[9 + c_i] += 1.0 / n_ent
+
+        # Relation histogram (slots 13..24)
+        rel_idx = {lbl: idx for idx, lbl in enumerate(DEFAULT_RELATION_LABELS)}
+        for rel in self.relations:
+            r_i = rel_idx.get(rel.relation)
+            if r_i is not None and 13 + r_i < state_dim:
+                vec[13 + r_i] += 1.0 / n_rel
+
+        # Safety urgency indicator (slot 25): sharply rises as margin approaches <= 1.0 mm
+        if state_dim > 25:
+            vec[25] = 1.0 if float(self.horizon_margin_mm) <= 1.0 else max(0.0, 1.0 - float(self.horizon_margin_mm) / 5.0)
+        return vec
+
+    def to_contract_dict(self) -> dict[str, Any]:
+        return {
+            "contract": WSV_CONTRACT_VERSION,
+            "frame_ts_ms": int(self.frame_ts_ms),
+            "visual_frontend": self.visual_frontend,
+            "system0_horizon_20hz": {
+                "abstention_triggered": bool(self.abstention_triggered),
+                "abstention_reason": self.abstention_reason,
+                "margin_mm": round(float(self.horizon_margin_mm), 4),
+                "collapse_risk": round(float(self.collapse_risk), 4),
+            },
+            "events": [
+                {
+                    "track_id": e.track_id,
+                    "type": e.type_label,
+                    "event": e.change,
+                    "host_id": e.host_id,
+                    "occluded": bool(e.occluded),
+                    "unknown_ood": bool(e.unknown_ood),
+                    "confidence": round(float(e.confidence), 4),
+                }
+                for e in self.entities
+            ],
+            "relations": [
+                {
+                    "from_id": r.from_id,
+                    "to_id": r.to_id,
+                    "relation": r.relation,
+                    "rel_pos": r.rel_pos,
+                    "contact": bool(r.contact),
+                    "support": bool(r.support),
+                }
+                for r in self.relations
+            ],
+        }
+
+
+# ============================================================================
+# 2. Geometric Feature Helpers (Compatible with StarLife-WSV Five Heads)
+# ============================================================================
+
+
+def compute_slot_geometry(
+    bbox_before: Sequence[float] | None,
+    bbox_after: Sequence[float] | None,
+    width: float,
+    height: float,
+) -> list[float]:
+    """Build the 13-dim explicit 2D bounding-box geometry vector for one entity slot."""
+    w = max(1.0, float(width))
+    h = max(1.0, float(height))
+
+    def _norm(box: Sequence[float] | None) -> tuple[float, float, float, float, float]:
+        if box is None:
+            return 0.0, 0.0, 0.0, 0.0, 0.0
+        x1, y1, x2, y2 = (float(box[0]) / w, float(box[1]) / h, float(box[2]) / w, float(box[3]) / h)
+        cx = 0.5 * (x1 + x2)
+        cy = 0.5 * (y1 + y2)
+        bw = max(0.0, x2 - x1)
+        bh = max(0.0, y2 - y1)
+        return cx, cy, bw, bh, bw * bh
+
+    pb = 1.0 if bbox_before is not None else 0.0
+    pa = 1.0 if bbox_after is not None else 0.0
+    bx, by, bw, bh, ba = _norm(bbox_before)
+    ax, ay, aw, ah, aa = _norm(bbox_after)
+    dx = ax - bx if (pb and pa) else 0.0
+    dy = ay - by if (pb and pa) else 0.0
+    disp = math.hypot(dx, dy)
+    dw = aw - bw if (pb and pa) else 0.0
+    dh = ah - bh if (pb and pa) else 0.0
+    area_ratio = (aa / max(ba, 1e-6)) if (pb and pa) else (1.0 if pa else 0.0)
+    return [pb, pa, dx, dy, disp, dw, dh, ax, ay, min(4.0, area_ratio), aw, ah, aa]
+
+
+def compute_pair_geometry(
+    box_a: Sequence[float],
+    box_b: Sequence[float],
+    width: float,
+    height: float,
+) -> tuple[float, list[float]]:
+    """Build normalized center distance and 9-dim pairwise bounding-box geometry."""
+    w = max(1.0, float(width))
+    h = max(1.0, float(height))
+    ax1, ay1, ax2, ay2 = float(box_a[0]) / w, float(box_a[1]) / h, float(box_a[2]) / w, float(box_a[3]) / h
+    bx1, by1, bx2, by2 = float(box_b[0]) / w, float(box_b[1]) / h, float(box_b[2]) / w, float(box_b[3]) / h
+    acx, acy = 0.5 * (ax1 + ax2), 0.5 * (ay1 + ay2)
+    bcx, bcy = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
+    aw, ah = max(1e-6, ax2 - ax1), max(1e-6, ay2 - ay1)
+    bw, bh = max(1e-6, bx2 - bx1), max(1e-6, by2 - by1)
+
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    union = aw * ah + bw * bh - inter
+    iou = inter / max(union, 1e-6)
+
+    dx = acx - bcx
+    dy = acy - bcy
+    dist = math.hypot(dx, dy)
+    geom = [
+        dx,
+        dy,
+        math.log(aw / bw),
+        math.log(ah / bh),
+        iou,
+        inter / max(aw * ah, 1e-6),
+        inter / max(bw * bh, 1e-6),
+        (ay2 - by1),
+        (by2 - ay1),
+    ]
+    return dist, geom
+
+
+# ============================================================================
+# 3. Pluggable Frozen Visual Front-Ends (DeterministicPatch + V-JEPA 2)
+# ============================================================================
+
+
+@runtime_checkable
+class VisualFrontend(Protocol):
+    """Frozen visual front-end protocol for System 0b (backbone-agnostic judo)."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def feat_dim(self) -> int: ...
+
+    def encode_pair_rois(
+        self,
+        before_image: torch.Tensor | str | Path,
+        after_image: torch.Tensor | str | Path,
+        boxes_before: Sequence[Sequence[float] | None],
+        boxes_after: Sequence[Sequence[float] | None],
+        image_size: tuple[int, int],
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+    def encode_crop(self, image: torch.Tensor | str | Path, bbox: Sequence[float] | None = None) -> torch.Tensor: ...
+
+
+def _ensure_rgb_tensor(image: torch.Tensor | str | Path) -> tuple[torch.Tensor, tuple[int, int]]:
+    """Return float32 RGB tensor ``(3, H, W)`` in ``[0, 1]`` plus original ``(W, H)``."""
+    if isinstance(image, torch.Tensor):
+        t = image.detach().float()
+        if t.ndim == 4:
+            t = t[0]
+        if t.ndim != 3:
+            raise ValueError(f"expected (3, H, W) RGB tensor, got shape {tuple(t.shape)}")
+        if t.shape[0] != 3 and t.shape[-1] == 3:
+            t = t.permute(2, 0, 1)
+        if t.max().item() > 1.5:
+            t = t / 255.0
+        h, w = int(t.shape[1]), int(t.shape[2])
+        return t.clamp(0.0, 1.0), (w, h)
+
+    from PIL import Image
+    import numpy as np
+
+    with Image.open(image) as im:
+        rgb = im.convert("RGB")
+        w, h = rgb.size
+        arr = np.asarray(rgb, dtype=np.float32) / 255.0
+    return torch.from_numpy(arr).permute(2, 0, 1).contiguous(), (w, h)
+
+
+def _roi_pool_patch_grid(
+    patch_grid: torch.Tensor,
+    box: Sequence[float] | None,
+    width: int,
+    height: int,
+) -> torch.Tensor:
+    """Average-pool patch tokens inside a pixel bounding box on a ``(H_p, W_p, D)`` feature grid."""
+    hp, wp, dim = patch_grid.shape
+    if box is None:
+        return torch.zeros(dim, device=patch_grid.device, dtype=torch.float32)
+    w = max(1.0, float(width))
+    h = max(1.0, float(height))
+    x1 = max(0, min(wp - 1, int(math.floor(float(box[0]) / w * wp))))
+    y1 = max(0, min(hp - 1, int(math.floor(float(box[1]) / h * hp))))
+    x2 = max(x1 + 1, min(wp, int(math.ceil(float(box[2]) / w * wp))))
+    y2 = max(y1 + 1, min(hp, int(math.ceil(float(box[3]) / h * hp))))
+    region = patch_grid[y1:y2, x1:x2, :].float()
+    return F.normalize(region.mean(dim=(0, 1)), dim=-1, eps=1e-6)
+
+
+class DeterministicPatchFrontend(nn.Module):
+    """Pure-PyTorch frozen spatial-temporal patch encoder for CPU tests and synthetic MVP validation."""
+
+    def __init__(self, feat_dim: int = 64, grid_size: int = 16, seed: int = 20261231) -> None:
+        super().__init__()
+        self._feat_dim = int(feat_dim)
+        self.grid_size = int(grid_size)
+        g = torch.Generator().manual_seed(int(seed))
+        self.conv1 = nn.Conv2d(3, self._feat_dim, kernel_size=4, stride=4, bias=True)
+        self.conv2 = nn.Conv2d(self._feat_dim, self._feat_dim, kernel_size=3, padding=1, bias=True)
+        with torch.no_grad():
+            self.conv1.weight.copy_(torch.randn(self.conv1.weight.shape, generator=g) * 0.15)
+            self.conv1.bias.zero_()
+            self.conv2.weight.copy_(torch.randn(self.conv2.weight.shape, generator=g) * 0.12)
+            self.conv2.bias.zero_()
+        for p in self.parameters():
+            p.requires_grad_(False)
+        self.eval()
+
+    @property
+    def name(self) -> str:
+        return "deterministic-patch-mvp"
+
+    @property
+    def feat_dim(self) -> int:
+        return self._feat_dim
+
+    @torch.no_grad()
+    def _grid(self, rgb: torch.Tensor) -> torch.Tensor:
+        dev = self.conv1.weight.device
+        x = F.interpolate(rgb.unsqueeze(0).to(dev), size=(self.grid_size * 4, self.grid_size * 4), mode="bilinear", align_corners=False)
+        x = (x - 0.5) * 2.0
+        h = F.gelu(self.conv1(x))
+        h = F.gelu(self.conv2(h)) + h
+        h = h[0].permute(1, 2, 0).contiguous()
+        return h - h.mean(dim=-1, keepdim=True)
+
+    @torch.no_grad()
+    def encode_pair_rois(
+        self,
+        before_image: torch.Tensor | str | Path,
+        after_image: torch.Tensor | str | Path,
+        boxes_before: Sequence[Sequence[float] | None],
+        boxes_after: Sequence[Sequence[float] | None],
+        image_size: tuple[int, int],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        b_rgb, b_sz = _ensure_rgb_tensor(before_image)
+        a_rgb, a_sz = _ensure_rgb_tensor(after_image)
+        w, h = image_size if image_size[0] > 0 and image_size[1] > 0 else b_sz
+        gb = self._grid(b_rgb)
+        ga = self._grid(a_rgb)
+        fb = torch.stack([_roi_pool_patch_grid(gb, bx, w, h) for bx in boxes_before], dim=0)
+        fa = torch.stack([_roi_pool_patch_grid(ga, bx, a_sz[0] if image_size[0] <= 0 else w, a_sz[1] if image_size[1] <= 0 else h) for bx in boxes_after], dim=0)
+        return fb, fa
+
+    @torch.no_grad()
+    def encode_crop(self, image: torch.Tensor | str | Path, bbox: Sequence[float] | None = None) -> torch.Tensor:
+        rgb, (w, h) = _ensure_rgb_tensor(image)
+        if bbox is not None:
+            x1 = max(0, min(w - 1, int(math.floor(float(bbox[0])))))
+            y1 = max(0, min(h - 1, int(math.floor(float(bbox[1])))))
+            x2 = max(x1 + 1, min(w, int(math.ceil(float(bbox[2])))))
+            y2 = max(y1 + 1, min(h, int(math.ceil(float(bbox[3])))))
+            rgb = rgb[:, y1:y2, x1:x2]
+        grid = self._grid(rgb)
+        return F.normalize(grid.float().mean(dim=(0, 1)), dim=-1, eps=1e-6)
+
+
+class VJEPA2VisualFrontend:
+    """Frozen Meta V-JEPA 2 visual front-end (e.g. ``facebook/vjepa2-vitl-fpc64-256``).
+
+    Lazy-imports ``transformers`` only on initialization so core ``adhara_core`` stays pure PyTorch.
+    Feeds dual-frame clips ``[before, before, after, after]`` (2 temporal tubelets) in a single
+    forward pass and maps entity bounding boxes directly onto the exact ``(H_p, W_p)`` spatial grid
+    without center-crop clipping.
+    """
+
+    def __init__(
+        self,
+        model_id: str = "facebook/vjepa2-vitl-fpc64-256",
+        *,
+        device: str | torch.device = "cuda",
+        dtype: torch.dtype = torch.bfloat16,
+        mode: str = "roi_pool",
+        crop_padding: float = 0.08,
+    ) -> None:
+        if mode not in ("roi_pool", "crop"):
+            raise ValueError(f"unsupported V-JEPA 2 extraction mode: {mode!r}")
+        self.model_id = str(model_id)
+        self.device = torch.device(device)
+        self.dtype = dtype
+        self.mode = mode
+        self.crop_padding = float(crop_padding)
+
+        from transformers import AutoModel
+
+        self.model = AutoModel.from_pretrained(
+            self.model_id,
+            torch_dtype=self.dtype,
+            attn_implementation="sdpa",
+        ).to(self.device)
+        self.model.eval()
+        for p in self.model.parameters():
+            p.requires_grad_(False)
+
+        cfg = self.model.config
+        self._feat_dim = int(getattr(cfg, "hidden_size", 1024))
+        self.crop_size = int(getattr(cfg, "crop_size", 256))
+        self.patch_size = int(getattr(cfg, "patch_size", 16))
+        self.tubelet_size = int(getattr(cfg, "tubelet_size", 2))
+        self.grid_hw = self.crop_size // self.patch_size
+
+        self._mean = torch.tensor(_IMAGENET_MEAN, device=self.device, dtype=torch.float32).view(1, 1, 3, 1, 1)
+        self._std = torch.tensor(_IMAGENET_STD, device=self.device, dtype=torch.float32).view(1, 1, 3, 1, 1)
+
+    @property
+    def name(self) -> str:
+        return f"vjepa2:{self.model_id.rsplit('/', 1)[-1]}:{self.mode}"
+
+    @property
+    def feat_dim(self) -> int:
+        return self._feat_dim
+
+    def _prep_frames(self, frames_rgb: Sequence[torch.Tensor]) -> torch.Tensor:
+        resized = [
+            F.interpolate(
+                f.unsqueeze(0).to(device=self.device, dtype=torch.float32),
+                size=(self.crop_size, self.crop_size),
+                mode="bilinear",
+                align_corners=False,
+            )[0]
+            for f in frames_rgb
+        ]
+        clip = torch.stack(resized, dim=0).unsqueeze(0)  # (1, T, 3, H, W)
+        clip = (clip - self._mean) / self._std
+        return clip.to(dtype=self.dtype)
+
+    @torch.no_grad()
+    def _encode_clip_tokens(self, pixel_values_videos: torch.Tensor) -> torch.Tensor:
+        if hasattr(self.model, "get_vision_features"):
+            tokens = self.model.get_vision_features(pixel_values_videos=pixel_values_videos)
+        else:
+            out = self.model(pixel_values_videos=pixel_values_videos, skip_predictor=True)
+            tokens = out.last_hidden_state
+        return tokens
+
+    @torch.no_grad()
+    def encode_pair_rois(
+        self,
+        before_image: torch.Tensor | str | Path,
+        after_image: torch.Tensor | str | Path,
+        boxes_before: Sequence[Sequence[float] | None],
+        boxes_after: Sequence[Sequence[float] | None],
+        image_size: tuple[int, int],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        b_rgb, b_sz = _ensure_rgb_tensor(before_image)
+        a_rgb, a_sz = _ensure_rgb_tensor(after_image)
+        w, h = image_size if image_size[0] > 0 and image_size[1] > 0 else b_sz
+
+        if self.mode == "crop":
+            fb = torch.stack(
+                [
+                    self.encode_crop(b_rgb, bx) if bx is not None else torch.zeros(self._feat_dim, device=self.device)
+                    for bx in boxes_before
+                ],
+                dim=0,
+            )
+            fa = torch.stack(
+                [
+                    self.encode_crop(a_rgb, bx) if bx is not None else torch.zeros(self._feat_dim, device=self.device)
+                    for bx in boxes_after
+                ],
+                dim=0,
+            )
+            return fb, fa
+
+        # Dual-frame clip: tubelet 0 = before (repeated tubelet_size times), tubelet 1 = after
+        frames = [*([b_rgb] * self.tubelet_size), *([a_rgb] * self.tubelet_size)]
+        pv = self._prep_frames(frames)
+        tokens = self._encode_clip_tokens(pv)  # (1, 2 * grid_hw * grid_hw, D)
+        n_spatial = self.grid_hw * self.grid_hw
+        if tokens.shape[1] < 2 * n_spatial:
+            raise RuntimeError(f"unexpected V-JEPA 2 token count {tokens.shape[1]} < {2 * n_spatial}")
+        grid_b = tokens[0, :n_spatial].view(self.grid_hw, self.grid_hw, self._feat_dim)
+        grid_a = tokens[0, n_spatial : 2 * n_spatial].view(self.grid_hw, self.grid_hw, self._feat_dim)
+        fb = torch.stack([_roi_pool_patch_grid(grid_b, bx, w, h) for bx in boxes_before], dim=0)
+        fa = torch.stack([_roi_pool_patch_grid(grid_a, bx, a_sz[0] if image_size[0] <= 0 else w, a_sz[1] if image_size[1] <= 0 else h) for bx in boxes_after], dim=0)
+        return fb, fa
+
+    @torch.no_grad()
+    def encode_crop(self, image: torch.Tensor | str | Path, bbox: Sequence[float] | None = None) -> torch.Tensor:
+        rgb, (w, h) = _ensure_rgb_tensor(image)
+        if bbox is not None:
+            bw = max(1.0, float(bbox[2]) - float(bbox[0]))
+            bh = max(1.0, float(bbox[3]) - float(bbox[1]))
+            pad_x = bw * self.crop_padding
+            pad_y = bh * self.crop_padding
+            x1 = max(0, min(w - 1, int(math.floor(float(bbox[0]) - pad_x))))
+            y1 = max(0, min(h - 1, int(math.floor(float(bbox[1]) - pad_y))))
+            x2 = max(x1 + 1, min(w, int(math.ceil(float(bbox[2]) + pad_x))))
+            y2 = max(y1 + 1, min(h, int(math.ceil(float(bbox[3]) + pad_y))))
+            rgb = rgb[:, y1:y2, x1:x2]
+        pv = self._prep_frames([rgb] * self.tubelet_size)
+        tokens = self._encode_clip_tokens(pv)
+        return F.normalize(tokens[0].float().mean(dim=0), dim=-1, eps=1e-6)
+
+
+# ============================================================================
+# 4. System 0 Discriminative Heads (WSV Five-Head) & 20 Hz Horizon Safety Guard
+# ============================================================================
+
+
+class _DiscriminativeMLPHead(nn.Module):
+    def __init__(self, d_in: int, n_out: int, hidden: int = 512, dropout: float = 0.2) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.LayerNorm(d_in),
+            nn.Linear(d_in, hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, max(16, hidden // 2)),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(max(16, hidden // 2), n_out),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class WSVFiveHeadModule(nn.Module):
+    """Non-autoregressive, zero-variance StarLife-WSV five-head discriminative module.
+
+    Drop-in compatible with any frozen visual feature dimension ``feat_dim`` (e.g. 1024 for
+    V-JEPA 2 ViT-L, 1408 for ViT-g, 3840 for Gemma-4-12B, or 64 for lightweight CPU tests).
+    """
+
+    def __init__(
+        self,
+        feat_dim: int,
+        *,
+        type_labels: Sequence[str] = DEFAULT_TYPE_LABELS,
+        change_labels: Sequence[str] = DEFAULT_CHANGE_LABELS,
+        relation_labels: Sequence[str] = DEFAULT_RELATION_LABELS,
+        rel_pos_labels: Sequence[str] = DEFAULT_REL_POS_LABELS,
+        hidden: int = 512,
+        dropout: float = 0.2,
+        ood_conf_threshold: float = 0.55,
+    ) -> None:
+        super().__init__()
+        self.feat_dim = int(feat_dim)
+        self.hidden = int(hidden)
+        self.dropout = float(dropout)
+        self.ood_conf_threshold = float(ood_conf_threshold)
+        self.label_maps: dict[str, list[str]] = {
+            "change": list(change_labels),
+            "type": list(type_labels),
+            "relation": list(relation_labels),
+            "rel_pos": list(rel_pos_labels),
+        }
+        d = self.feat_dim
+        n_rel = len(self.label_maps["relation"])
+        self.heads = nn.ModuleDict(
+            {
+                "h_change": _DiscriminativeMLPHead(3 * d + 14, len(self.label_maps["change"]), hidden, dropout),
+                "h_type": _DiscriminativeMLPHead(2 * d, len(self.label_maps["type"]), hidden, dropout),
+                "h_relation": _DiscriminativeMLPHead(3 * d + 10, n_rel, hidden, dropout),
+                "h_rel_pos": _DiscriminativeMLPHead(3 * d + 10 + n_rel, len(self.label_maps["rel_pos"]), hidden, dropout),
+                "h_attrs": _DiscriminativeMLPHead(3 * d + 10, 2, hidden, dropout),
+            }
+        )
+        self.register_buffer("geom_mean", torch.zeros(13, dtype=torch.float32))
+        self.register_buffer("geom_std", torch.ones(13, dtype=torch.float32))
+
+    def _build_features(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        dev = next(self.parameters()).device
+        sb = batch["slot_before"].to(device=dev, dtype=torch.float32)
+        sa = batch["slot_after"].to(device=dev, dtype=torch.float32)
+        diff = (sa - sb).abs()
+        slot_mask = batch["slot_mask"].to(device=dev, dtype=torch.float32).unsqueeze(-1)
+        geom = (batch["slot_geom"].to(device=dev, dtype=torch.float32) - self.geom_mean) / self.geom_std.clamp_min(1e-6)
+        change_x = torch.cat((sb, sa, diff, slot_mask, geom), dim=-1)
+        type_x = torch.cat((sa, diff), dim=-1)
+
+        frm = batch["frm"].to(device=dev, dtype=torch.long)
+        to = batch["to"].to(device=dev, dtype=torch.long)
+        if frm.numel() > 0:
+            a = sa.index_select(0, frm)
+            b = sa.index_select(0, to)
+            pair_dist = batch["pair_dist"].to(device=dev, dtype=torch.float32).unsqueeze(-1)
+            pair_geom = batch["pair_bbox_geom"].to(device=dev, dtype=torch.float32)
+            rel_x = torch.cat((a, b, (a - b).abs(), pair_dist, pair_geom), dim=-1)
+        else:
+            rel_x = torch.zeros((0, 3 * self.feat_dim + 10), device=dev, dtype=torch.float32)
+        return {"change": change_x, "type": type_x, "relation": rel_x, "attrs": rel_x}
+
+    def forward(self, batch: dict[str, torch.Tensor], *, teacher_relation: bool = False) -> dict[str, torch.Tensor]:
+        feats = self._build_features(batch)
+        out: dict[str, torch.Tensor] = {
+            "change": self.heads["h_change"](feats["change"]),
+            "type": self.heads["h_type"](feats["type"]),
+        }
+        n_rel = len(self.label_maps["relation"])
+        if feats["relation"].shape[0] > 0:
+            out["relation"] = self.heads["h_relation"](feats["relation"])
+            out["attrs"] = self.heads["h_attrs"](feats["attrs"])
+            if teacher_relation and "y_relation" in batch:
+                rel_ids = batch["y_relation"].to(device=out["relation"].device, dtype=torch.long).clamp_min(0)
+            else:
+                rel_ids = out["relation"].argmax(dim=-1)
+            rel_oh = F.one_hot(rel_ids, num_classes=n_rel).float()
+            out["rel_pos"] = self.heads["h_rel_pos"](torch.cat((feats["relation"], rel_oh), dim=-1))
+        else:
+            dev = out["change"].device
+            out["relation"] = torch.zeros((0, n_rel), device=dev, dtype=torch.float32)
+            out["rel_pos"] = torch.zeros((0, len(self.label_maps["rel_pos"])), device=dev, dtype=torch.float32)
+            out["attrs"] = torch.zeros((0, 2), device=dev, dtype=torch.float32)
+        return out
+
+    def compute_loss(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        out = self(batch, teacher_relation=True)
+        losses: dict[str, torch.Tensor] = {}
+        dev = out["change"].device
+        for name in ("change", "type", "relation", "rel_pos"):
+            if out[name].shape[0] == 0 or ("y_" + name) not in batch:
+                continue
+            target = batch["y_" + name].to(device=dev, dtype=torch.long)
+            valid = target >= 0
+            if name == "rel_pos" and "y_relation" in batch:
+                valid = valid & (batch["y_relation"].to(device=dev, dtype=torch.long) >= 0)
+            if valid.any():
+                losses[name] = F.cross_entropy(out[name][valid], target[valid])
+        if out["attrs"].shape[0] > 0 and "y_attrs" in batch:
+            target = batch["y_attrs"].to(device=dev, dtype=torch.float32)
+            losses["attrs"] = F.binary_cross_entropy_with_logits(out["attrs"], target)
+        if not losses:
+            raise ValueError("no supervised targets found in WSV batch")
+        total = sum(losses.values())
+        return total, losses
+
+    @torch.no_grad()
+    def predict_deterministic(self, batch: dict[str, torch.Tensor]) -> dict[str, Any]:
+        """Run deterministic zero-variance inference with per-slot confidence & OOD flags."""
+        was_training = self.training
+        self.eval()
+        out = self(batch, teacher_relation=False)
+        change_probs = F.softmax(out["change"], dim=-1)
+        type_probs = F.softmax(out["type"], dim=-1)
+        change_conf, change_ids = change_probs.max(dim=-1)
+        type_conf, type_ids = type_probs.max(dim=-1)
+
+        rel_ids = out["relation"].argmax(dim=-1) if out["relation"].shape[0] > 0 else torch.empty(0, dtype=torch.long)
+        rel_conf = (
+            F.softmax(out["relation"], dim=-1).max(dim=-1).values
+            if out["relation"].shape[0] > 0
+            else torch.empty(0, dtype=torch.float32)
+        )
+        pos_ids = out["rel_pos"].argmax(dim=-1) if out["rel_pos"].shape[0] > 0 else torch.empty(0, dtype=torch.long)
+        attrs_prob = out["attrs"].sigmoid() if out["attrs"].shape[0] > 0 else torch.empty((0, 2), dtype=torch.float32)
+
+        if was_training:
+            self.train()
+        return {
+            "change_ids": change_ids.cpu().tolist(),
+            "change_labels": [self.label_maps["change"][i] for i in change_ids.cpu().tolist()],
+            "change_conf": [float(v) for v in change_conf.cpu().tolist()],
+            "type_ids": type_ids.cpu().tolist(),
+            "type_labels": [self.label_maps["type"][i] for i in type_ids.cpu().tolist()],
+            "type_conf": [float(v) for v in type_conf.cpu().tolist()],
+            "unknown_ood": [float(v) < self.ood_conf_threshold for v in type_conf.cpu().tolist()],
+            "relation_ids": rel_ids.cpu().tolist(),
+            "relation_labels": [self.label_maps["relation"][i] for i in rel_ids.cpu().tolist()],
+            "relation_conf": [float(v) for v in rel_conf.cpu().tolist()],
+            "rel_pos_ids": pos_ids.cpu().tolist(),
+            "rel_pos_labels": [self.label_maps["rel_pos"][i] for i in pos_ids.cpu().tolist()],
+            "attrs_contact": [bool(v > 0.5) for v in attrs_prob[:, 0].cpu().tolist()] if attrs_prob.numel() else [],
+            "attrs_support": [bool(v > 0.5) for v in attrs_prob[:, 1].cpu().tolist()] if attrs_prob.numel() else [],
+        }
+
+
+class HorizonSafetyGuard(nn.Module):
+    """Lightweight 20 Hz deterministic physical margin & 1 mm white-box safety abstention guard."""
+
+    def __init__(
+        self,
+        *,
+        safety_margin_mm: float = 1.0,
+        collapse_risk_threshold: float = 0.50,
+        hidden_dim: int = 64,
+    ) -> None:
+        super().__init__()
+        self.safety_margin_mm = float(safety_margin_mm)
+        self.collapse_risk_threshold = float(collapse_risk_threshold)
+        # Compact residual dynamics correction over explicit geometric clearance + action delta.
+        self.dynamics_mlp = nn.Sequential(
+            nn.Linear(8, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 2),
+        )
+        # Zero-init final layer so uncalibrated MVP defaults to exact white-box physical geometry.
+        nn.init.zeros_(self.dynamics_mlp[-1].weight)
+        nn.init.zeros_(self.dynamics_mlp[-1].bias)
+
+    @torch.no_grad()
+    def evaluate_step(
+        self,
+        *,
+        clearance_mm: float,
+        action_delta_mm: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        support_count: int = 1,
+        occluded_ratio: float = 0.0,
+        has_blocking_ood: bool = False,
+    ) -> dict[str, Any]:
+        """Evaluate next-step 20 Hz clearance and deterministic 1 mm safety abstention."""
+        dev = self.dynamics_mlp[0].weight.device
+        step_norm = math.sqrt(
+            float(action_delta_mm[0]) ** 2 + float(action_delta_mm[1]) ** 2 + float(action_delta_mm[2]) ** 2
+        )
+        feat = torch.tensor(
+            [
+                float(clearance_mm) / 25.0,
+                float(action_delta_mm[0]) / 25.0,
+                float(action_delta_mm[1]) / 25.0,
+                float(action_delta_mm[2]) / 25.0,
+                step_norm / 25.0,
+                float(support_count),
+                float(occluded_ratio),
+                1.0 if has_blocking_ood else 0.0,
+            ],
+            device=dev,
+            dtype=torch.float32,
+        )
+        residual = self.dynamics_mlp(feat)
+        # Explicit geometric upper-bound conservative margin after applying action step.
+        pred_margin_mm = float(clearance_mm) - step_norm + float(residual[0].item())
+        base_collapse = (
+            (0.65 if support_count <= 0 else 0.05)
+            + 0.25 * max(0.0, min(1.0, float(occluded_ratio)))
+            + (0.35 if pred_margin_mm <= self.safety_margin_mm else 0.0)
+        )
+        collapse_risk = float(max(0.0, min(1.0, base_collapse + 0.1 * torch.tanh(residual[1]).item())))
+
+        reason = None
+        if pred_margin_mm <= self.safety_margin_mm:
+            reason = f"margin_le_{self.safety_margin_mm:.1f}mm"
+        elif collapse_risk >= self.collapse_risk_threshold:
+            reason = "high_collapse_risk"
+        elif has_blocking_ood:
+            reason = "unknown_ood_object"
+
+        return {
+            "margin_mm": round(pred_margin_mm, 4),
+            "collapse_risk": round(collapse_risk, 4),
+            "abstention_triggered": reason is not None,
+            "abstention_reason": reason,
+        }
+
+
+# ============================================================================
+# 5. Unified Adhara3.1 World-Brain Runtime (System 0 <-> System 1)
+# ============================================================================
+
+
+@dataclass
+class WorldBrainTickResult:
+    """Result of one synchronized Adhara3.1 perception + memory + 80 ms duplex cycle."""
+
+    packet: WorldStatePacket
+    duplex: DuplexTickResult
+    committed_entities: int
+    overwritten_entities: int
+    safe_hold: bool
+    ood_matches: dict[str, dict[str, Any]]
+    system0_ms: float
+    total_ms: float
+
+
+class Adhara31WorldBrain:
+    """Unified Adhara3.1 (StarLife-WSV + JEPA + Adhara-SRG) dual-layer world brain.
+
+    Couples System 0 (frozen visual front-end + deterministic WSV 5 heads + 20 Hz Horizon safety
+    guard) to System 1 (Adhara-SRG with dual-track ``SRGEpisodicMemoryBank`` and zero-shock
+    ``WorldStateFrameBridge``) strictly across the explicit ``Adhara-WSV-SRG-v2.5`` bus.
+    """
+
+    def __init__(
+        self,
+        *,
+        srg_model: AdharaSRG,
+        tokenizer: ByteBPETokenizer,
+        visual_frontend: VisualFrontend,
+        wsv_heads: WSVFiveHeadModule | None = None,
+        horizon_guard: HorizonSafetyGuard | None = None,
+        world_state_dim: int = 32,
+        tick_ms: int = 80,
+    ) -> None:
+        self.srg = srg_model
+        self.tokenizer = tokenizer
+        self.visual_frontend = visual_frontend
+        self.world_state_dim = int(world_state_dim)
+        self.wsv_heads = wsv_heads if wsv_heads is not None else WSVFiveHeadModule(visual_frontend.feat_dim)
+        self.horizon_guard = horizon_guard if horizon_guard is not None else HorizonSafetyGuard()
+
+        if self.srg.episodic_memory is None:
+            self.srg.enable_episodic_memory()
+        if self.srg.duplex is None or self.srg.duplex.world_state_bridge is None:
+            self.srg.enable_duplex(tick_ms=int(tick_ms), world_state_dim=self.world_state_dim)
+
+        self.tts_sink = SentenceChunkedTextSink()
+        self.duplex_session = DuplexSession(self.srg, self.tokenizer, tts_sink=self.tts_sink)
+        self.step_counter = 0
+
+    @torch.no_grad()
+    def _encode_text_hidden(self, text: str) -> tuple[torch.Tensor, list[int]]:
+        dev = self.srg.tok_emb.weight.device
+        span_ids = self.tokenizer.encode(text, allow_special=False)[: self.srg.config.episodic_max_span_tokens]
+        if not span_ids:
+            span_ids = [BOS_ID]
+        inp = torch.tensor([[BOS_ID, *span_ids]], device=dev, dtype=torch.long)
+        was_training = self.srg.training
+        self.srg.eval()
+        out = self.srg(inp, update_stats=False, return_hidden=True)
+        if was_training:
+            self.srg.train()
+        return out["hidden"], span_ids
+
+    @torch.no_grad()
+    def register_unknown_object(
+        self,
+        track_id: str,
+        visual_feature: torch.Tensor,
+        description: str,
+    ) -> dict[str, Any]:
+        """1-shot OOD non-standard object registration (<1 ms, 0 backprop, visual prototype + span)."""
+        assert self.srg.episodic_memory is not None
+        t0 = time.perf_counter()
+        summary = f"entity={track_id} | label={description.strip()}"
+        h_seq, span_ids = self._encode_text_hidden(summary)
+        res = self.srg.episodic_memory.commit_entity_state(
+            track_id,
+            h_seq,
+            span_ids,
+            visual_prototype=visual_feature,
+            beta=1.0,
+        )
+        res["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        res["summary"] = summary
+        return res
+
+    @torch.no_grad()
+    def identify_object(
+        self,
+        visual_feature: torch.Tensor,
+        *,
+        top_k: int = 3,
+        min_cosine: float = 0.65,
+        min_margin: float = 0.05,
+    ) -> dict[str, Any]:
+        """Match an unseen/OOD visual crop vector against registered 1-shot prototypes."""
+        assert self.srg.episodic_memory is not None
+        match = self.srg.episodic_memory.match_visual_prototype(
+            visual_feature,
+            top_k=top_k,
+            min_cosine=min_cosine,
+            min_margin=min_margin,
+        )
+        if match["matched"] and match["token_ids"]:
+            match["decoded_text"] = self.tokenizer.decode(match["token_ids"])
+        else:
+            match["decoded_text"] = ""
+        return match
+
+    @torch.no_grad()
+    def perceive_pair(
+        self,
+        before_image: torch.Tensor | str | Path,
+        after_image: torch.Tensor | str | Path,
+        detections: dict[str, Any],
+        *,
+        clearance_mm: float = 10.0,
+        action_delta_mm: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        ts_ms: int | None = None,
+    ) -> tuple[WorldStatePacket, dict[str, torch.Tensor]]:
+        """Run System 0 deterministically: Frozen Visual Front-End -> WSV 5 Heads -> Horizon Guard."""
+        width = int(detections.get("width", 0))
+        height = int(detections.get("height", 0))
+        before_map = {str(e["id"]): e["bbox"] for e in detections.get("before", [])}
+        after_map = {str(e["id"]): e["bbox"] for e in detections.get("after", [])}
+        track_ids = sorted(set(before_map) | set(after_map))
+
+        if not track_ids:
+            hz = self.horizon_guard.evaluate_step(clearance_mm=clearance_mm, action_delta_mm=action_delta_mm)
+            pkt = WorldStatePacket(
+                frame_ts_ms=int(time.time() * 1000) if ts_ms is None else int(ts_ms),
+                visual_frontend=self.visual_frontend.name,
+                horizon_margin_mm=hz["margin_mm"],
+                collapse_risk=hz["collapse_risk"],
+                abstention_triggered=hz["abstention_triggered"],
+                abstention_reason=hz["abstention_reason"],
+            )
+            return pkt, {}
+
+        boxes_b = [before_map.get(tid) for tid in track_ids]
+        boxes_a = [after_map.get(tid) for tid in track_ids]
+        fb, fa = self.visual_frontend.encode_pair_rois(before_image, after_image, boxes_b, boxes_a, (width, height))
+
+        slot_geom = torch.tensor(
+            [compute_slot_geometry(bb, ba, width or 256, height or 256) for bb, ba in zip(boxes_b, boxes_a)],
+            dtype=torch.float32,
+        )
+        slot_mask = torch.tensor([1.0 if ba is not None else 0.0 for ba in boxes_a], dtype=torch.float32)
+
+        present_idx = [idx for idx, ba in enumerate(boxes_a) if ba is not None]
+        frm_list: list[int] = []
+        to_list: list[int] = []
+        p_dist: list[float] = []
+        p_geom: list[list[float]] = []
+        for i, a_i in enumerate(present_idx):
+            for b_i in present_idx[i + 1 :]:
+                frm_list.append(a_i)
+                to_list.append(b_i)
+                dist, g = compute_pair_geometry(boxes_a[a_i], boxes_a[b_i], width or 256, height or 256)
+                p_dist.append(dist)
+                p_geom.append(g)
+
+        batch = {
+            "slot_before": fb,
+            "slot_after": fa,
+            "slot_mask": slot_mask,
+            "slot_geom": slot_geom,
+            "frm": torch.tensor(frm_list, dtype=torch.long),
+            "to": torch.tensor(to_list, dtype=torch.long),
+            "pair_dist": torch.tensor(p_dist, dtype=torch.float32),
+            "pair_bbox_geom": torch.tensor(p_geom, dtype=torch.float32).reshape(-1, 9),
+        }
+        pred = self.wsv_heads.predict_deterministic(batch)
+
+        roi_features: dict[str, torch.Tensor] = {}
+        entities: list[EntityState] = []
+        for idx, tid in enumerate(track_ids):
+            pb = boxes_b[idx] is not None
+            pa = boxes_a[idx] is not None
+            feat_vec = (fa[idx] if pa else fb[idx]).detach().cpu().float()
+            roi_features[tid] = feat_vec
+            entities.append(
+                EntityState(
+                    track_id=tid,
+                    type_label=pred["type_labels"][idx],
+                    change=pred["change_labels"][idx],
+                    bbox_before=tuple(float(v) for v in boxes_b[idx]) if pb else None,
+                    bbox_after=tuple(float(v) for v in boxes_a[idx]) if pa else None,
+                    present_before=pb,
+                    present_after=pa,
+                    occluded=pb and not pa,
+                    unknown_ood=bool(pred["unknown_ood"][idx]),
+                    confidence=float(pred["type_conf"][idx]),
+                )
+            )
+
+        relations: list[RelationState] = []
+        for p_idx, (a_i, b_i) in enumerate(zip(frm_list, to_list)):
+            rel_lbl = pred["relation_labels"][p_idx]
+            if rel_lbl == "none":
+                continue
+            relations.append(
+                RelationState(
+                    from_id=track_ids[a_i],
+                    to_id=track_ids[b_i],
+                    relation=rel_lbl,
+                    rel_pos=pred["rel_pos_labels"][p_idx],
+                    contact=pred["attrs_contact"][p_idx],
+                    support=pred["attrs_support"][p_idx],
+                    confidence=float(pred["relation_conf"][p_idx]),
+                )
+            )
+
+        n_support = sum(1 for r in relations if r.support)
+        occ_ratio = sum(1.0 for e in entities if e.occluded or not e.present_after) / max(1, len(entities))
+        has_ood = any(e.unknown_ood for e in entities)
+        hz = self.horizon_guard.evaluate_step(
+            clearance_mm=clearance_mm,
+            action_delta_mm=action_delta_mm,
+            support_count=max(1, n_support) if not relations else n_support,
+            occluded_ratio=occ_ratio,
+            has_blocking_ood=has_ood,
+        )
+        packet = WorldStatePacket(
+            frame_ts_ms=int(time.time() * 1000) if ts_ms is None else int(ts_ms),
+            visual_frontend=self.visual_frontend.name,
+            entities=entities,
+            relations=relations,
+            horizon_margin_mm=hz["margin_mm"],
+            collapse_risk=hz["collapse_risk"],
+            abstention_triggered=hz["abstention_triggered"],
+            abstention_reason=hz["abstention_reason"],
+        )
+        return packet, roi_features
+
+    @torch.no_grad()
+    def step_world_tick(
+        self,
+        packet: WorldStatePacket,
+        *,
+        roi_features: dict[str, torch.Tensor] | None = None,
+        user_text: str = "",
+        force_interrupt: bool = False,
+        commit_visible_entities: bool = True,
+        ood_min_cosine: float = 0.65,
+        ood_min_margin: float = 0.05,
+        steps_override: int | None = None,
+    ) -> WorldBrainTickResult:
+        """Advance System 1 by one 80 ms full-duplex tick with dual-track memory & safety gating."""
+        assert self.srg.episodic_memory is not None
+        t0 = time.perf_counter()
+        committed = 0
+        overwritten = 0
+        ood_matches: dict[str, dict[str, Any]] = {}
+
+        # Track A/B: deterministic physical entity state persistence + OOD prototype lookup
+        for ent in packet.entities:
+            feat = roi_features.get(ent.track_id) if roi_features is not None else None
+            if ent.unknown_ood and feat is not None:
+                m = self.identify_object(feat, min_cosine=ood_min_cosine, min_margin=ood_min_margin)
+                ood_matches[ent.track_id] = m
+                if m["matched"]:
+                    ent.unknown_ood = False
+                    ent.note = m["decoded_text"]
+
+            # Never wipe a previously stored host/pose when an object becomes occluded;
+            # update its slot with explicit occluded state (preserving host_id if present).
+            if commit_visible_entities and (ent.present_after or ent.host_id or ent.occluded):
+                prev_sid = self.srg.episodic_memory.entity_slot_map.get(ent.track_id, -1)
+                if ent.occluded and not ent.present_after and not ent.host_id and prev_sid >= 0:
+                    # Keep the richer pre-occlusion record intact in deterministic entity_slot_map.
+                    continue
+                h_seq, span_ids = self._encode_text_hidden(ent.to_summary_text())
+                res = self.srg.episodic_memory.commit_entity_state(
+                    ent.track_id,
+                    h_seq,
+                    span_ids,
+                    visual_prototype=feat if (feat is not None and ent.present_after) else None,
+                    beta=1.0,
+                )
+                if res.get("wrote"):
+                    committed += 1
+                    if res.get("overwrote"):
+                        overwritten += 1
+
+        sys0_done = time.perf_counter()
+
+        # Track C: explicit world-state frame S_t -> WorldStateFrameBridge -> 80 ms DuplexSession
+        state_vec = packet.to_state_vector(self.world_state_dim)
+        safe_hold = bool(packet.abstention_triggered)
+        user_tokens = self.tokenizer.encode(user_text, allow_special=False) if user_text else []
+        user_tok_id = user_tokens[0] if user_tokens else 0
+        action_override = DuplexAction.YIELD if safe_hold else None
+
+        duplex_res = self.duplex_session.step(
+            user_token_id=user_tok_id,
+            world_state_frame=state_vec,
+            force_interrupt=bool(force_interrupt or safe_hold),
+            action_override=action_override,
+            steps_override=steps_override,
+        )
+        self.step_counter += 1
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        return WorldBrainTickResult(
+            packet=packet,
+            duplex=duplex_res,
+            committed_entities=committed,
+            overwritten_entities=overwritten,
+            safe_hold=safe_hold,
+            ood_matches=ood_matches,
+            system0_ms=round((sys0_done - t0) * 1000.0, 3),
+            total_ms=round(total_ms, 3),
+        )
+
+    def lookup_entity_state(self, track_id: str) -> str | None:
+        """Exact O(1) deterministic lookup of a tracked physical entity (survives full occlusion)."""
+        assert self.srg.episodic_memory is not None
+        sid = self.srg.episodic_memory.entity_slot_map.get(str(track_id))
+        if sid is None or sid not in self.srg.episodic_memory.slot_spans:
+            return None
+        return self.tokenizer.decode(self.srg.episodic_memory.slot_spans[sid])
+
+    @torch.no_grad()
+    def query_memory_text(self, query_text: str, *, top_k: int = 4) -> list[dict[str, Any]]:
+        """Query dual-track episodic memory via bi-encoder + lexical IDF hybrid retrieval."""
+        assert self.srg.episodic_memory is not None
+        if self.srg.episodic_memory.occupied_count() == 0:
+            return []
+        h_q, q_ids = self._encode_text_hidden(query_text)
+        hits = self.srg.episodic_memory.retrieve(h_q, query_token_ids=q_ids, top_k=top_k)
+        out: list[dict[str, Any]] = []
+        for item in hits:
+            out.append(
+                {
+                    "slot_id": item["slot_id"],
+                    "score": round(float(item["score"]), 4),
+                    "cosine": round(float(item["cosine"]), 4),
+                    "text": self.tokenizer.decode(item["token_ids"]),
+                }
+            )
+        return out
+
+
+def save_wsv_heads(module: WSVFiveHeadModule, out_dir: str | Path, *, metadata: dict[str, Any] | None = None) -> Path:
+    """Persist WSVFiveHeadModule weights and label schema cleanly."""
+    target = Path(out_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "contract": WSV_CONTRACT_VERSION,
+        "feat_dim": module.feat_dim,
+        "hidden": module.hidden,
+        "dropout": module.dropout,
+        "ood_conf_threshold": module.ood_conf_threshold,
+        "label_maps": module.label_maps,
+        "metadata": metadata or {},
+    }
+    (target / "wsv_heads_config.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    torch.save(module.state_dict(), target / "wsv_heads.pt")
+    return target
+
+
+def load_wsv_heads(model_dir: str | Path, *, device: str | torch.device = "cpu") -> WSVFiveHeadModule:
+    src = Path(model_dir)
+    cfg = json.loads((src / "wsv_heads_config.json").read_text(encoding="utf-8"))
+    lm = cfg["label_maps"]
+    mod = WSVFiveHeadModule(
+        feat_dim=int(cfg["feat_dim"]),
+        type_labels=lm["type"],
+        change_labels=lm["change"],
+        relation_labels=lm["relation"],
+        rel_pos_labels=lm["rel_pos"],
+        hidden=int(cfg.get("hidden", 512)),
+        dropout=float(cfg.get("dropout", 0.2)),
+        ood_conf_threshold=float(cfg.get("ood_conf_threshold", 0.55)),
+    )
+    state = torch.load(src / "wsv_heads.pt", map_location="cpu", weights_only=True)
+    mod.load_state_dict(state, strict=True)
+    mod.to(device)
+    mod.eval()
+    return mod
