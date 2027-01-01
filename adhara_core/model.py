@@ -2275,10 +2275,18 @@ class AdharaSRG(nn.Module):
         pool_rep = self.unit_pool.parameter_report()
 
         total_params = emb_params + seq_total + res_params + aux_params + pool_rep["pool_total_params"]
-        active_unique = emb_params + seq_total + res_params + aux_params + min(
+        infer_aux_params = aux_params - mtp_params
+        active_unique = emb_params + seq_total + res_params + infer_aux_params + min(
             pool_rep["pool_total_params"], pool_rep["pool_active_all_steps"]
         )
-        active_compute = emb_params + (seq_per_call * self.config.n_steps) + res_params + aux_params + pool_rep["pool_active_all_steps"]
+        # Count recurrently executed shared ResidualCore & SequenceOps across all n_steps (excluding training-only MTP).
+        non_emb_active_compute = (
+            (seq_per_call * self.config.n_steps)
+            + (res_params * self.config.n_steps)
+            + infer_aux_params
+            + pool_rep["pool_active_all_steps"]
+        )
+        active_compute = emb_params + non_emb_active_compute
 
         return {
             "total_params": total_params,
@@ -2291,8 +2299,9 @@ class AdharaSRG(nn.Module):
             "child_parameters": pool_rep["child_parameters"],
             "active_unique_params": active_unique,
             "active_unique_params_kind": "configured_upper_bound",
-            "active_compute_params_kind": "nominal_estimate",
+            "active_compute_params_kind": "nominal_step_executed_estimate",
             "active_compute_params": active_compute,
+            "non_embedding_active_compute_params": non_emb_active_compute,
             "num_pages": pool_rep["num_pages"],
             "active_units": pool_rep["active_units"],
             "writable_slots": pool_rep["writable_slots"],

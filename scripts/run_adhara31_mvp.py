@@ -353,8 +353,9 @@ def _extract_wsv_batch(
     y_change = torch.tensor([chg_map.get(str(e["change"]), 0) for e in entities], dtype=torch.long)
     y_type = torch.tensor([typ_map.get(str(e["type_key"]), -1) for e in entities], dtype=torch.long)
 
-    # Deduplicate undirected pairs, prioritizing explicit non-none relation annotations
-    rel_lookup: dict[frozenset[int], dict[str, Any]] = {}
+    # Index relations by exact ordered directed pair (u, v) so evaluation NEVER peeks at
+    # ground-truth direction to orient candidate pairs (matches live perceive_pair 1-to-1).
+    rel_lookup: dict[tuple[int, int], dict[str, Any]] = {}
     for rel in pair.get("relations", []):
         u = int(rel["from_slot"])
         v = int(rel["to_slot"])
@@ -362,7 +363,7 @@ def _extract_wsv_batch(
             continue
         if boxes_a[slot_to_idx[u]] is None or boxes_a[slot_to_idx[v]] is None:
             continue
-        key = frozenset((u, v))
+        key = (u, v)
         if key not in rel_lookup or (rel.get("support") and not rel_lookup[key].get("support")):
             rel_lookup[key] = rel
 
@@ -375,11 +376,12 @@ def _extract_wsv_batch(
     y_pos: list[int] = []
     y_attr: list[list[float]] = []
 
-    for i, s_a in enumerate(present_slots):
-        for s_b in present_slots[i + 1 :]:
-            ann = rel_lookup.get(frozenset((s_a, s_b)))
-            u, v = (int(ann["from_slot"]), int(ann["to_slot"])) if ann is not None else (s_a, s_b)
-            ui, vi = slot_to_idx[u], slot_to_idx[v]
+    for s_a in present_slots:
+        for s_b in present_slots:
+            if s_a == s_b:
+                continue
+            ann = rel_lookup.get((s_a, s_b))
+            ui, vi = slot_to_idx[s_a], slot_to_idx[s_b]
             dist, g = compute_pair_geometry(boxes_a[ui], boxes_a[vi], w, h)
             frm_l.append(ui)
             to_l.append(vi)
@@ -909,6 +911,7 @@ def run_mvp5_duplex_safety_and_sse(
     return {
         "world_state_bridge_step0_logit_drift": step0_logit_drift,
         "world_state_bridge_step0_control_drift": step0_ctrl_drift,
+        "evaluation_protocol": "deterministic_reflex_and_override_wiring_latency",
         "safety_1mm_yield_rate": f"{safety_yield_ok}/{n_safety_trials}",
         "bargein_yield_rate": f"{bargein_yield_ok}/{n_bargein_trials}",
         "yield_tick_ms_p50": _percentile(all_yield_lat, 50.0),

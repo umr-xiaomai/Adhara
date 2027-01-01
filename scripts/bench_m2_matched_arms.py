@@ -23,6 +23,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from torch.utils.flop_counter import FlopCounterMode
 
 from adhara_core import (
     BOS_ID,
@@ -39,6 +40,8 @@ from adhara_core.device_utils import resolve_device
 
 
 SCALE_SPECS: dict[str, dict[str, Any]] = {
+    # All Dense and LayeredMoE controls are sized via PyTorch FlopCounterMode so
+    # srg_v44_static executes <= Dense and <= MoE forward FLOPs (zero unfair FLOPs advantage).
     "tiny": {
         "vocab_size": 512,
         "d_model": 128,
@@ -55,12 +58,12 @@ SCALE_SPECS: dict[str, dict[str, Any]] = {
         "unit_rank": 16,
         "top_k_units": 6,
         "residual_ff_dim": 192,
-        "dense_layers": 6,
-        "dense_ff_dim": 256,
-        "moe_layers": 6,
-        "moe_experts": 16,
+        "dense_layers": 12,
+        "dense_ff_dim": 448,
+        "moe_layers": 12,
+        "moe_experts": 32,
         "moe_rank": 16,
-        "moe_top_k": 4,
+        "moe_top_k": 28,
     },
     "small": {
         "vocab_size": 8192,
@@ -78,12 +81,12 @@ SCALE_SPECS: dict[str, dict[str, Any]] = {
         "unit_rank": 64,
         "top_k_units": 8,
         "residual_ff_dim": 768,
-        "dense_layers": 10,
-        "dense_ff_dim": 896,
-        "moe_layers": 10,
-        "moe_experts": 34,
+        "dense_layers": 20,
+        "dense_ff_dim": 1536,
+        "moe_layers": 20,
+        "moe_experts": 28,
         "moe_rank": 64,
-        "moe_top_k": 12,
+        "moe_top_k": 24,
     },
     "m2_150m": {
         "vocab_size": 49152,
@@ -101,12 +104,12 @@ SCALE_SPECS: dict[str, dict[str, Any]] = {
         "unit_rank": 128,
         "top_k_units": 12,
         "residual_ff_dim": 1536,
-        "dense_layers": 12,
-        "dense_ff_dim": 1920,
-        "moe_layers": 12,
-        "moe_experts": 52,
+        "dense_layers": 28,
+        "dense_ff_dim": 3072,
+        "moe_layers": 28,
+        "moe_experts": 32,
         "moe_rank": 128,
-        "moe_top_k": 15,
+        "moe_top_k": 24,
     },
 }
 
@@ -116,7 +119,7 @@ ABLATION_ARMS: tuple[str, ...] = (
     "ablate_step_cond",
     "ablate_seq_1a1d",
     "ablate_no_sandwich",
-    "ablate_no_mtp",
+    "add_mtp",
 )
 
 
@@ -129,7 +132,9 @@ def _make_srg_config(spec: dict[str, Any], arm: str, vocab_size: int) -> SRGConf
     top_k_seq = 2
     attn_res = True
     step_cond = True
-    mtp_steps = 1
+    # Keep primary 4-arm comparison strictly pure next-token CE (matching Dense & MoE);
+    # measure MTP lookahead separately in the ``add_mtp`` ablation arm.
+    mtp_steps = 0
     init_pages = int(spec["sse_start_pages"]) if arm == "srg_v44_sse" else int(spec["init_pages"])
 
     if arm == "ablate_attn_res":
@@ -141,8 +146,8 @@ def _make_srg_config(spec: dict[str, Any], arm: str, vocab_size: int) -> SRGConf
     elif arm == "ablate_no_sandwich":
         core = prelude + core + coda
         prelude, coda = 0, 0
-    elif arm == "ablate_no_mtp":
-        mtp_steps = 0
+    elif arm == "add_mtp":
+        mtp_steps = 1
 
     return SRGConfig(
         preset_name=f"m2_{arm}",
@@ -164,6 +169,7 @@ def _make_srg_config(spec: dict[str, Any], arm: str, vocab_size: int) -> SRGConf
         mtp_loss_weight=0.3 if mtp_steps > 0 else 0.0,
         rope_partial_factor=0.5,
         attn_v_norm=True,
+        sparse_seq_dispatch=True,
         n_attn_ops=n_attn,
         n_delta_ops=n_delta,
         attn_heads=int(spec["n_heads"]),
@@ -219,6 +225,7 @@ def build_arm_model(arm: str, scale: str, vocab_size: int) -> tuple[nn.Module, d
 def _make_batch_stream(
     *,
     packed_dir: Path | None,
+    val_packed_dir: Path | None,
     corpus_path: Path | None,
     vocab_size: int,
     seq_len: int,
@@ -227,47 +234,79 @@ def _make_batch_stream(
     n_val_batches: int,
     seed: int,
 ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], list[tuple[torch.Tensor, torch.Tensor]]]:
-    total_batches = n_train_batches + n_val_batches
     span = seq_len + 1
 
     if packed_dir is not None:
         shard_paths = sorted(packed_dir.glob("*.u16.bin")) or sorted(packed_dir.glob("*.bin"))
         if not shard_paths:
             raise FileNotFoundError(f"no .u16.bin or .bin shards found in {packed_dir}")
-        shards = TokenShards(shard_paths)
-        all_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for _ in range(total_batches):
-            x_b, y_b = shards.batch(batch_size, seq_len, "cpu")
-            all_batches.append((x_b, y_b))
-        return all_batches[:n_train_batches], all_batches[n_train_batches:]
+        train_shards = TokenShards(shard_paths)
+        if val_packed_dir is not None:
+            val_paths = sorted(val_packed_dir.glob("*.u16.bin")) or sorted(val_packed_dir.glob("*.bin"))
+            if not val_paths:
+                raise FileNotFoundError(f"no .u16.bin or .bin shards found in {val_packed_dir}")
+            if any(a.resolve() == b.resolve() for a in shard_paths for b in val_paths):
+                raise ValueError("--packed-dir and --val-packed-dir must contain disjoint shard files")
+            val_shards = TokenShards(val_paths)
+            train_batches = [train_shards.batch(batch_size, seq_len, "cpu") for _ in range(n_train_batches)]
+            val_batches = [val_shards.batch(batch_size, seq_len, "cpu") for _ in range(n_val_batches)]
+            return train_batches, val_batches
+
+        total_tokens = sum(train_shards.sizes)
+        needed_tokens = (n_train_batches + n_val_batches) * batch_size * seq_len + 1
+        if total_tokens < needed_tokens:
+            raise ValueError(
+                f"packed_dir has {total_tokens:,} tokens, fewer than the {needed_tokens:,} needed for "
+                f"disjoint train ({n_train_batches} batches) + val ({n_val_batches} batches) without wrap-around; "
+                f"supply a separate --val-packed-dir or larger shard set"
+            )
+        train_batches = [train_shards.batch(batch_size, seq_len, "cpu") for _ in range(n_train_batches)]
+        val_batches = [train_shards.batch(batch_size, seq_len, "cpu") for _ in range(n_val_batches)]
+        return train_batches, val_batches
 
     if corpus_path is not None and corpus_path.is_file():
         tok = ByteBPETokenizer(regex_version="v2")
         raw = corpus_path.read_text(encoding="utf-8", errors="ignore")
         ids = [BOS_ID] + [int(t) % vocab_size for t in tok.encode(raw, allow_special=False)]
-        if len(ids) < span * batch_size * 2:
-            reps = (span * batch_size * 2) // max(1, len(ids)) + 2
-            ids = ids * reps
+        min_needed = span * batch_size * 8
+        if len(ids) < min_needed:
+            raise ValueError(
+                f"corpus has only {len(ids)} tokens (need >= {min_needed} for a leak-free disjoint train/val split)"
+            )
         arr = torch.tensor(ids, dtype=torch.long)
     else:
         # Deterministic structured synthetic language stream with <BOS> boundaries for reproducible smoke runs.
         gen = torch.Generator().manual_seed(seed)
-        n_tok = max(span * batch_size * (total_batches + 2), 16384)
+        n_tok = max(span * batch_size * (n_train_batches + n_val_batches + 4), 16384)
         arr = torch.randint(8, vocab_size, (n_tok,), generator=gen, dtype=torch.long)
         arr[:: max(16, seq_len // 2)] = BOS_ID
 
-    max_start = max(1, arr.numel() - span - 1)
-    gen_idx = torch.Generator().manual_seed(seed + 101)
-    all_batches = []
-    for _ in range(total_batches):
-        xs, ys = [], []
-        for _b in range(batch_size):
-            pos = int(torch.randint(0, max_start, (1,), generator=gen_idx).item())
-            seg = arr[pos : pos + span]
-            xs.append(seg[:-1])
-            ys.append(seg[1:])
-        all_batches.append((torch.stack(xs, dim=0), torch.stack(ys, dim=0)))
-    return all_batches[:n_train_batches], all_batches[n_train_batches:]
+    # Strict disjoint chronological split (zero train/val overlap).
+    val_min = max(span + 2, int(arr.numel() * 0.15))
+    split_cut = arr.numel() - val_min
+    if split_cut < span + 2:
+        raise ValueError("token stream too short for disjoint train/val split")
+    train_arr = arr[:split_cut]
+    val_arr = arr[split_cut:]
+
+    def _sample_from(source: torch.Tensor, count: int, g_seed: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        max_pos = max(1, source.numel() - span)
+        g = torch.Generator().manual_seed(g_seed)
+        batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for _ in range(count):
+            xs, ys = [], []
+            for _b in range(batch_size):
+                pos = int(torch.randint(0, max_pos, (1,), generator=g).item())
+                seg = source[pos : pos + span]
+                x_s = seg[:-1]
+                y_s = seg[1:].clone()
+                y_s[y_s == BOS_ID] = -100
+                xs.append(x_s)
+                ys.append(y_s)
+            batches.append((torch.stack(xs, dim=0), torch.stack(ys, dim=0)))
+        return batches
+
+    return _sample_from(train_arr, n_train_batches, seed + 101), _sample_from(val_arr, n_val_batches, seed + 202)
 
 
 def _wsd_lr(step: int, total_steps: int, base_lr: float) -> float:
@@ -308,6 +347,38 @@ def evaluate_ce(
         total_tokens += n_tok
     mean_ce = total_loss / float(max(1, total_tokens))
     return mean_ce, math.exp(min(20.0, mean_ce))
+
+
+def _profile_arm_gflops(
+    model: nn.Module,
+    sample_batch: tuple[torch.Tensor, torch.Tensor],
+    *,
+    device: torch.device,
+) -> tuple[float, float]:
+    """Measure exact eval-forward and train-step GFLOPs on a single sequence via FlopCounterMode."""
+    x0 = sample_batch[0][:1].to(device=device, dtype=torch.long)
+    y0 = sample_batch[1][:1].to(device=device, dtype=torch.long)
+    was_training = model.training
+    model.zero_grad(set_to_none=True)
+    model.eval()
+    with torch.no_grad(), FlopCounterMode(display=False) as fc_eval:
+        if isinstance(model, AdharaSRG):
+            _ = model(x0, update_stats=False, return_logits=True)
+        else:
+            _ = model(x0)
+    eval_gflops = float(fc_eval.get_total_flops()) / 1e9
+
+    model.train()
+    with FlopCounterMode(display=False) as fc_train:
+        if isinstance(model, AdharaSRG):
+            out = model(x0, targets=y0, update_stats=False, return_logits=False)
+        else:
+            out = model(x0, targets=y0)
+        out["loss"].backward()
+    train_gflops = float(fc_train.get_total_flops()) / 1e9
+    model.zero_grad(set_to_none=True)
+    model.train(was_training)
+    return round(eval_gflops, 4), round(train_gflops, 4)
 
 
 def run_arm(
@@ -389,6 +460,7 @@ def run_arm(
         torch.cuda.synchronize(device)
     elapsed = max(1e-6, time.perf_counter() - t0)
     val_ce, val_ppl = evaluate_ce(model, val_batches, device=device, use_bf16=use_bf16)
+    eval_gflops, train_gflops = _profile_arm_gflops(model, val_batches[0], device=device)
     peak_vram_gib = (
         float(torch.cuda.max_memory_allocated(device)) / float(1024**3) if device.type == "cuda" else 0.0
     )
@@ -403,6 +475,8 @@ def run_arm(
         "init_total_params": param_info["total_params"],
         "final_total_params": final_total,
         "active_params_est": param_info["active_params_est"],
+        "eval_fwd_gflops": eval_gflops,
+        "train_step_gflops": train_gflops,
         "anatomy_passed": anatomy_ok,
         "steps": steps,
         "tokens_seen": tokens_seen,
@@ -421,8 +495,8 @@ def format_markdown_table(results: list[dict[str, Any]]) -> str:
     lines = [
         "# M2 Matched-FLOPs 4-Arm & Ablation Report",
         "",
-        "| Arm | Init -> Final Params | Active Est. | Tok/s | Peak GiB | Val CE | Val PPL | ΔPPL vs Dense | ΔPPL vs MoE |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Arm | Init -> Final Params | Active Est. | Eval GFLOPs | Train GFLOPs | Tok/s | Peak GiB | Val CE | Val PPL | ΔPPL vs Dense | ΔPPL vs MoE |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in results:
         d_gap = (
@@ -437,7 +511,8 @@ def format_markdown_table(results: list[dict[str, Any]]) -> str:
         )
         lines.append(
             f"| `{r['arm']}` | {r['init_total_params']:,} -> {r['final_total_params']:,} "
-            f"| {r['active_params_est']:,} | {r['tok_per_sec']:,.1f} | {r['peak_vram_gib']:.2f} "
+            f"| {r['active_params_est']:,} | {r['eval_fwd_gflops']:.3f} | {r['train_step_gflops']:.3f} "
+            f"| {r['tok_per_sec']:,.1f} | {r['peak_vram_gib']:.2f} "
             f"| {r['val_ce']:.4f} | {r['val_ppl']:.3f} | {d_gap} | {m_gap} |"
         )
     return "\n".join(lines) + "\n"
@@ -457,6 +532,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     train_batches, val_batches = _make_batch_stream(
         packed_dir=args.packed_dir,
+        val_packed_dir=args.val_packed_dir,
         corpus_path=args.corpus,
         vocab_size=vocab_size,
         seq_len=args.seq_len,
@@ -521,7 +597,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--scale", choices=tuple(SCALE_SPECS.keys()), default="m2_150m")
     parser.add_argument("--arms", default="", help="Comma-separated subset of arms (default: 4 primary arms)")
     parser.add_argument("--include-ablations", action="store_true", help="Also run all 5 v4.4 structural ablations")
-    parser.add_argument("--packed-dir", type=Path, default=None, help="Directory of uint16 packed TokenShards")
+    parser.add_argument("--packed-dir", type=Path, default=None, help="Directory of uint16 packed TokenShards (train)")
+    parser.add_argument("--val-packed-dir", type=Path, default=None, help="Optional separate directory of validation TokenShards")
     parser.add_argument("--corpus", type=Path, default=None, help="Optional UTF-8 text corpus (used if no packed-dir)")
     parser.add_argument("--vocab-size", type=int, default=0, help="Override preset vocab size")
     parser.add_argument("--steps", type=int, default=200)

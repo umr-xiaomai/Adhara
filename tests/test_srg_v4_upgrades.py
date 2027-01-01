@@ -931,10 +931,12 @@ def test_adhara31_8b_a1b_preset_meta_anatomy_and_sparse_decode_parity():
     assert anat["passed"], anat["layered_violations"]
     rep = anat["parameters"]
     total_b = int(rep["total_params"]) / 1e9
+    non_emb_active_b = int(rep["non_embedding_active_compute_params"]) / 1e9
     active_b = int(rep["active_compute_params"]) / 1e9
     max_sse_b = (int(rep["total_params"]) - int(rep["unit_pool_params"]) + cfg_8b.max_pages * cfg_8b.params_per_page) / 1e9
     assert 7.90 <= total_b <= 8.15, f"unexpected 8B-A1B init total: {total_b:.3f}B"
-    assert 0.95 <= active_b <= 1.05, f"unexpected 8B-A1B active compute: {active_b:.3f}B"
+    assert 0.95 <= non_emb_active_b <= 1.05, f"unexpected 8B-A1B non-emb active compute: {non_emb_active_b:.3f}B"
+    assert 1.05 <= active_b <= 1.20, f"unexpected 8B-A1B total active compute: {active_b:.3f}B"
     assert 15.0 <= max_sse_b <= 16.0, f"unexpected 8B-A1B max SSE: {max_sse_b:.3f}B"
 
     # 2. Verify memory-bounded step cache + selective low-batch sparse decode exact parity (including INT8 pages)
@@ -993,4 +995,58 @@ def test_adhara31_8b_a1b_preset_meta_anatomy_and_sparse_decode_parity():
         out_eval = model(tok_ids, update_stats=False, use_cache=True)
     assert torch.isfinite(out_eval["logits"]).all()
     assert out_eval["logits"].shape == (1, 4, 512)
+
+
+def test_anti_cheating_m2_flops_parity_disjoint_splits_and_wsv_no_orientation_leak(tmp_path):
+    from adhara_core import BaselineLayeredMoE, DeterministicPatchFrontend, WSVFiveHeadModule
+    from scripts import bench_m2_matched_arms, run_adhara31_mvp
+
+    # 1. Verify FlopCounterMode forward FLOPs parity on tiny: SRG <= Dense and SRG <= MoE
+    tiny_v = bench_m2_matched_arms.SCALE_SPECS["tiny"]["vocab_size"]
+    sample_b = (torch.randint(8, tiny_v, (1, 32)), torch.randint(8, tiny_v, (1, 32)))
+    gflops = {}
+    for arm in ("dense_transformer", "layered_moe", "srg_v44_static"):
+        m, _ = bench_m2_matched_arms.build_arm_model(arm, "tiny", tiny_v)
+        gflops[arm], _ = bench_m2_matched_arms._profile_arm_gflops(m, sample_b, device=torch.device("cpu"))
+    assert gflops["srg_v44_static"] <= gflops["dense_transformer"], gflops
+    assert gflops["srg_v44_static"] <= gflops["layered_moe"], gflops
+
+    # 2. Verify M2 rejects shard wrap-around overlap cleanly
+    shard_dir = tmp_path / "small_shards"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    tiny_shards = _write_shards(shard_dir, n_tokens=64)
+    with pytest.raises(ValueError, match="wrap-around"):
+        bench_m2_matched_arms._make_batch_stream(
+            packed_dir=tiny_shards[0].parent,
+            val_packed_dir=None,
+            corpus_path=None,
+            vocab_size=512,
+            seq_len=16,
+            batch_size=2,
+            n_train_batches=4,
+            n_val_batches=2,
+            seed=42,
+        )
+
+    # 3. Verify BaselineLayeredMoE actively updates its FP32 load-balancing bias during training
+    moe = BaselineLayeredMoE(vocab_size=128, d_model=32, n_layers=2, n_heads=2, experts_per_layer=8, expert_rank=8, top_k=2)
+    moe.train()
+    x_m = torch.randint(8, 120, (2, 16))
+    _ = moe(x_m, targets=x_m)
+    assert moe.layers[0].mlp.balance_bias.dtype == torch.float32
+    assert float(moe.layers[0].mlp.balance_bias.abs().sum().item()) > 0.0
+
+    # 4. Verify WSV _extract_wsv_batch pair order (frm, to) is 100% independent of ground-truth relations
+    pair = run_adhara31_mvp._generate_procedural_wsv_pairs(num_pairs=2, seed=7)[0]
+    pair_no_rel = dict(pair, relations=[])
+    fe = DeterministicPatchFrontend(feat_dim=16, seed=7)
+    heads = WSVFiveHeadModule(feat_dim=16, hidden=32, dropout=0.0)
+    b_with = run_adhara31_mvp._extract_wsv_batch(pair, fe, heads.label_maps)
+    b_empty = run_adhara31_mvp._extract_wsv_batch(pair_no_rel, fe, heads.label_maps)
+    assert torch.equal(b_with["frm"], b_empty["frm"])
+    assert torch.equal(b_with["to"], b_empty["to"])
+    assert torch.equal(b_with["pair_bbox_geom"], b_empty["pair_bbox_geom"])
+    n_present = int(b_with["slot_mask"].sum().item())
+    assert b_with["frm"].numel() == n_present * (n_present - 1)
+
 
