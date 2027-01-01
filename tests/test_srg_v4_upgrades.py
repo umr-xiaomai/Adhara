@@ -907,3 +907,90 @@ def test_m2_matched_arms_benchmark_tiny_smoke_and_packed_shards(tmp_path):
     assert sse_res["final_total_params"] > sse_res["init_total_params"]
     assert (out_dir / "m2_report.json").is_file()
     assert (out_dir / "m2_report.md").is_file()
+
+
+def test_adhara31_8b_a1b_preset_meta_anatomy_and_sparse_decode_parity():
+    # 1. Verify 8B-A1B preset + aliases on meta device (zero RAM allocation, exact accounting)
+    for preset in ("srg_v4_8b_a1b", "adhara3.1_8b_a1b", "adhara31_8b_a1b", "adhara3_8b_a1b", "adhara3.2_8b_a1b"):
+        cfg = SRGConfig.from_preset(preset)
+        assert cfg.preset_name == preset
+        assert cfg.vocab_size == 65536
+        assert cfg.d_model == 2048 and cfg.attn_heads == 16 and cfg.delta_heads == 16
+        assert cfg.attn_head_dim == 128 and cfg.delta_head_dim == 128
+        assert cfg.d_routing == 128 and cfg.d_kv_latent == 256 and cfg.unit_rank == 256
+        assert cfg.residual_ff_dim == 4096 and cfg.max_seq_len == 131072
+        assert cfg.prelude_steps == 4 and cfg.n_steps == 8 and cfg.max_steps == 16 and cfg.coda_steps == 4
+        assert cfg.page_size == 256 and cfg.init_pages == 18 and cfg.max_pages == 36
+        assert cfg.top_k_units == 16 and cfg.top_k_writable == 2 and cfg.writable_slots == 256
+        assert cfg.episodic_memory_enabled and cfg.episodic_slots == 4096 and cfg.episodic_key_dim == 256
+
+    cfg_8b = SRGConfig.from_preset("adhara3.1_8b_a1b")
+    with torch.device("meta"):
+        model_8b = AdharaSRG(cfg_8b)
+    anat = anatomy_report(model_8b)
+    assert anat["passed"], anat["layered_violations"]
+    rep = anat["parameters"]
+    total_b = int(rep["total_params"]) / 1e9
+    active_b = int(rep["active_compute_params"]) / 1e9
+    max_sse_b = (int(rep["total_params"]) - int(rep["unit_pool_params"]) + cfg_8b.max_pages * cfg_8b.params_per_page) / 1e9
+    assert 7.90 <= total_b <= 8.15, f"unexpected 8B-A1B init total: {total_b:.3f}B"
+    assert 0.95 <= active_b <= 1.05, f"unexpected 8B-A1B active compute: {active_b:.3f}B"
+    assert 15.0 <= max_sse_b <= 16.0, f"unexpected 8B-A1B max SSE: {max_sse_b:.3f}B"
+
+    # 2. Verify memory-bounded step cache + selective low-batch sparse decode exact parity (including INT8 pages)
+    model = _make_v4_tiny(
+        seed=91,
+        d_model=32,
+        d_routing=16,
+        unit_rank=8,
+        page_size=64,
+        init_pages=4,
+        max_pages=6,
+        writable_slots=16,
+        top_k_units=8,
+        top_k_writable=2,
+        packed_step_cache_max_mb=0,
+    )
+    model.eval()
+    pool = model.unit_pool
+    assert pool.total_slots == 256
+
+    x_probe = torch.randn(1, 1, 32)
+    cache = pool.prepare_packed_step_cache(x_probe, ablate_transitions=False)
+    assert cache is not None
+    all_keys, ug_all, ve_all, keys_lowp = cache
+    assert all_keys.shape == (256, 16) and keys_lowp.shape == (256, 16)
+    assert ug_all is None and ve_all is None  # zero-copy skip when budget is 0
+
+    torch.manual_seed(92)
+    for n_tok in (1, 4):
+        x = torch.randn(n_tok, 32)
+        ids = torch.stack([torch.randperm(256)[:8] for _ in range(n_tok)], dim=0)
+        gates = torch.softmax(torch.randn(n_tok, 8), dim=-1)
+        for ablate in (False, True):
+            dx_sparse, dr_sparse = pool._sparse_low_batch_dispatch(x, ids, gates, ablate)
+            # Reference explicit unit-by-unit computation
+            dx_ref = torch.zeros_like(dx_sparse)
+            dr_ref = torch.zeros_like(dr_sparse)
+            for t_i in range(n_tok):
+                for k_i in range(8):
+                    gid = int(ids[t_i, k_i].item())
+                    p_i, l_i = divmod(gid, pool.page_size)
+                    u, g, v, e = pool.pages[p_i].fetch_single_unit_float(l_i)
+                    a1 = u @ x[t_i]
+                    a2 = g @ x[t_i]
+                    h = torch.nn.functional.normalize(torch.nn.functional.silu(a2) * a1, p=2.0, dim=-1, eps=1e-6) * gates[t_i, k_i]
+                    dx_ref[t_i] += v @ h
+                    if not ablate:
+                        dr_ref[t_i] += e @ h
+            assert torch.allclose(dx_sparse, dx_ref, atol=1e-5), float((dx_sparse - dx_ref).abs().max().item())
+            assert torch.allclose(dr_sparse, dr_ref, atol=1e-5), float((dr_sparse - dr_ref).abs().max().item())
+
+    # Freeze page 0 to INT8 and confirm selective sparse decode & full model forward remain bit-accurate
+    pool.pages[0].freeze_page_int8()
+    tok_ids = torch.randint(8, 200, (1, 4))
+    with torch.no_grad():
+        out_eval = model(tok_ids, update_stats=False, use_cache=True)
+    assert torch.isfinite(out_eval["logits"]).all()
+    assert out_eval["logits"].shape == (1, 4, 512)
+

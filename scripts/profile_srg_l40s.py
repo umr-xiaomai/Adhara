@@ -1,7 +1,7 @@
-"""L40S throughput, memory, and component breakdown profiler for Adhara-SRG v4.
+"""GPU throughput, memory, and component breakdown profiler for Adhara-SRG v4.
 
-Benchmarks presets (verify_0.1b, srg_v4_0.5b, srg_v4_1.5b) across kernel backends
-(auto, triton, grouped_mm, pytorch) and projects multi-GPU L40S pretraining schedules.
+Benchmarks presets (verify_0.1b, srg_v4_0.5b, srg_v4_1.5b, srg_v4_8b_a1b / adhara3.1_8b_a1b)
+across kernel backends (auto, triton, grouped_mm, pytorch) and projects multi-GPU schedules.
 """
 
 from __future__ import annotations

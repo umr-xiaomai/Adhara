@@ -1046,7 +1046,9 @@ class AdharaSRG(nn.Module):
         )
         pre_keys: torch.Tensor | None = packed_step_cache[0] if packed_step_cache is not None else None
         packed_w: tuple[torch.Tensor, torch.Tensor] | None = (
-            (packed_step_cache[1], packed_step_cache[2]) if packed_step_cache is not None else None
+            (packed_step_cache[1], packed_step_cache[2])
+            if (packed_step_cache is not None and packed_step_cache[1] is not None and packed_step_cache[2] is not None)
+            else None
         )
         pre_keys_lowp: torch.Tensor | None = packed_step_cache[3] if packed_step_cache is not None else None
 

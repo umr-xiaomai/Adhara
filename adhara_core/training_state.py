@@ -13,9 +13,11 @@ from torch.distributed.fsdp import (
     FullOptimStateDictConfig,
     FullStateDictConfig,
     FullyShardedDataParallel as FSDP,
+    MixedPrecision,
     ShardingStrategy,
     StateDictType,
 )
+from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 from torch.nn.parallel import DistributedDataParallel
 
 from .streaming import TokenShards
@@ -35,7 +37,7 @@ def is_fsdp(network) -> bool:
     return isinstance(network, FSDP)
 
 
-def wrap(model, device, parallelism: str = "ddp"):
+def wrap(model, device, parallelism: str = "ddp", *, param_dtype: torch.dtype | None = None):
     if parallelism not in PARALLELISM_MODES:
         raise ValueError(f"unknown parallelism {parallelism!r}; expected one of {PARALLELISM_MODES}")
     if layout()[1] == 1:
@@ -49,11 +51,26 @@ def wrap(model, device, parallelism: str = "ddp"):
                                        find_unused_parameters=True, gradient_as_bucket_view=True)
     if device.type not in ("cuda", "npu"):
         raise ValueError("FSDP parallelism requires a CUDA or NPU accelerator")
+    from .model import FixedStageOp, MTPStage
+
     strategy = (
         ShardingStrategy.SHARD_GRAD_OP if parallelism == "fsdp_zero2" else ShardingStrategy.FULL_SHARD
     )
-    device_id = device
-    return FSDP(model, sharding_strategy=strategy, device_id=device_id, use_orig_params=True)
+    fsdp_kwargs: dict = {
+        "sharding_strategy": strategy,
+        "device_id": device,
+        "use_orig_params": True,
+        "auto_wrap_policy": ModuleWrapPolicy({FixedStageOp, MTPStage}),
+        "limit_all_gathers": True,
+    }
+    if param_dtype == torch.bfloat16:
+        # Keep routing/SSE control buffers in FP32 while sharding/gathering weights in BF16 (crucial at 8B-A1B).
+        fsdp_kwargs["mixed_precision"] = MixedPrecision(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            buffer_dtype=torch.float32,
+        )
+    return FSDP(model, **fsdp_kwargs)
 
 
 def clip_grad_norm(network, model, max_norm: float) -> torch.Tensor:

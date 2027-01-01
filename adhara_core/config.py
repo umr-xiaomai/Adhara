@@ -60,6 +60,7 @@ class SRGConfig:
     summary_block: int = 0
     fast_dispatch: bool = False
     kernel_backend: str = "auto"
+    packed_step_cache_max_mb: int = 3072  # Skip redundant full-pool BF16 UG/VE copies above this cap (e.g., 8B-A1B)
     sparse_seq_dispatch: bool = False
     balance_key_budget: bool = False
     sequential_residual: bool = False  # feed the current sequence update into the shared FFN
@@ -226,6 +227,8 @@ class SRGConfig:
             raise ValueError("mtp_loss_weight must be non-negative")
         if self.kernel_backend not in ("auto", "pytorch", "triton", "grouped_mm"):
             raise ValueError(f"unknown kernel_backend {self.kernel_backend!r}")
+        if self.packed_step_cache_max_mb < 0:
+            raise ValueError("packed_step_cache_max_mb must be non-negative")
         if self.episodic_memory_enabled:
             if self.episodic_slots < 2 or not 1 <= self.episodic_writable_slots <= self.episodic_slots:
                 raise ValueError("invalid episodic_slots / episodic_writable_slots")
@@ -524,6 +527,64 @@ class SRGConfig:
                 episodic_key_dim=128,
                 preset_name="srg_v4_1.5b",
             ),
+            # Adhara3.1-8B-A1B flagship embodied robot brain (~8.00B init -> ~15.40B max SSE,
+            # ~1.00B active compute / 0.99B FLOPs-equiv per token, 50/50 shared-vs-routed FFN):
+            # Tensor-Core power-of-2 dims (d=2048, head_dim=128, r=256, d_kv_latent=256 -> 6 KB/tok KV),
+            # 4+8+4 Huginn sandwich + 2A+2D dynamic seq routing + 18->36 x 256 paged units +
+            # 4096-slot native dual-track episodic memory + zero-copy sparse robot decode (<4 GiB INT4).
+            "srg_v4_8b_a1b": dict(
+                vocab_size=65536,
+                d_model=2048,
+                d_routing=128,
+                d_kv_latent=256,
+                unit_rank=256,
+                residual_ff_dim=4096,
+                tie_embeddings=True,
+                max_seq_len=131072,
+                rope_theta=1_000_000.0,
+                rope_partial_factor=0.5,
+                attn_v_norm=True,
+                attention_window=4096,
+                summary_block=128,
+                fast_dispatch=True,
+                kernel_backend="auto",
+                packed_step_cache_max_mb=3072,
+                sparse_seq_dispatch=True,
+                prelude_steps=4,
+                n_steps=8,
+                max_steps=16,
+                coda_steps=4,
+                input_injection=True,
+                input_injection_scale=0.1,
+                step_conditioning=True,
+                attn_res_enabled=True,
+                attn_res_block_size=2,
+                mtp_steps=1,
+                mtp_loss_weight=0.3,
+                mor_token_exit=True,
+                checkpoint_steps_per_segment=2,
+                n_attn_ops=2,
+                n_delta_ops=2,
+                attn_heads=16,
+                delta_heads=16,
+                delta_chunk_size=64,
+                delta_conv_kernel=4,
+                top_k_seq_ops=2,
+                page_size=256,
+                init_pages=18,
+                max_pages=36,
+                writable_slots=256,
+                top_k_units=16,
+                top_k_writable=2,
+                write_slots=4,
+                write_slot_dim=64,
+                write_top_k=4,
+                episodic_memory_enabled=True,
+                episodic_slots=4096,
+                episodic_writable_slots=2048,
+                episodic_key_dim=256,
+                preset_name="srg_v4_8b_a1b",
+            ),
             # Cluster projection (11.01B init -> 17.15B max, 2.31B nominal dispatch upper bound)
             "scale_10b": dict(
                 vocab_size=65536,
@@ -560,6 +621,10 @@ class SRGConfig:
             "adhara3.1_0.5b": "srg_v4_0.5b",
             "adhara31_0.5b": "srg_v4_0.5b",
             "adhara3.1": "srg_v4_0.5b",
+            "adhara3_8b_a1b": "srg_v4_8b_a1b",
+            "adhara3.1_8b_a1b": "srg_v4_8b_a1b",
+            "adhara31_8b_a1b": "srg_v4_8b_a1b",
+            "adhara3.2_8b_a1b": "srg_v4_8b_a1b",
         }
         if key in aliases:
             params = dict(presets[aliases[key]])

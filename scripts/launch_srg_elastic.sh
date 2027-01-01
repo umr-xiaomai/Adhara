@@ -3,10 +3,16 @@
 # Keeps global batch size constant across GPU counts by adjusting --grad-accum
 # from GLOBAL_MICROBATCHES (default 24, evenly divisible by 1, 2, 3, 4, 6, 8).
 #
-# Example:
-#   PRESET=srg_v4_0.5b SHARDS_GLOB="work/packed/*.u16.bin" \
-#   TOKENIZER=work/packed/tokenizer.json OUT_DIR=work/srg_v4_05b \
+# Example (2-4x L40S 0.5B):
+#   PRESET=adhara3.1_0.5b SHARDS_GLOB="work/packed/*.u16.bin" \
+#   TOKENIZER=work/packed/tokenizer.json OUT_DIR=work/adhara31_05b \
 #   bash scripts/launch_srg_elastic.sh
+#
+# Example (8x H100 8B-A1B with FSDP Zero2/Zero3):
+#   PRESET=adhara3.1_8b_a1b PARALLELISM=fsdp_zero2 GLOBAL_MICROBATCHES=64 \
+#   MICRO_BATCH=2 SEQ_LEN=2048 LR=2e-4 MIN_LR=2e-5 \
+#   SHARDS_GLOB="work/packed/*.u16.bin" TOKENIZER=work/packed/tokenizer.json \
+#   OUT_DIR=work/adhara31_8b_a1b bash scripts/launch_srg_elastic.sh
 
 set -euo pipefail
 

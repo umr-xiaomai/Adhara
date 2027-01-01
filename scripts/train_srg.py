@@ -90,7 +90,7 @@ def _episodes(args: argparse.Namespace, tok: ByteBPETokenizer, length: int) -> l
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train Adhara-SRG from scratch with SSE page expansion")
     parser.add_argument("--preset", type=str, default="verify_0.1b",
-                        help="tiny | small | verify_0.1b | adhara3_0.5b | adhara3.1_0.5b | srg_v4_0.5b | srg_v4_1.5b | assistant_1.5b_128k | scale_10b")
+                        help="tiny | small | verify_0.1b | adhara3_0.5b | adhara3.1_0.5b | srg_v4_0.5b | srg_v4_1.5b | adhara3.1_8b_a1b | srg_v4_8b_a1b | assistant_1.5b_128k | scale_10b")
     parser.add_argument("--shards", type=Path, nargs="+", help="Ordered packed int32/uint16 files")
     parser.add_argument("--tokenizer", type=Path)
     parser.add_argument("--resume", type=Path)
@@ -107,6 +107,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fast-dispatch", action="store_true")
     parser.add_argument("--kernel-backend", choices=KERNEL_BACKENDS, default=None,
                         help="Grouped-unit / DeltaNet backend override (auto | pytorch | triton | grouped_mm)")
+    parser.add_argument("--packed-step-cache-max-mb", type=int, default=None,
+                        help="Max MiB for once-per-forward UG/VE weight packing (0 disables full-pool copies; default 3072)")
     parser.add_argument("--sparse-seq-dispatch", action="store_true")
     parser.add_argument("--prelude-steps", type=int, default=None)
     parser.add_argument("--coda-steps", type=int, default=None)
@@ -411,12 +413,13 @@ def main(argv: list[str] | None = None) -> int:
                             ("checkpoint_steps_per_segment", args.checkpoint_segment),
                             ("prelude_steps", args.prelude_steps), ("coda_steps", args.coda_steps),
                             ("kernel_backend", args.kernel_backend),
+                            ("packed_step_cache_max_mb", args.packed_step_cache_max_mb),
                             ("attn_res_enabled", args.attn_res), ("attn_res_block_size", args.attn_res_block_size),
                             ("step_conditioning", args.step_conditioning),
                             ("rope_partial_factor", args.rope_partial_factor), ("attn_v_norm", args.attn_v_norm),
                             ("mtp_steps", args.mtp_steps), ("mtp_loss_weight", args.mtp_loss_weight)):
             if value is not None:
-                if isinstance(value, int) and not isinstance(value, bool) and name not in ("prelude_steps", "coda_steps", "mtp_steps") and value < 1:
+                if isinstance(value, int) and not isinstance(value, bool) and name not in ("prelude_steps", "coda_steps", "mtp_steps", "packed_step_cache_max_mb") and value < 1:
                     parser.error(f"{name} must be positive")
                 options[name] = value
         if args.fast_dispatch:

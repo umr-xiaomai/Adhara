@@ -411,6 +411,8 @@ class PagedUnitPool(nn.Module):
         return len(self.pages) * self.page_size
 
     def active_unit_count(self) -> int:
+        if any(p.active_mask.is_meta for p in self.pages):
+            return self.total_slots
         return int(sum(int(p.active_mask.sum().item()) for p in self.pages))
 
     def writable_slot_ids(self) -> torch.Tensor:
@@ -650,58 +652,133 @@ class PagedUnitPool(nn.Module):
                 self.pages[p_b].paired_global_id[l_b] = -1
         return pairs
 
-    def _selected_weights(self, gid, dtype):
+    def _selected_weights(self, gid, dtype, *, need_e: bool = True):
         """Gather sorted, distinct hits without concatenating the full base."""
         bank = self.bifurcation_children
-        sources = [*self.pages, bank] if len(bank) else self.pages
+        has_bank = len(bank) > 0
+        sources = [*self.pages, bank] if has_bank else self.pages
+
+        def _fetch(src: Any, local_ids: torch.Tensor):
+            if isinstance(src, UnitPage):
+                return src.fetch_weights(local_ids, dtype, need_e=need_e)
+            return src.fetch_weights(local_ids, dtype)
+
         if len(sources) == 1:
-            return sources[0].fetch_weights(gid, dtype)
+            return _fetch(sources[0], gid)
         boundaries = torch.arange(1, len(sources), device=gid.device) * self.page_size
         ends = torch.searchsorted(gid, boundaries).tolist() + [len(gid)]
         pieces = []
         start = 0
         for index, end in enumerate(ends):
             if end > start:
-                pieces.append(sources[index].fetch_weights(gid[start:end]-index*self.page_size, dtype))
+                pieces.append(_fetch(sources[index], gid[start:end] - index * self.page_size))
                 start = end
-        return pieces[0] if len(pieces) == 1 else tuple(torch.cat(part) for part in zip(*pieces))
+        if len(pieces) == 1:
+            return pieces[0]
+        return tuple(None if part[0] is None else torch.cat(part) for part in zip(*pieces))
 
     def prepare_packed_step_cache(
         self,
         x_sample: torch.Tensor,
         *,
         ablate_transitions: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """Build once-per-forward fused BF16/FP16 UG and VE weight banks plus routing keys.
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor] | None:
+        """Build once-per-forward routing keys and (when within memory budget) packed UG/VE banks.
 
         Reusing ``(all_keys, ug_all, ve_all, keys_lowp)`` across all ``n_steps`` recurrent routing
-        steps eliminates repeated FP32->BF16 weight casting, fuses ``U+G`` and ``V+E`` into
-        single gather/scatter-add Triton launches, and enables BF16 Tensor Core routing scores.
+        steps eliminates repeated FP32->BF16 weight casting and enables fused gather/scatter-add
+        Triton launches. For multi-GB pools (e.g., ``srg_v4_8b_a1b``) or low-batch autoregressive
+        inference on large pools, skips copying ``ug_all``/``ve_all`` (returning ``None`` for the
+        weight banks while retaining cached routing keys) so dispatch runs zero-copy over pages or
+        selectively gathers only active units.
         """
         if not self.config.fast_dispatch or len(self.bifurcation_children) > 0:
-            return None
-        if not can_use_fast_grouped_unit_kernel(
-            x_sample,
-            self.pages,
-            backend=self.config.kernel_backend,
-            d_model=self.d_model,
-            d_routing=self.d_routing,
-            unit_rank=self.unit_rank,
-        ):
             return None
         matmul_dtype = (
             torch.get_autocast_dtype("cuda")
             if (x_sample.is_cuda and torch.is_autocast_enabled())
             else x_sample.dtype
         )
+        can_kernel = can_use_fast_grouped_unit_kernel(
+            x_sample,
+            self.pages,
+            backend=self.config.kernel_backend,
+            d_model=self.d_model,
+            d_routing=self.d_routing,
+            unit_rank=self.unit_rank,
+        )
+        if not can_kernel:
+            if not self.training and self.total_slots >= 256:
+                all_keys = torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0)
+                return all_keys, None, None, all_keys.to(matmul_dtype)
+            return None
+
         all_keys = torch.cat([F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0)
         keys_lowp = all_keys.to(matmul_dtype)
+
+        elem_bytes = 2 if matmul_dtype in (torch.bfloat16, torch.float16) else 4
+        ve_dim = self.d_model if ablate_transitions else (self.d_model + self.d_routing)
+        est_packed_bytes = (
+            self.total_slots * ((2 * self.unit_rank * self.d_model) + (ve_dim * self.unit_rank)) * elem_bytes
+        )
+        max_bytes = int(self.config.packed_step_cache_max_mb) * (1 << 20)
+        n_tokens = int(x_sample.shape[0] * x_sample.shape[1]) if x_sample.ndim >= 2 else int(x_sample.shape[0])
+        low_batch_infer_large_pool = (
+            (not self.training) and (n_tokens <= 16) and (est_packed_bytes > (256 << 20))
+        )
+        if max_bytes == 0 or est_packed_bytes > max_bytes or low_batch_infer_large_pool:
+            return all_keys, None, None, keys_lowp
+
         ug_all = torch.cat([torch.cat((p.U.to(matmul_dtype), p.G.to(matmul_dtype)), dim=1) for p in self.pages], dim=0)
         if ablate_transitions:
             ve_all = torch.cat([p.V.to(matmul_dtype) for p in self.pages], dim=0)
         else:
             ve_all = torch.cat([torch.cat((p.V.to(matmul_dtype), p.E.to(matmul_dtype)), dim=1) for p in self.pages], dim=0)
         return all_keys, ug_all, ve_all, keys_lowp
+
+    def _sparse_low_batch_dispatch(
+        self,
+        x: torch.Tensor,
+        ids: torch.Tensor,
+        gates: torch.Tensor,
+        ablate: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Selective active-unit gather dispatch for low-batch inference on large/INT8 pools.
+
+        Reads only the ``<= n*k`` unique active units (e.g. 16 / 4,608 units in 8B-A1B) rather
+        than scanning or copying inactive pages, and transparently dequantizes INT8-frozen units.
+        """
+        n, k = ids.shape
+        acc_dtype = torch.float32 if (x.is_cuda and x.dtype in (torch.bfloat16, torch.float16)) else x.dtype
+        matmul_dtype = x.dtype
+        if x.is_cuda and torch.is_autocast_enabled():
+            matmul_dtype = torch.get_autocast_dtype("cuda")
+
+        flat_ids = ids.reshape(-1)
+        uniq_ids, inv = flat_ids.unique(sorted=True, return_inverse=True)
+        u_sel, g_sel, v_sel, e_sel = self._selected_weights(uniq_ids, matmul_dtype, need_e=not ablate)
+
+        x_mm = x if x.dtype == matmul_dtype else x.to(matmul_dtype)
+        tok_ids = torch.arange(n, device=x.device, dtype=torch.long).repeat_interleave(k)
+        x_assign = x_mm.index_select(0, tok_ids).unsqueeze(-1)
+
+        a1 = torch.bmm(u_sel.index_select(0, inv), x_assign).squeeze(-1)
+        a2 = torch.bmm(g_sel.index_select(0, inv), x_assign).squeeze(-1)
+        h = (
+            F.normalize(F.silu(a2.float()) * a1.float(), p=2.0, dim=-1, eps=1e-6)
+            * gates.reshape(-1, 1).float()
+        ).to(matmul_dtype)
+        h_col = h.unsqueeze(-1)
+
+        dx_assign = torch.bmm(v_sel.index_select(0, inv), h_col).squeeze(-1)
+        dx = torch.zeros((n, self.d_model), device=x.device, dtype=acc_dtype)
+        dx.index_add_(0, tok_ids, dx_assign.to(acc_dtype))
+
+        dr = torch.zeros((n, self.d_routing), device=x.device, dtype=acc_dtype)
+        if not ablate and e_sel is not None:
+            dr_assign = torch.bmm(e_sel.index_select(0, inv), h_col).squeeze(-1)
+            dr.index_add_(0, tok_ids, dr_assign.to(acc_dtype))
+        return dx.to(x.dtype), dr.to(x.dtype)
 
     def _zero_sync_kernel_dispatch(self, x, ids, gates, ablate, *, packed_weights=None):
         """Zero-CPU-sync fused gather-UG + norm-SwiGLU-gate + scatter-add VE dispatch."""
@@ -767,6 +844,14 @@ class PagedUnitPool(nn.Module):
         """
         bank = self.bifurcation_children
         has_children = len(bank) > 0
+        if (
+            not self.training
+            and not has_children
+            and packed_weights is None
+            and ids.numel() <= 64
+            and (self.total_slots >= 256 or any(p.is_int8_frozen for p in self.pages))
+        ):
+            return self._sparse_low_batch_dispatch(x, ids, gates, ablate)
         if not has_children and (
             packed_weights is not None
             or can_use_fast_grouped_unit_kernel(
@@ -1829,13 +1914,18 @@ class PagedUnitPool(nn.Module):
         frozen_pages = sum(1 for p in self.pages if p.is_int8_frozen)
         storage_bytes = sum(p.storage_bytes() for p in self.pages) + sum(
             t.numel()*t.element_size() for t in bank.state_dict().values())
+        writable_count = (
+            min(int(self.config.writable_slots), self.total_slots)
+            if self.pages[0].writable_mask.is_meta
+            else int(self.writable_slot_ids().numel())
+        )
         return {
             "bifurcation_children": len(bank),
             "child_parameters": child_params,
             "num_pages": self.num_pages,
             "total_slots": self.total_slots,
             "active_units": active_units,
-            "writable_slots": int(self.writable_slot_ids().numel()),
+            "writable_slots": writable_count,
             "int8_frozen_pages": frozen_pages,
             "params_per_unit": per_unit,
             "pool_total_params": total_pool,

@@ -380,7 +380,8 @@ def train_with_expansion(
     initial_params = model.parameter_report()
     state = load_training(train_cfg, model, token_stream) if train_cfg.resume_from else None
     sync_routing(model, complete=True)
-    network = wrap(model, device, parallelism=train_cfg.parallelism)
+    fsdp_param_dtype = amp_dtype if amp_dtype == torch.bfloat16 else None
+    network = wrap(model, device, parallelism=train_cfg.parallelism, param_dtype=fsdp_param_dtype)
     opt_root = network if is_fsdp(network) else model
     optimizer = make_adamw_optimizer(
         _build_param_groups(opt_root, train_cfg.weight_decay),
@@ -528,7 +529,7 @@ def train_with_expansion(
                     post_rep = model.parameter_report()
 
                 model.train()
-                network = wrap(model, device, parallelism=train_cfg.parallelism)
+                network = wrap(model, device, parallelism=train_cfg.parallelism, param_dtype=fsdp_param_dtype)
                 if was_fsdp:
                     optimizer = make_adamw_optimizer(
                         _build_param_groups(network, train_cfg.weight_decay),
@@ -649,7 +650,8 @@ def train_sft(
     model.train()
 
     sync_routing(model, complete=True)
-    network = wrap(model, device, parallelism=sft_cfg.parallelism)
+    fsdp_param_dtype = amp_dtype if amp_dtype == torch.bfloat16 else None
+    network = wrap(model, device, parallelism=sft_cfg.parallelism, param_dtype=fsdp_param_dtype)
     opt_root = network if is_fsdp(network) else model
     optimizer = make_adamw_optimizer(
         _build_param_groups(opt_root, sft_cfg.weight_decay),
