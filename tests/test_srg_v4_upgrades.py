@@ -1049,4 +1049,19 @@ def test_anti_cheating_m2_flops_parity_disjoint_splits_and_wsv_no_orientation_le
     n_present = int(b_with["slot_mask"].sum().item())
     assert b_with["frm"].numel() == n_present * (n_present - 1)
 
+    # 5. Verify pure layerless 0.5B and 8B-A1B presets on meta device
+    for preset, lo_b, hi_b in (
+        ("adhara3.1_0.5b_pure", 0.45, 0.55),
+        ("adhara3.1_8b_a1b_pure", 7.95, 8.20),
+    ):
+        cfg_p = SRGConfig.from_preset(preset)
+        assert cfg_p.prelude_steps == 0 and cfg_p.coda_steps == 0
+        with torch.device("meta"):
+            mp = AdharaSRG(cfg_p)
+        anat_p = anatomy_report(mp)
+        assert anat_p["passed"], anat_p["layered_violations"]
+        tot_b = int(anat_p["parameters"]["total_params"]) / 1e9
+        assert lo_b <= tot_b <= hi_b, (preset, tot_b)
+
+
 

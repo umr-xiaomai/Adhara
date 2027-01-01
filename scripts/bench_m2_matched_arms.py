@@ -119,6 +119,7 @@ ABLATION_ARMS: tuple[str, ...] = (
     "ablate_step_cond",
     "ablate_seq_1a1d",
     "ablate_no_sandwich",
+    "srg_v44_pure_matched",
     "add_mtp",
 )
 
@@ -145,6 +146,10 @@ def _make_srg_config(spec: dict[str, Any], arm: str, vocab_size: int) -> SRGConf
         n_attn, n_delta, top_k_seq = 1, 1, 1
     elif arm == "ablate_no_sandwich":
         core = prelude + core + coda
+        prelude, coda = 0, 0
+    elif arm == "srg_v44_pure_matched":
+        # Strictly FLOPs-matched pure layerless SRG (0+core+half_sandwich+0 <= Dense FLOPs)
+        core = core + max(1, (prelude + coda) // 2)
         prelude, coda = 0, 0
     elif arm == "add_mtp":
         mtp_steps = 1

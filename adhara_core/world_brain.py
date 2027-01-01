@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
+import threading
 import time
 from typing import Any, Protocol, Sequence, runtime_checkable
 
@@ -903,6 +904,65 @@ class WorldBrainTickResult:
     total_ms: float
 
 
+class WorldStateBus:
+    """Thread-safe decoupled state bus isolating async System-0 vision from System-1 full-duplex chat.
+
+    Designed for both multi-threaded and multi-process (IPC JSON/shared-memory) robot deployments:
+    System 0 publishes explicit ``WorldStatePacket`` snapshots at 2-5 Hz (and Horizon updates at 20 Hz)
+    without blocking System 1, while System 1 reads the latest 32-dim state vector and emergency
+    abstention latch in O(1) microseconds.
+    """
+
+    def __init__(self, state_dim: int = 32) -> None:
+        self.state_dim = int(state_dim)
+        self._lock = threading.Lock()
+        self._packet: WorldStatePacket | None = None
+        self._roi_features: dict[str, torch.Tensor] = {}
+        self._state_vec: torch.Tensor = torch.zeros(self.state_dim, dtype=torch.float32)
+        self._seq: int = 0
+        self._abstention: bool = False
+        self._abstention_reason: str | None = None
+
+    def publish(
+        self,
+        packet: WorldStatePacket,
+        roi_features: dict[str, torch.Tensor] | None = None,
+    ) -> int:
+        vec = packet.to_state_vector(self.state_dim)
+        feats_cpu = (
+            {str(k): v.detach().cpu().float() for k, v in roi_features.items()}
+            if roi_features
+            else {}
+        )
+        with self._lock:
+            self._packet = packet
+            self._roi_features = feats_cpu
+            self._state_vec = vec
+            self._abstention = bool(packet.abstention_triggered)
+            self._abstention_reason = packet.abstention_reason
+            self._seq += 1
+            return self._seq
+
+    def snapshot(self) -> tuple[WorldStatePacket | None, torch.Tensor, dict[str, torch.Tensor], int]:
+        with self._lock:
+            return (
+                self._packet,
+                self._state_vec.clone(),
+                dict(self._roi_features),
+                self._seq,
+            )
+
+    @property
+    def is_safe_hold(self) -> bool:
+        with self._lock:
+            return self._abstention
+
+    @property
+    def abstention_reason(self) -> str | None:
+        with self._lock:
+            return self._abstention_reason
+
+
 class Adhara31WorldBrain:
     """Unified Adhara3.1 (StarLife-WSV + JEPA + Adhara-SRG) dual-layer world brain.
 
@@ -958,8 +1018,11 @@ class Adhara31WorldBrain:
         track_id: str,
         visual_feature: torch.Tensor,
         description: str,
+        *,
+        append_view: bool = False,
+        max_views: int = 8,
     ) -> dict[str, Any]:
-        """1-shot OOD non-standard object registration (<1 ms, 0 backprop, visual prototype + span)."""
+        """1-shot (or multi-view) OOD non-standard object registration (<1 ms, 0 backprop)."""
         assert self.srg.episodic_memory is not None
         t0 = time.perf_counter()
         summary = f"entity={track_id} | label={description.strip()}"
@@ -968,12 +1031,62 @@ class Adhara31WorldBrain:
             track_id,
             h_seq,
             span_ids,
-            visual_prototype=visual_feature,
+            visual_prototype=None,
             beta=1.0,
         )
+        if res.get("wrote") and int(res.get("slot_id", -1)) >= 0:
+            n_views = self.srg.episodic_memory.register_visual_prototype(
+                int(res["slot_id"]),
+                visual_feature,
+                append=bool(append_view),
+                max_views=int(max_views),
+            )
+            res["has_visual_prototype"] = True
+            res["num_views"] = n_views
         res["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
         res["summary"] = summary
         return res
+
+    @torch.no_grad()
+    def register_object_views(
+        self,
+        track_id: str,
+        visual_features: Sequence[torch.Tensor],
+        description: str,
+        *,
+        max_views: int = 8,
+    ) -> dict[str, Any]:
+        """Register multiple viewpoint crops (e.g. 2-3 angles) for robust cross-room object Re-ID."""
+        if not visual_features:
+            raise ValueError("visual_features must contain at least one feature vector")
+        stacked = torch.stack([f.detach().cpu().float().reshape(-1) for f in visual_features], dim=0)
+        return self.register_unknown_object(
+            track_id,
+            stacked,
+            description,
+            append_view=False,
+            max_views=max_views,
+        )
+
+    @torch.no_grad()
+    def add_object_view(
+        self,
+        track_id: str,
+        visual_feature: torch.Tensor,
+        *,
+        max_views: int = 8,
+    ) -> int:
+        """Append an additional viewpoint prototype to an already-registered object slot."""
+        assert self.srg.episodic_memory is not None
+        sid = self.srg.episodic_memory.entity_slot_map.get(str(track_id))
+        if sid is None:
+            raise KeyError(f"unknown track_id {track_id!r}; call register_unknown_object first")
+        return self.srg.episodic_memory.register_visual_prototype(
+            sid,
+            visual_feature,
+            append=True,
+            max_views=int(max_views),
+        )
 
     @torch.no_grad()
     def identify_object(
@@ -1045,8 +1158,11 @@ class Adhara31WorldBrain:
         to_list: list[int] = []
         p_dist: list[float] = []
         p_geom: list[list[float]] = []
-        for i, a_i in enumerate(present_idx):
-            for b_i in present_idx[i + 1 :]:
+        # Evaluate all ordered directed pairs (a_i != b_i) to match leak-free directed WSV training 1-to-1.
+        for a_i in present_idx:
+            for b_i in present_idx:
+                if a_i == b_i:
+                    continue
                 frm_list.append(a_i)
                 to_list.append(b_i)
                 dist, g = compute_pair_geometry(boxes_a[a_i], boxes_a[b_i], width or 256, height or 256)
@@ -1223,6 +1339,61 @@ class Adhara31WorldBrain:
             ood_matches=ood_matches,
             system0_ms=round((sys0_done - t0) * 1000.0, 3),
             total_ms=round(total_ms, 3),
+        )
+
+    @torch.no_grad()
+    def step_duplex_from_bus(
+        self,
+        bus: WorldStateBus,
+        *,
+        user_text: str = "",
+        force_interrupt: bool = False,
+        safety_reflex_shortcircuit: bool = True,
+        steps_override: int | None = None,
+    ) -> WorldBrainTickResult:
+        """Advance System-1 full-duplex chat cleanly from a decoupled ``WorldStateBus`` without blocking on Vision."""
+        pkt, state_vec, _, _ = bus.snapshot()
+        if pkt is None:
+            pkt = WorldStatePacket(
+                frame_ts_ms=int(time.time() * 1000),
+                visual_frontend=self.visual_frontend.name,
+            )
+        t0 = time.perf_counter()
+        safe_hold = bool(pkt.abstention_triggered)
+        if safe_hold and safety_reflex_shortcircuit:
+            duplex_res = self.duplex_session.force_safety_yield(
+                reason=pkt.abstention_reason or "horizon_1mm_abstention",
+            )
+            self.step_counter += 1
+            return WorldBrainTickResult(
+                packet=pkt,
+                duplex=duplex_res,
+                committed_entities=0,
+                overwritten_entities=0,
+                safe_hold=True,
+                ood_matches={},
+                system0_ms=0.0,
+                total_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+        user_tokens = self.tokenizer.encode(user_text, allow_special=False) if user_text else []
+        user_tok_id = user_tokens[0] if user_tokens else 0
+        duplex_res = self.duplex_session.step(
+            user_token_id=user_tok_id,
+            world_state_frame=state_vec,
+            force_interrupt=bool(force_interrupt or safe_hold),
+            action_override=DuplexAction.YIELD if safe_hold else None,
+            steps_override=steps_override,
+        )
+        self.step_counter += 1
+        return WorldBrainTickResult(
+            packet=pkt,
+            duplex=duplex_res,
+            committed_entities=0,
+            overwritten_entities=0,
+            safe_hold=safe_hold,
+            ood_matches={},
+            system0_ms=0.0,
+            total_ms=round((time.perf_counter() - t0) * 1000.0, 3),
         )
 
     def lookup_entity_state(self, track_id: str) -> str | None:

@@ -258,6 +258,16 @@ class UnitPage(nn.Module):
                 self.V.index_select(0, local_ids).to(dtype),
                 e_out,
             )
+        if dtype in (torch.bfloat16, torch.float16):
+            u = self.U_q.index_select(0, local_ids).to(dtype) * self.U_scale.index_select(0, local_ids).to(dtype)
+            g = self.G_q.index_select(0, local_ids).to(dtype) * self.G_scale.index_select(0, local_ids).to(dtype)
+            v = self.V_q.index_select(0, local_ids).to(dtype) * self.V_scale.index_select(0, local_ids).to(dtype)
+            e = (
+                self.E_q.index_select(0, local_ids).to(dtype) * self.E_scale.index_select(0, local_ids).to(dtype)
+                if need_e
+                else None
+            )
+            return u, g, v, e
         u = (self.U_q.index_select(0, local_ids).float() * self.U_scale.index_select(0, local_ids)).to(dtype)
         g = (self.G_q.index_select(0, local_ids).float() * self.G_scale.index_select(0, local_ids)).to(dtype)
         v = (self.V_q.index_select(0, local_ids).float() * self.V_scale.index_select(0, local_ids)).to(dtype)
@@ -747,18 +757,39 @@ class PagedUnitPool(nn.Module):
 
         Reads only the ``<= n*k`` unique active units (e.g. 16 / 4,608 units in 8B-A1B) rather
         than scanning or copying inactive pages, and transparently dequantizes INT8-frozen units.
+        Uses a streamlined single-token fast path (``n == 1``) for robot full-duplex decode that
+        eliminates ``unique()``, ``return_inverse``, and ``index_add_`` overhead.
         """
         n, k = ids.shape
         acc_dtype = torch.float32 if (x.is_cuda and x.dtype in (torch.bfloat16, torch.float16)) else x.dtype
         matmul_dtype = x.dtype
         if x.is_cuda and torch.is_autocast_enabled():
             matmul_dtype = torch.get_autocast_dtype("cuda")
+        x_mm = x if x.dtype == matmul_dtype else x.to(matmul_dtype)
+
+        if n == 1:
+            # Top-K routing yields K distinct unit IDs for one token: sort once and contract directly.
+            sorted_ids, perm = ids[0].sort()
+            g_sorted = gates[0].index_select(0, perm).float()
+            u_sel, g_sel, v_sel, e_sel = self._selected_weights(sorted_ids, matmul_dtype, need_e=not ablate)
+            x0 = x_mm[0]  # (d_model,)
+            a1 = torch.einsum("krd,d->kr", u_sel, x0)
+            a2 = torch.einsum("krd,d->kr", g_sel, x0)
+            h = (
+                F.normalize(F.silu(a2.float()) * a1.float(), p=2.0, dim=-1, eps=1e-6)
+                * g_sorted.unsqueeze(-1)
+            ).to(matmul_dtype)
+            dx0 = torch.einsum("kdr,kr->d", v_sel, h).to(acc_dtype).unsqueeze(0)
+            if not ablate and e_sel is not None:
+                dr0 = torch.einsum("kdr,kr->d", e_sel, h).to(acc_dtype).unsqueeze(0)
+            else:
+                dr0 = torch.zeros((1, self.d_routing), device=x.device, dtype=acc_dtype)
+            return dx0.to(x.dtype), dr0.to(x.dtype)
 
         flat_ids = ids.reshape(-1)
         uniq_ids, inv = flat_ids.unique(sorted=True, return_inverse=True)
         u_sel, g_sel, v_sel, e_sel = self._selected_weights(uniq_ids, matmul_dtype, need_e=not ablate)
 
-        x_mm = x if x.dtype == matmul_dtype else x.to(matmul_dtype)
         tok_ids = torch.arange(n, device=x.device, dtype=torch.long).repeat_interleave(k)
         x_assign = x_mm.index_select(0, tok_ids).unsqueeze(-1)
 

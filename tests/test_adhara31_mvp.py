@@ -281,3 +281,60 @@ def test_run_adhara31_mvp_end_to_end_synthetic_smoke(tmp_path: Path):
     assert (out_dir / "mvp_report.md").is_file()
     manifest = json.loads((out_dir / "sha256_manifest.json").read_text(encoding="utf-8"))
     assert "mvp_report.json" in manifest and "wsv_heads/wsv_heads.pt" in manifest
+
+
+def test_multiview_visual_prototypes_and_world_state_bus(tmp_path: Path):
+    from adhara_core import WorldStateBus
+
+    brain = _make_tiny_brain()
+    assert brain.srg.episodic_memory is not None
+
+    # Simulate an object with 2 distinct viewpoint embeddings (front vs side) in an anisotropic cone
+    common = torch.ones(64) * 4.0
+    front_a = common + torch.eye(64)[0] * 1.5
+    side_a = common + torch.eye(64)[1] * 1.5
+    obj_b = common + torch.eye(64)[2] * 1.5
+    obj_c = common + torch.eye(64)[3] * 1.5
+    unseen_d = common + torch.eye(64)[4] * 1.5
+
+    r = brain.register_object_views("custom_mug", [front_a], "starlife ceramic mug")
+    assert r["num_views"] == 1
+    assert brain.add_object_view("custom_mug", side_a) == 2
+    brain.register_unknown_object("obj_b", obj_b, "steel wrench")
+    brain.register_unknown_object("obj_c", obj_c, "glass beaker")
+
+    # Query from side angle (far from front_a, close to side_a) matches cleanly via multi-view max cosine
+    m_side = brain.identify_object(side_a + 0.05 * torch.eye(64)[5], min_cosine=0.5, min_margin=0.1, centered=True)
+    assert m_side["matched"] is True and m_side["entity_id"] == "custom_mug"
+    m_unseen = brain.identify_object(unseen_d, min_cosine=0.5, min_margin=0.1, centered=True)
+    assert m_unseen["matched"] is False and m_unseen["abstained"] is True
+
+    # Multi-view metadata round-trips cleanly through save/load checkpoint
+    ckpt = brain.srg.save_checkpoint(tmp_path / "mv_ckpt", brain.tokenizer)
+    reloaded, _ = AdharaSRG.load_checkpoint(ckpt, device="cpu")
+    assert reloaded.episodic_memory is not None
+    sid = reloaded.episodic_memory.entity_slot_map["custom_mug"]
+    assert reloaded.episodic_memory.visual_prototypes[sid].shape == (2, 64)
+
+    # Decoupled WorldStateBus feeds System-1 duplex safely and triggers <1 ms emergency safety latch
+    bus = WorldStateBus(state_dim=32)
+    safe_pkt = WorldStatePacket(frame_ts_ms=100, visual_frontend="test", horizon_margin_mm=10.0)
+    assert bus.publish(safe_pkt) == 1
+    assert bus.is_safe_hold is False
+    t_ok = brain.step_duplex_from_bus(bus, user_text="hi", steps_override=1)
+    assert t_ok.safe_hold is False and t_ok.duplex.steps_executed >= 1
+
+    danger_pkt = WorldStatePacket(
+        frame_ts_ms=150,
+        visual_frontend="test",
+        horizon_margin_mm=0.5,
+        collapse_risk=0.9,
+        abstention_triggered=True,
+        abstention_reason="margin_le_1.0mm",
+    )
+    assert bus.publish(danger_pkt) == 2
+    assert bus.is_safe_hold is True
+    t_stop = brain.step_duplex_from_bus(bus, user_text="keep going")
+    assert t_stop.safe_hold is True and t_stop.duplex.action == DuplexAction.YIELD
+    assert t_stop.duplex.steps_executed == 0 and t_stop.duplex.abort_tts is True
+

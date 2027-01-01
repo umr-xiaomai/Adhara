@@ -142,8 +142,11 @@ class SRGEpisodicMemoryBank(nn.Module):
         for sid, vec in (meta.get("visual_prototypes") or {}).items():
             sid_i = int(sid)
             if 0 <= sid_i < self.n_slots and isinstance(vec, torch.Tensor) and vec.numel() > 0:
-                flat = vec.detach().cpu().float().reshape(-1)
-                self.visual_prototypes[sid_i] = F.normalize(flat, dim=-1, eps=1e-6)
+                t = vec.detach().cpu().float()
+                if t.ndim == 2:
+                    self.visual_prototypes[sid_i] = F.normalize(t, dim=-1, eps=1e-6)
+                else:
+                    self.visual_prototypes[sid_i] = F.normalize(t.reshape(-1), dim=-1, eps=1e-6)
 
     def _prune_slot_bindings(self, sid: int, *, keep_entity_id: str | None = None) -> None:
         for eid, mapped in list(self.entity_slot_map.items()):
@@ -152,16 +155,44 @@ class SRGEpisodicMemoryBank(nn.Module):
         if keep_entity_id is None:
             self.visual_prototypes.pop(sid, None)
 
+    @staticmethod
+    def _proto_views_2d(proto: torch.Tensor) -> torch.Tensor:
+        return proto.unsqueeze(0) if proto.ndim == 1 else proto
+
     @torch.no_grad()
-    def register_visual_prototype(self, slot_id: int, feature: torch.Tensor) -> None:
-        """Attach a unit-normalized shallow visual prototype vector to a memory slot."""
+    def register_visual_prototype(
+        self,
+        slot_id: int,
+        feature: torch.Tensor,
+        *,
+        append: bool = False,
+        max_views: int = 8,
+    ) -> int:
+        """Attach one or more unit-normalized visual prototype views to a memory slot.
+
+        Returns the total number of views stored on ``slot_id``. Supports both single-view
+        (1D ``[D]``) and multi-view (2D ``[V, D]``) storage while remaining 100% backward-compatible.
+        """
         sid = int(slot_id)
         if not (0 <= sid < self.n_slots):
             raise ValueError(f"slot_id {sid} out of range [0, {self.n_slots})")
-        flat = feature.detach().cpu().float().reshape(-1)
-        if flat.numel() == 0:
+        raw = feature.detach().cpu().float()
+        if raw.numel() == 0:
             raise ValueError("visual prototype feature must be non-empty")
-        self.visual_prototypes[sid] = F.normalize(flat, dim=-1, eps=1e-6)
+        new_views = raw if raw.ndim == 2 else raw.reshape(1, -1)
+        new_views = F.normalize(new_views, dim=-1, eps=1e-6)
+        cap = max(1, int(max_views))
+
+        if append and sid in self.visual_prototypes:
+            old_views = self._proto_views_2d(self.visual_prototypes[sid])
+            if old_views.shape[-1] == new_views.shape[-1]:
+                combined = torch.cat([old_views, new_views], dim=0)[-cap:]
+                self.visual_prototypes[sid] = combined[0] if combined.shape[0] == 1 else combined
+                return int(combined.shape[0])
+
+        trimmed = new_views[-cap:]
+        self.visual_prototypes[sid] = trimmed[0] if trimmed.shape[0] == 1 else trimmed
+        return int(trimmed.shape[0])
 
     @torch.no_grad()
     def commit_entity_state(
@@ -265,11 +296,11 @@ class SRGEpisodicMemoryBank(nn.Module):
             }
         q = F.normalize(feature.detach().cpu().float().reshape(-1), dim=-1, eps=1e-6)
         rev_entity = {sid: eid for eid, sid in self.entity_slot_map.items()}
-        valid_items = [
-            (sid, proto)
-            for sid, proto in self.visual_prototypes.items()
-            if proto.numel() == q.numel() and sid in self.slot_spans
-        ]
+        valid_items: list[tuple[int, torch.Tensor]] = []
+        for sid, proto in self.visual_prototypes.items():
+            views = self._proto_views_2d(proto)
+            if views.shape[-1] == q.numel() and sid in self.slot_spans:
+                valid_items.append((sid, views))
         if not valid_items:
             return {
                 "matched": False,
@@ -287,19 +318,27 @@ class SRGEpisodicMemoryBank(nn.Module):
         use_centered = False
         scored: list[tuple[float, int]] = []
         if centered and len(valid_items) >= 3:
-            bank = torch.stack([p for _, p in valid_items], dim=0)
-            centroid = bank.mean(dim=0, keepdim=True)
-            bank_c = bank - centroid
-            if float(bank_c.norm(dim=-1).min().item()) > 1e-5:
-                bank_n = F.normalize(bank_c, dim=-1, eps=1e-6)
-                q_c = q.unsqueeze(0) - centroid
-                if float(q_c.norm(dim=-1).item()) > 1e-5:
-                    q_n = F.normalize(q_c, dim=-1, eps=1e-6)[0]
-                    sims = torch.matmul(bank_n, q_n)
-                    scored = [(float(sims[idx].item()), sid) for idx, (sid, _) in enumerate(valid_items)]
+            # Compute one mean vector per registered object so multi-view objects do not bias the bank centroid.
+            slot_means = torch.stack([F.normalize(views.mean(dim=0), dim=-1, eps=1e-6) for _, views in valid_items], dim=0)
+            centroid = slot_means.mean(dim=0, keepdim=True)
+            q_c = q.unsqueeze(0) - centroid
+            if float(q_c.norm(dim=-1).item()) > 1e-5:
+                q_n = F.normalize(q_c, dim=-1, eps=1e-6)[0]
+                tmp_scored: list[tuple[float, int]] = []
+                valid_center = True
+                for sid, views in valid_items:
+                    v_c = views - centroid
+                    if float(v_c.norm(dim=-1).min().item()) <= 1e-5:
+                        valid_center = False
+                        break
+                    v_n = F.normalize(v_c, dim=-1, eps=1e-6)
+                    best_view_cos = float(torch.matmul(v_n, q_n).max().item())
+                    tmp_scored.append((best_view_cos, sid))
+                if valid_center:
+                    scored = tmp_scored
                     use_centered = True
         if not scored:
-            scored = [(float(torch.dot(q, proto).item()), sid) for sid, proto in valid_items]
+            scored = [(float(torch.matmul(views, q).max().item()), sid) for sid, views in valid_items]
 
         scored.sort(key=lambda item: item[0], reverse=True)
         top_list = scored[: max(1, int(top_k))]
