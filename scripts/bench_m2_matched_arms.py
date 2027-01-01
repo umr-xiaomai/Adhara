@@ -169,6 +169,7 @@ def _make_srg_config(spec: dict[str, Any], arm: str, vocab_size: int) -> SRGConf
         mtp_loss_weight=0.3 if mtp_steps > 0 else 0.0,
         rope_partial_factor=0.5,
         attn_v_norm=True,
+        fast_dispatch=True,
         sparse_seq_dispatch=True,
         n_attn_ops=n_attn,
         n_delta_ops=n_delta,
@@ -355,29 +356,37 @@ def _profile_arm_gflops(
     *,
     device: torch.device,
 ) -> tuple[float, float]:
-    """Measure exact eval-forward and train-step GFLOPs on a single sequence via FlopCounterMode."""
-    x0 = sample_batch[0][:1].to(device=device, dtype=torch.long)
-    y0 = sample_batch[1][:1].to(device=device, dtype=torch.long)
-    was_training = model.training
-    model.zero_grad(set_to_none=True)
-    model.eval()
+    """Measure exact eval-forward and train-step GFLOPs on CPU unfused PyTorch via FlopCounterMode.
+
+    Running on CPU with unfused PyTorch prevents custom Triton/FLA kernels from hiding matmul
+    FLOPs from ``FlopCounterMode`` and avoids slow FP32 kernel recompilation on CUDA.
+    """
+    del device
+    import copy
+
+    cpu_model = copy.deepcopy(model).to(device="cpu", dtype=torch.float32)
+    if isinstance(cpu_model, AdharaSRG):
+        cpu_model.gradient_checkpointing = False
+    x0 = sample_batch[0][:1].to(device="cpu", dtype=torch.long)
+    y0 = sample_batch[1][:1].to(device="cpu", dtype=torch.long)
+    cpu_model.zero_grad(set_to_none=True)
+    cpu_model.eval()
     with torch.no_grad(), FlopCounterMode(display=False) as fc_eval:
-        if isinstance(model, AdharaSRG):
-            _ = model(x0, update_stats=False, return_logits=True)
+        if isinstance(cpu_model, AdharaSRG):
+            _ = cpu_model(x0, update_stats=False, return_logits=True)
         else:
-            _ = model(x0)
+            _ = cpu_model(x0)
     eval_gflops = float(fc_eval.get_total_flops()) / 1e9
 
-    model.train()
+    cpu_model.train()
     with FlopCounterMode(display=False) as fc_train:
-        if isinstance(model, AdharaSRG):
-            out = model(x0, targets=y0, update_stats=False, return_logits=False)
+        if isinstance(cpu_model, AdharaSRG):
+            out = cpu_model(x0, targets=y0, update_stats=False, return_logits=False)
         else:
-            out = model(x0, targets=y0)
+            out = cpu_model(x0, targets=y0)
         out["loss"].backward()
     train_gflops = float(fc_train.get_total_flops()) / 1e9
-    model.zero_grad(set_to_none=True)
-    model.train(was_training)
+    del cpu_model
     return round(eval_gflops, 4), round(train_gflops, 4)
 
 
