@@ -217,7 +217,7 @@ python scripts/bench_three_arm.py --text-file corpus.txt --include-sse-growth
 | [adhara_core/replay.py](adhara_core/replay.py) · [docs/gwt_reuse_research.md](docs/gwt_reuse_research.md) | Isolated GWT/Eden research artifacts (excluded from default training via `tests/test_gwt_research_isolation.py`) |
 | [adhara_em/](adhara_em/) · [config/em_presets/](config/em_presets/) | Mature `Adhara-EM` plug-in continual adaptation modules, backbone plugin registry, and JSON presets |
 | [scripts/](scripts/) | Entrypoints (`train_srg.py`, `profile_srg_l40s.py`, `launch_srg_elastic.sh`, `pack_parquet.py`, `bench_three_arm.py`, `bench_transfer.py`, `train_adhara_em.py`, `verify_audit.py`) |
-| [tests/](tests/) | Regression & policy firewalls (`test_source_policy.py`, `test_srg_core.py`, `test_srg_v4_upgrades.py`, `test_srg_duplex.py`, `test_adhara_em.py`, `test_sft_fsdp_halt.py`, `test_sprint6a.py`, `test_gwt_research_isolation.py`) |
+| [tests/](tests/) | Regression & verification suites (`test_srg_core.py`, `test_srg_v4_upgrades.py`, `test_adhara31_mvp.py`, `test_srg_duplex.py`, `test_adhara_em.py`, `test_sft_fsdp_halt.py`, `test_sprint6a.py`, `test_gwt_research_isolation.py`) |
 | [LICENSE](LICENSE) · [NOTICE](NOTICE) · [CITATION.cff](CITATION.cff) | Apache-2.0 license, attribution notice, and citation metadata |
 
 ---

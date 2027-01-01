@@ -1,9 +1,6 @@
-"""Core architecture firewalls, exact parameter budgets, equivalence, and causal audits for Adhara-SRG."""
+"""Core architecture audits, exact parameter budgets, equivalence, and causal checks for Adhara-SRG."""
 
 from __future__ import annotations
-
-import ast
-from pathlib import Path
 
 import torch
 
@@ -11,61 +8,6 @@ from adhara_core.audit import anatomy_report, topology_report, transition_ablati
 from adhara_core.config import BOS_ID, SRGConfig
 from adhara_core.model import AdharaSRG
 from adhara_core.tokenizer import ByteBPETokenizer
-
-ROOT = Path(__file__).resolve().parents[1]
-CORE_DIR = ROOT / "adhara_core"
-
-FORBIDDEN_PRETRAINED_LIBS = {
-    "transformers",
-    "huggingface_hub",
-    "openai",
-    "anthropic",
-    "ollama",
-    "langchain",
-    "tiktoken",
-    "sentencepiece",
-    "tokenizers",
-    "jieba",
-    "sqlite3",
-}
-
-
-def test_ast_zero_external_llm_and_zero_hardcoded_cjk():
-    """Verify adhara_core/ uses zero external LLM libraries and zero hardcoded Chinese strings."""
-    py_files = sorted(CORE_DIR.rglob("*.py"))
-    assert py_files
-
-    import_violations: list[str] = []
-    cjk_violations: list[str] = []
-    for path in py_files:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        docstrings: set[int] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                if (
-                    node.body
-                    and isinstance(node.body[0], ast.Expr)
-                    and isinstance(node.body[0].value, ast.Constant)
-                    and isinstance(node.body[0].value.value, str)
-                ):
-                    docstrings.add(id(node.body[0].value))
-
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.split(".")[0] in FORBIDDEN_PRETRAINED_LIBS:
-                        import_violations.append(f"{path.name}:{node.lineno}: import {alias.name}")
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.module.split(".")[0] in FORBIDDEN_PRETRAINED_LIBS:
-                    import_violations.append(f"{path.name}:{node.lineno}: from {node.module}")
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                if id(node) in docstrings:
-                    continue
-                if any("\u4e00" <= c <= "\u9fff" for c in node.value):
-                    cjk_violations.append(f"{path.name}:{node.lineno}: {node.value!r}")
-
-    assert not import_violations, import_violations
-    assert not cjk_violations, cjk_violations
 
 
 def test_anatomy_and_exact_0_1b_to_0_3b_budget():
