@@ -468,28 +468,38 @@ class VJEPA2VisualFrontend:
         dtype: torch.dtype = torch.bfloat16,
         mode: str = "roi_pool",
         crop_padding: float = 0.08,
+        crop_batch_size: int = 16,
     ) -> None:
-        if mode not in ("roi_pool", "crop"):
+        if mode not in ("roi_pool", "crop", "hybrid"):
             raise ValueError(f"unsupported V-JEPA 2 extraction mode: {mode!r}")
         self.model_id = str(model_id)
         self.device = torch.device(device)
         self.dtype = dtype
         self.mode = mode
         self.crop_padding = float(crop_padding)
+        self.crop_batch_size = max(1, int(crop_batch_size))
 
         from transformers import AutoModel
 
-        self.model = AutoModel.from_pretrained(
-            self.model_id,
-            torch_dtype=self.dtype,
-            attn_implementation="sdpa",
-        ).to(self.device)
+        try:
+            self.model = AutoModel.from_pretrained(
+                self.model_id,
+                dtype=self.dtype,
+                attn_implementation="sdpa",
+            ).to(self.device)
+        except TypeError:
+            self.model = AutoModel.from_pretrained(
+                self.model_id,
+                torch_dtype=self.dtype,
+                attn_implementation="sdpa",
+            ).to(self.device)
         self.model.eval()
         for p in self.model.parameters():
             p.requires_grad_(False)
 
         cfg = self.model.config
-        self._feat_dim = int(getattr(cfg, "hidden_size", 1024))
+        self._hidden_size = int(getattr(cfg, "hidden_size", 1024))
+        self._feat_dim = self._hidden_size * 2 if self.mode == "hybrid" else self._hidden_size
         self.crop_size = int(getattr(cfg, "crop_size", 256))
         self.patch_size = int(getattr(cfg, "patch_size", 16))
         self.tubelet_size = int(getattr(cfg, "tubelet_size", 2))
@@ -529,6 +539,53 @@ class VJEPA2VisualFrontend:
             tokens = out.last_hidden_state
         return tokens
 
+    def _crop_rgb(self, rgb: torch.Tensor, width: int, height: int, bbox: Sequence[float] | None) -> torch.Tensor:
+        if bbox is None:
+            return rgb
+        bw = max(1.0, float(bbox[2]) - float(bbox[0]))
+        bh = max(1.0, float(bbox[3]) - float(bbox[1]))
+        pad_x = bw * self.crop_padding
+        pad_y = bh * self.crop_padding
+        x1 = max(0, min(width - 1, int(math.floor(float(bbox[0]) - pad_x))))
+        y1 = max(0, min(height - 1, int(math.floor(float(bbox[1]) - pad_y))))
+        x2 = max(x1 + 1, min(width, int(math.ceil(float(bbox[2]) + pad_x))))
+        y2 = max(y1 + 1, min(height, int(math.ceil(float(bbox[3]) + pad_y))))
+        return rgb[:, y1:y2, x1:x2]
+
+    @torch.no_grad()
+    def encode_crops_batched(
+        self,
+        image: torch.Tensor | str | Path,
+        boxes: Sequence[Sequence[float] | None],
+        *,
+        batch_size: int | None = None,
+    ) -> torch.Tensor:
+        """Encode all non-None entity crops from one image in batched GPU forward pass(es)."""
+        rgb, (w, h) = _ensure_rgb_tensor(image)
+        out = torch.zeros((len(boxes), self._hidden_size), device=self.device, dtype=torch.float32)
+        valid_indices = [i for i, bx in enumerate(boxes) if bx is not None]
+        if not valid_indices:
+            return out
+        chunk = max(1, int(batch_size if batch_size is not None else self.crop_batch_size))
+        for start in range(0, len(valid_indices), chunk):
+            sub_idx = valid_indices[start : start + chunk]
+            clips = []
+            for idx in sub_idx:
+                crop = self._crop_rgb(rgb, w, h, boxes[idx])
+                resized = F.interpolate(
+                    crop.unsqueeze(0).to(device=self.device, dtype=torch.float32),
+                    size=(self.crop_size, self.crop_size),
+                    mode="bilinear",
+                    align_corners=False,
+                )[0]
+                clips.append(torch.stack([resized] * self.tubelet_size, dim=0))
+            pv = ((torch.stack(clips, dim=0) - self._mean) / self._std).to(dtype=self.dtype)
+            tokens = self._encode_clip_tokens(pv)
+            feats = F.normalize(tokens.float().mean(dim=1), dim=-1, eps=1e-6)
+            for pos, idx in enumerate(sub_idx):
+                out[idx] = feats[pos]
+        return out
+
     @torch.no_grad()
     def encode_pair_rois(
         self,
@@ -543,20 +600,8 @@ class VJEPA2VisualFrontend:
         w, h = image_size if image_size[0] > 0 and image_size[1] > 0 else b_sz
 
         if self.mode == "crop":
-            fb = torch.stack(
-                [
-                    self.encode_crop(b_rgb, bx) if bx is not None else torch.zeros(self._feat_dim, device=self.device)
-                    for bx in boxes_before
-                ],
-                dim=0,
-            )
-            fa = torch.stack(
-                [
-                    self.encode_crop(a_rgb, bx) if bx is not None else torch.zeros(self._feat_dim, device=self.device)
-                    for bx in boxes_after
-                ],
-                dim=0,
-            )
+            fb = self.encode_crops_batched(b_rgb, boxes_before)
+            fa = self.encode_crops_batched(a_rgb, boxes_after)
             return fb, fa
 
         # Dual-frame clip: tubelet 0 = before (repeated tubelet_size times), tubelet 1 = after
@@ -566,26 +611,24 @@ class VJEPA2VisualFrontend:
         n_spatial = self.grid_hw * self.grid_hw
         if tokens.shape[1] < 2 * n_spatial:
             raise RuntimeError(f"unexpected V-JEPA 2 token count {tokens.shape[1]} < {2 * n_spatial}")
-        grid_b = tokens[0, :n_spatial].view(self.grid_hw, self.grid_hw, self._feat_dim)
-        grid_a = tokens[0, n_spatial : 2 * n_spatial].view(self.grid_hw, self.grid_hw, self._feat_dim)
-        fb = torch.stack([_roi_pool_patch_grid(grid_b, bx, w, h) for bx in boxes_before], dim=0)
-        fa = torch.stack([_roi_pool_patch_grid(grid_a, bx, a_sz[0] if image_size[0] <= 0 else w, a_sz[1] if image_size[1] <= 0 else h) for bx in boxes_after], dim=0)
-        return fb, fa
+        grid_b = tokens[0, :n_spatial].view(self.grid_hw, self.grid_hw, self._hidden_size)
+        grid_a = tokens[0, n_spatial : 2 * n_spatial].view(self.grid_hw, self.grid_hw, self._hidden_size)
+        fb_roi = torch.stack([_roi_pool_patch_grid(grid_b, bx, w, h) for bx in boxes_before], dim=0)
+        fa_roi = torch.stack(
+            [_roi_pool_patch_grid(grid_a, bx, a_sz[0] if image_size[0] <= 0 else w, a_sz[1] if image_size[1] <= 0 else h) for bx in boxes_after],
+            dim=0,
+        )
+        if self.mode == "hybrid":
+            fb_crop = self.encode_crops_batched(b_rgb, boxes_before)
+            fa_crop = self.encode_crops_batched(a_rgb, boxes_after)
+            return torch.cat([fb_roi, fb_crop], dim=-1), torch.cat([fa_roi, fa_crop], dim=-1)
+        return fb_roi, fa_roi
 
     @torch.no_grad()
     def encode_crop(self, image: torch.Tensor | str | Path, bbox: Sequence[float] | None = None) -> torch.Tensor:
         rgb, (w, h) = _ensure_rgb_tensor(image)
-        if bbox is not None:
-            bw = max(1.0, float(bbox[2]) - float(bbox[0]))
-            bh = max(1.0, float(bbox[3]) - float(bbox[1]))
-            pad_x = bw * self.crop_padding
-            pad_y = bh * self.crop_padding
-            x1 = max(0, min(w - 1, int(math.floor(float(bbox[0]) - pad_x))))
-            y1 = max(0, min(h - 1, int(math.floor(float(bbox[1]) - pad_y))))
-            x2 = max(x1 + 1, min(w, int(math.ceil(float(bbox[2]) + pad_x))))
-            y2 = max(y1 + 1, min(h, int(math.ceil(float(bbox[3]) + pad_y))))
-            rgb = rgb[:, y1:y2, x1:x2]
-        pv = self._prep_frames([rgb] * self.tubelet_size)
+        crop = self._crop_rgb(rgb, w, h, bbox)
+        pv = self._prep_frames([crop] * self.tubelet_size)
         tokens = self._encode_clip_tokens(pv)
         return F.normalize(tokens[0].float().mean(dim=0), dim=-1, eps=1e-6)
 
@@ -940,6 +983,7 @@ class Adhara31WorldBrain:
         top_k: int = 3,
         min_cosine: float = 0.65,
         min_margin: float = 0.05,
+        centered: bool = True,
     ) -> dict[str, Any]:
         """Match an unseen/OOD visual crop vector against registered 1-shot prototypes."""
         assert self.srg.episodic_memory is not None
@@ -948,6 +992,7 @@ class Adhara31WorldBrain:
             top_k=top_k,
             min_cosine=min_cosine,
             min_margin=min_margin,
+            centered=centered,
         )
         if match["matched"] and match["token_ids"]:
             match["decoded_text"] = self.tokenizer.decode(match["token_ids"])
@@ -1092,6 +1137,7 @@ class Adhara31WorldBrain:
         commit_visible_entities: bool = True,
         ood_min_cosine: float = 0.65,
         ood_min_margin: float = 0.05,
+        safety_reflex_shortcircuit: bool = True,
         steps_override: int | None = None,
     ) -> WorldBrainTickResult:
         """Advance System 1 by one 80 ms full-duplex tick with dual-track memory & safety gating."""
@@ -1100,6 +1146,26 @@ class Adhara31WorldBrain:
         committed = 0
         overwritten = 0
         ood_matches: dict[str, dict[str, Any]] = {}
+        safe_hold = bool(packet.abstention_triggered)
+
+        # Red Line #3: System-0a 20 Hz safety reflex NEVER blocks on System-1 neural forward.
+        if safe_hold and safety_reflex_shortcircuit:
+            sys0_done = time.perf_counter()
+            duplex_res = self.duplex_session.force_safety_yield(
+                reason=packet.abstention_reason or "horizon_1mm_abstention",
+            )
+            self.step_counter += 1
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            return WorldBrainTickResult(
+                packet=packet,
+                duplex=duplex_res,
+                committed_entities=0,
+                overwritten_entities=0,
+                safe_hold=True,
+                ood_matches={},
+                system0_ms=round((sys0_done - t0) * 1000.0, 3),
+                total_ms=round(total_ms, 3),
+            )
 
         # Track A/B: deterministic physical entity state persistence + OOD prototype lookup
         for ent in packet.entities:
@@ -1135,7 +1201,6 @@ class Adhara31WorldBrain:
 
         # Track C: explicit world-state frame S_t -> WorldStateFrameBridge -> 80 ms DuplexSession
         state_vec = packet.to_state_vector(self.world_state_dim)
-        safe_hold = bool(packet.abstention_triggered)
         user_tokens = self.tokenizer.encode(user_text, allow_special=False) if user_text else []
         user_tok_id = user_tokens[0] if user_tokens else 0
         action_override = DuplexAction.YIELD if safe_hold else None

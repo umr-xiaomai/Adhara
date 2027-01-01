@@ -241,8 +241,15 @@ class SRGEpisodicMemoryBank(nn.Module):
         top_k: int = 3,
         min_cosine: float = 0.65,
         min_margin: float = 0.05,
+        centered: bool = True,
     ) -> dict[str, Any]:
-        """Match a shallow visual crop vector against registered prototypes with margin abstention."""
+        """Match a shallow visual crop vector against registered prototypes with margin abstention.
+
+        When ``centered=True`` and at least three prototypes are registered, subtracts the
+        registered-bank centroid (strictly leak-free, computed only over stored prototypes)
+        before L2 normalization to remove frozen ViT/V-JEPA 2 feature-cone anisotropy without
+        collapsing 2-prototype banks onto a degenerate 1D antipodal axis.
+        """
         if not self.visual_prototypes:
             return {
                 "matched": False,
@@ -252,17 +259,18 @@ class SRGEpisodicMemoryBank(nn.Module):
                 "entity_id": None,
                 "cosine": 0.0,
                 "margin": 0.0,
+                "centered": False,
                 "token_ids": [],
                 "candidates": [],
             }
         q = F.normalize(feature.detach().cpu().float().reshape(-1), dim=-1, eps=1e-6)
         rev_entity = {sid: eid for eid, sid in self.entity_slot_map.items()}
-        scored: list[tuple[float, int]] = []
-        for sid, proto in self.visual_prototypes.items():
-            if proto.numel() != q.numel() or sid not in self.slot_spans:
-                continue
-            scored.append((float(torch.dot(q, proto).item()), sid))
-        if not scored:
+        valid_items = [
+            (sid, proto)
+            for sid, proto in self.visual_prototypes.items()
+            if proto.numel() == q.numel() and sid in self.slot_spans
+        ]
+        if not valid_items:
             return {
                 "matched": False,
                 "abstained": True,
@@ -271,9 +279,28 @@ class SRGEpisodicMemoryBank(nn.Module):
                 "entity_id": None,
                 "cosine": 0.0,
                 "margin": 0.0,
+                "centered": False,
                 "token_ids": [],
                 "candidates": [],
             }
+
+        use_centered = False
+        scored: list[tuple[float, int]] = []
+        if centered and len(valid_items) >= 3:
+            bank = torch.stack([p for _, p in valid_items], dim=0)
+            centroid = bank.mean(dim=0, keepdim=True)
+            bank_c = bank - centroid
+            if float(bank_c.norm(dim=-1).min().item()) > 1e-5:
+                bank_n = F.normalize(bank_c, dim=-1, eps=1e-6)
+                q_c = q.unsqueeze(0) - centroid
+                if float(q_c.norm(dim=-1).item()) > 1e-5:
+                    q_n = F.normalize(q_c, dim=-1, eps=1e-6)[0]
+                    sims = torch.matmul(bank_n, q_n)
+                    scored = [(float(sims[idx].item()), sid) for idx, (sid, _) in enumerate(valid_items)]
+                    use_centered = True
+        if not scored:
+            scored = [(float(torch.dot(q, proto).item()), sid) for sid, proto in valid_items]
+
         scored.sort(key=lambda item: item[0], reverse=True)
         top_list = scored[: max(1, int(top_k))]
         best_cos, best_sid = top_list[0]
@@ -297,6 +324,7 @@ class SRGEpisodicMemoryBank(nn.Module):
             "entity_id": None if abstained else rev_entity.get(best_sid),
             "cosine": float(best_cos),
             "margin": float(margin),
+            "centered": use_centered,
             "token_ids": [] if abstained else list(self.slot_spans.get(best_sid, ())),
             "candidates": candidates,
         }

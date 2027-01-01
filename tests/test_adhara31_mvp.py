@@ -148,6 +148,101 @@ def test_adhara31_occlusion_persistence_oneshot_ood_and_1mm_yield():
     assert tick.safe_hold is True
     assert tick.duplex.action == DuplexAction.YIELD
     assert tick.duplex.abort_tts is True
+    assert tick.duplex.steps_executed == 0  # Hardware safety reflex bypasses System-1 forward
+    assert tick.duplex.tick_ms < 5.0
+
+
+def test_centered_visual_prototypes_recover_anisotropic_cone_and_safety_reflex_bypasses_srg():
+    brain = _make_tiny_brain()
+    assert brain.srg.episodic_memory is not None
+
+    # Simulate strongly anisotropic frozen ViT/V-JEPA 2 cone: all vectors share a large common mean direction
+    torch.manual_seed(7)
+    common = torch.ones(64) * 5.0
+    deltas = torch.eye(64)[:10] * 1.2
+    refs = [common + deltas[i] for i in range(6)]
+    qrys = [common + deltas[i] + 0.08 * torch.randn(64) for i in range(6)]
+    unseen = [common + deltas[6 + j] for j in range(3)]
+
+    for i, rv in enumerate(refs):
+        brain.register_unknown_object(f"part_{i}", rv, f"titanium_part_{i}")
+
+    # Centered prototype space cleanly separates all 6 registered parts and rejects all 3 unseen distractors
+    for i, qv in enumerate(qrys):
+        m = brain.identify_object(qv, min_cosine=0.50, min_margin=0.15, centered=True)
+        assert m["centered"] is True
+        assert m["matched"] is True and m["entity_id"] == f"part_{i}"
+
+    for uv in unseen:
+        m = brain.identify_object(uv, min_cosine=0.50, min_margin=0.15, centered=True)
+        assert m["centered"] is True
+        assert m["matched"] is False and m["abstained"] is True
+
+    # Verify Horizon 1 mm safety reflex never invokes srg.forward_duplex
+    called = {"count": 0}
+    orig_fd = brain.srg.forward_duplex
+
+    def _spy(*args, **kwargs):
+        called["count"] += 1
+        return orig_fd(*args, **kwargs)
+
+    brain.srg.forward_duplex = _spy  # type: ignore[method-assign]
+    pkt_danger = WorldStatePacket(
+        frame_ts_ms=7000,
+        visual_frontend="test",
+        horizon_margin_mm=0.4,
+        collapse_risk=0.95,
+        abstention_triggered=True,
+        abstention_reason="clearance_below_1mm",
+    )
+    tick = brain.step_world_tick(pkt_danger, commit_visible_entities=False)
+    assert called["count"] == 0
+    assert tick.safe_hold is True and tick.duplex.action == DuplexAction.YIELD and tick.duplex.abort_tts is True
+
+
+def test_vjepa2_batched_crop_and_hybrid_mode_contract():
+    from adhara_core.world_brain import VJEPA2VisualFrontend
+
+    fe = object.__new__(VJEPA2VisualFrontend)
+    fe.model_id = "mock-vjepa2"
+    fe.device = torch.device("cpu")
+    fe.dtype = torch.float32
+    fe.mode = "hybrid"
+    fe.crop_padding = 0.08
+    fe.crop_batch_size = 2
+    fe._hidden_size = 16
+    fe._feat_dim = 32
+    fe.crop_size = 32
+    fe.patch_size = 16
+    fe.tubelet_size = 2
+    fe.grid_hw = 2
+    fe._mean = torch.zeros((1, 1, 3, 1, 1), dtype=torch.float32)
+    fe._std = torch.ones((1, 1, 3, 1, 1), dtype=torch.float32)
+
+    def _mock_encode(pv: torch.Tensor) -> torch.Tensor:
+        # pv: (B, T, 3, H, W) -> deterministic spatial tokens (B, (T//2)*4, 16)
+        bsz, n_t = pv.shape[0], pv.shape[1]
+        n_tok = (n_t // 2) * (fe.grid_hw * fe.grid_hw)
+        base = pv.mean(dim=(1, 3, 4))  # (B, 3)
+        out = torch.zeros((bsz, n_tok, fe._hidden_size), dtype=torch.float32)
+        for b in range(bsz):
+            for t in range(n_tok):
+                out[b, t, :3] = base[b] + 0.05 * (t + 1)
+                out[b, t, 3] = 1.0
+        return out
+
+    fe._encode_clip_tokens = _mock_encode  # type: ignore[method-assign]
+    assert fe.feat_dim == 32
+
+    img_b = torch.rand((3, 64, 64))
+    img_a = torch.rand((3, 64, 64))
+    boxes = [[4.0, 4.0, 28.0, 28.0], None, [30.0, 20.0, 60.0, 58.0]]
+    fb, fa = fe.encode_pair_rois(img_b, img_a, boxes, boxes, (64, 64))
+    assert fb.shape == (3, 32) and fa.shape == (3, 32)
+    assert torch.equal(fb[1], torch.zeros(32))
+    # Batched crop matches single-crop output exactly
+    single_0 = fe.encode_crop(img_b, boxes[0])
+    assert torch.allclose(fb[0, 16:], single_0, atol=1e-5)
 
 
 def test_run_adhara31_mvp_end_to_end_synthetic_smoke(tmp_path: Path):

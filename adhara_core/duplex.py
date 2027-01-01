@@ -486,6 +486,35 @@ class DuplexSession:
         self._pending_out_tokens.clear()
         self._decoded_prefix = ""
 
+    def force_safety_yield(self, *, reason: str = "horizon_safety_hold") -> DuplexTickResult:
+        """Execute an immediate <1 ms System-0a safety YIELD without waiting on System-1 forward."""
+        t0 = time.perf_counter()
+        self.speaking = False
+        self.assistant_prev_id = DUPLEX_SILENCE_ID
+        self.assistant_prev_audio = None
+        self._reset_decoder_buffer()
+        self.tts_sink.on_abort(reason)
+        self.tick_index += 1
+        tick_ms = (time.perf_counter() - t0) * 1000.0
+        probs = {
+            name: (1.0 if idx == int(DuplexAction.YIELD) else 0.0)
+            for idx, name in enumerate(ACTION_NAMES)
+        }
+        return DuplexTickResult(
+            tick_index=self.tick_index - 1,
+            action=DuplexAction.YIELD,
+            action_name=ACTION_NAMES[int(DuplexAction.YIELD)],
+            action_probs=probs,
+            emitted_token_id=DUPLEX_SILENCE_ID,
+            emitted_text="",
+            tts_flushed=[],
+            abort_tts=True,
+            steps_executed=0,
+            tick_ms=round(tick_ms, 3),
+            wrote_slots=0,
+            max_beta=0.0,
+        )
+
     @torch.no_grad()
     def step(
         self,

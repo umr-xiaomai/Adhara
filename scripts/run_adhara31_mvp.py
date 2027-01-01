@@ -767,23 +767,27 @@ def run_mvp4_t10_oneshot_visual_prototypes(
         reg_latencies.append(float(r["latency_ms"]))
         reg_vecs.append(F.normalize(f_ref.detach().cpu().float(), dim=-1))
 
-    # Compute leak-free threshold strictly from inter-prototype similarities among REGISTERED parts only
+    # Compute leak-free threshold strictly from centered inter-prototype similarities among REGISTERED parts only
+    reg_bank = torch.stack(reg_vecs, dim=0)
+    centroid = reg_bank.mean(dim=0, keepdim=True)
+    reg_centered = F.normalize(reg_bank - centroid, dim=-1, eps=1e-6)
     reg_offdiag = [
-        float(torch.dot(reg_vecs[i], reg_vecs[j]).item())
+        float(torch.dot(reg_centered[i], reg_centered[j]).item())
         for i in range(len(reg_vecs))
         for j in range(len(reg_vecs))
         if i != j
     ]
-    max_reg_offdiag = max(reg_offdiag) if reg_offdiag else 0.5
-    cal_min_cos = max(0.55, min(0.995, max_reg_offdiag + 0.35 * (1.0 - max_reg_offdiag)))
-    cal_min_margin = 0.02
+    mean_off = sum(reg_offdiag) / max(1, len(reg_offdiag))
+    std_off = math.sqrt(sum((x - mean_off) ** 2 for x in reg_offdiag) / max(1, len(reg_offdiag)))
+    cal_min_cos = max(0.35, min(0.95, mean_off + 1.5 * std_off))
+    cal_min_margin = 0.08
 
-    # Diagnostic same-object vs cross-object cosine stats on queries (reported only, never used for threshold)
+    # Diagnostic same-object vs cross-object centered cosine stats on queries (reported only, never used for threshold)
     same_cos: list[float] = []
     cross_cos: list[float] = []
     for idx, (oid, is_reg, fq) in enumerate(query_crops):
-        qn = F.normalize(fq.detach().cpu().float(), dim=-1)
-        sims = [float(torch.dot(qn, rv).item()) for rv in reg_vecs]
+        qn = F.normalize(F.normalize(fq.detach().cpu().float().unsqueeze(0), dim=-1, eps=1e-6) - centroid, dim=-1, eps=1e-6)[0]
+        sims = [float(torch.dot(qn, reg_centered[j]).item()) for j in range(len(reg_vecs))]
         if is_reg:
             same_cos.append(sims[idx])
             cross_cos.extend(s for j, s in enumerate(sims) if j != idx)
@@ -796,7 +800,7 @@ def run_mvp4_t10_oneshot_visual_prototypes(
     reg_correct = 0
     unseen_abstained = 0
     for oid, is_reg, fq in query_crops:
-        m = brain.identify_object(fq, min_cosine=cal_min_cos, min_margin=cal_min_margin)
+        m = brain.identify_object(fq, min_cosine=cal_min_cos, min_margin=cal_min_margin, centered=True)
         if is_reg:
             if m["matched"] and m["entity_id"] == oid:
                 reg_correct += 1
@@ -807,6 +811,7 @@ def run_mvp4_t10_oneshot_visual_prototypes(
     return {
         "registered_parts": n_register,
         "unseen_distractors": n_unseen,
+        "centered_prototype_space": True,
         "pre_registration_abstention": f"{pre_abstain}/{n_total}",
         "registration_latency_ms_mean": round(sum(reg_latencies) / max(1, len(reg_latencies)), 3),
         "calibrated_min_cosine": round(cal_min_cos, 4),
@@ -970,7 +975,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Run Adhara3.1 (WSV + JEPA + SRG) end-to-end MVP benchmark suite")
     p.add_argument("--frontend", choices=("synthetic", "vjepa2"), default="synthetic")
     p.add_argument("--vjepa-model", default="facebook/vjepa2-vitl-fpc64-256")
-    p.add_argument("--vjepa-mode", choices=("roi_pool", "crop"), default="roi_pool")
+    p.add_argument("--vjepa-mode", choices=("roi_pool", "crop", "hybrid"), default="roi_pool")
     p.add_argument("--srg-checkpoint", type=Path, default=None, help="Optional pretrained Adhara-SRG checkpoint dir")
     p.add_argument("--srg-preset", default="tiny", help="Preset if --srg-checkpoint is not given")
     p.add_argument("--wsv-manifest", type=Path, default=None, help="Optional WorldForge/WSV manifest.jsonl")
