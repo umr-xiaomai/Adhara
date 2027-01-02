@@ -578,6 +578,7 @@ class TTSStreamSink:
                     cancelled_inflight.append(item)
             for sid in all_sids:
                 epochs[sid] = int(epochs.get(sid, 0)) + 1
+            self._cancel_all_epoch = int(getattr(self, "_cancel_all_epoch", 0)) + 1
             self._get_item_validators().clear()
         if cancelled_inflight:
             self._notify_cancelled_in_flight(cancelled_inflight, reason)
@@ -593,8 +594,18 @@ class TTSStreamSink:
         is_valid: Callable[..., bool] | None = None,
         source_validator: Callable[[], bool] | None = None,
     ) -> VersionedTTSOutput | None:
+        dom = int(safety_domain)
+        # P0-R10-01: Never auto-upgrade a domain-scoped output with missing safety_version to current min_v!
+        if dom > 0 and safety_version is None:
+            return None
+        eff_src_val = (
+            source_validator
+            if source_validator is not None
+            else getattr(_SINK_EMIT_TLS, "source_validator", None)
+        )
+        # Phase 1 (short _sink_lock, zero caller callbacks): validate internal invariants & mint item handle.
         with self._get_sink_lock():
-            dom = int(safety_domain)
+            start_cancel_all_ep = int(getattr(self, "_cancel_all_epoch", 0))
             min_v = self._effective_min_version_locked(dom)
             ver = min_v if safety_version is None else int(safety_version)
             sid = int(session_id)
@@ -609,11 +620,6 @@ class TTSStreamSink:
             if len(q) >= cap:
                 # Reject cleanly when queue is full rather than silently dropping the oldest live item.
                 return None
-            eff_src_val = (
-                source_validator
-                if source_validator is not None
-                else getattr(_SINK_EMIT_TLS, "source_validator", None)
-            )
             if eff_src_val is not None:
                 try:
                     if not bool(eff_src_val()):
@@ -629,11 +635,31 @@ class TTSStreamSink:
                 safety_domain=dom,
                 sink_id=self._get_sink_id(),
             )
-            if not self._eval_valid_guard(is_valid, item):
+        # Phase 2 (OUTSIDE _sink_lock; P1-R10-06): evaluate caller-provided guard with zero lock-order inversion!
+        if is_valid is not None and not self._eval_valid_guard(is_valid, item):
+            return None
+        # Phase 3 (short _sink_lock): atomically re-verify ALL internal invariants before publishing to queue.
+        with self._get_sink_lock():
+            if int(getattr(self, "_cancel_all_epoch", 0)) != start_cancel_all_ep:
+                return None
+            min_v2 = self._effective_min_version_locked(dom)
+            if int(item.safety_version) < min_v2:
+                return None
+            cur_ep2 = int(self._get_session_epochs().get(int(item.session_id), 0))
+            if int(item.session_output_epoch) < cur_ep2:
+                return None
+            q2 = self._get_software_queue()
+            cap2 = max(1, int(getattr(self, "_software_queue_maxlen", 256)))
+            if len(q2) >= cap2:
                 return None
             if eff_src_val is not None:
+                try:
+                    if not bool(eff_src_val()):
+                        return None
+                except Exception:
+                    return None
                 self._get_item_validators()[item.item_id] = eff_src_val
-            q.append(item)
+            q2.append(item)
             return item
 
     def enqueue_versioned_output(
@@ -645,6 +671,7 @@ class TTSStreamSink:
         session_output_epoch: int | None = None,
         safety_domain: int = 0,
         is_valid: Callable[..., bool] | None = None,
+        source_validator: Callable[[], bool] | None = None,
     ) -> bool:
         """Atomically authorize & enqueue ``phrase`` in the cancelable software playback queue."""
         return (
@@ -655,6 +682,7 @@ class TTSStreamSink:
                 session_output_epoch=session_output_epoch,
                 safety_domain=safety_domain,
                 is_valid=is_valid,
+                source_validator=source_validator,
             )
             is not None
         )
@@ -665,42 +693,73 @@ class TTSStreamSink:
         is_valid: Callable[..., bool] | None = None,
         session_id: int | None = None,
     ) -> tuple[bool, VersionedTTSOutput | None]:
-        """Atomically pop the next non-cancelled item into in-flight tracking without wiping valid sibling items."""
-        with self._get_sink_lock():
-            q = self._get_software_queue()
-            target_sid = None if session_id is None else int(session_id)
-            item_aware = self._guard_accepts_item(is_valid)
-            while q:
-                if not self._is_output_valid_locked(q[0]):
+        """Atomically pop the next non-cancelled item into in-flight tracking without running caller guards under _sink_lock (P1-R10-06)."""
+        target_sid = None if session_id is None else int(session_id)
+        item_aware = self._guard_accepts_item(is_valid)
+        while True:
+            # Phase 1: purge invalid head items and snapshot valid candidates under _sink_lock.
+            with self._get_sink_lock():
+                q = self._get_software_queue()
+                while q and not self._is_output_valid_locked(q[0]):
                     stale = q.popleft()
                     self._record_cancelled_id_locked(stale.item_id)
-                    continue
-                chosen_idx = -1
-                if target_sid is None and not item_aware:
-                    chosen_idx = 0
-                else:
+                if not q:
+                    return False, None
+                if is_valid is None:
+                    chosen_idx = -1
                     for idx, cand in enumerate(q):
                         if not self._is_output_valid_locked(cand):
                             continue
                         if target_sid is not None and cand.session_id != target_sid:
                             continue
-                        if item_aware and not self._eval_valid_guard(is_valid, cand):
-                            continue
                         chosen_idx = idx
                         break
-                if chosen_idx < 0:
+                    if chosen_idx < 0:
+                        return False, None
+                    item = q.popleft() if chosen_idx == 0 else q[chosen_idx]
+                    if chosen_idx != 0:
+                        del q[chosen_idx]
+                    self._get_in_flight()[item.item_id] = item
+                    return True, item
+                cands = [
+                    cand
+                    for cand in q
+                    if self._is_output_valid_locked(cand)
+                    and (target_sid is None or cand.session_id == target_sid)
+                ]
+            if not cands:
+                return False, None
+            # Phase 2 (OUTSIDE _sink_lock): evaluate caller-provided is_valid guard cleanly.
+            chosen: VersionedTTSOutput | None = None
+            if not item_aware:
+                if not self._eval_valid_guard(is_valid, cands[0]):
                     return False, None
-                cand_item = q[chosen_idx]
-                if (not item_aware) and (not self._eval_valid_guard(is_valid, cand_item)):
+                chosen = cands[0]
+            else:
+                for cand in cands:
+                    if self._eval_valid_guard(is_valid, cand):
+                        chosen = cand
+                        break
+                if chosen is None:
                     return False, None
-                if chosen_idx == 0:
-                    item = q.popleft()
-                else:
-                    del q[chosen_idx]
-                    item = cand_item
-                self._get_in_flight()[item.item_id] = item
-                return True, item
-            return False, None
+            # Phase 3: re-acquire _sink_lock, verify chosen is still in queue & valid, move to in-flight.
+            with self._get_sink_lock():
+                q = self._get_software_queue()
+                found_idx = -1
+                for idx, cand in enumerate(q):
+                    if cand is chosen:
+                        found_idx = idx
+                        break
+                if found_idx < 0:
+                    # Concurrently consumed or cancelled; retry on remaining queue.
+                    continue
+                if not self._is_output_valid_locked(chosen):
+                    del q[found_idx]
+                    self._record_cancelled_id_locked(chosen.item_id)
+                    continue
+                del q[found_idx]
+                self._get_in_flight()[chosen.item_id] = chosen
+                return True, chosen
 
     def _consume_specific_item(
         self,
@@ -710,6 +769,7 @@ class TTSStreamSink:
     ) -> tuple[bool, VersionedTTSOutput | None]:
         with self._get_sink_lock():
             q = self._get_software_queue()
+            cand_ref: VersionedTTSOutput | None = None
             for idx, cand in enumerate(q):
                 if cand.item_id != item_id:
                     continue
@@ -717,7 +777,22 @@ class TTSStreamSink:
                     del q[idx]
                     self._record_cancelled_id_locked(cand.item_id)
                     return False, None
-                if not self._eval_valid_guard(is_valid, cand):
+                cand_ref = cand
+                if is_valid is None:
+                    del q[idx]
+                    self._get_in_flight()[cand.item_id] = cand
+                    return True, cand
+                break
+        if cand_ref is None:
+            return False, None
+        # Evaluate caller-provided guard OUTSIDE _sink_lock (P1-R10-06).
+        guard_ok = self._eval_valid_guard(is_valid, cand_ref)
+        with self._get_sink_lock():
+            q = self._get_software_queue()
+            for idx, cand in enumerate(q):
+                if cand is not cand_ref:
+                    continue
+                if (not guard_ok) or (not self._is_output_valid_locked(cand)):
                     del q[idx]
                     self._record_cancelled_id_locked(cand.item_id)
                     return False, None
@@ -726,30 +801,25 @@ class TTSStreamSink:
                 return True, cand
             return False, None
 
-    def complete_in_flight(self, item_or_id: int | VersionedTTSOutput) -> bool:
-        """Complete an in-flight/delivering item, validating true sink/object ownership when passed a VersionedTTSOutput (P1-R9-01)."""
+    def complete_in_flight(self, item: VersionedTTSOutput) -> bool:
+        """Complete an in-flight/delivering item; strictly requires THIS sink's exact VersionedTTSOutput handle (P1-R9-01 / P1-R10-01)."""
+        if not isinstance(item, VersionedTTSOutput):
+            return False
         with self._get_sink_lock():
-            if isinstance(item_or_id, VersionedTTSOutput):
-                item = item_or_id
-                if item.sink_id > 0 and int(item.sink_id) != self._get_sink_id():
-                    return False
-                iid = int(item.item_id)
-                inflight = self._get_in_flight()
-                delivering = self._get_delivering()
-                matched = False
-                if inflight.get(iid) is item:
-                    inflight.pop(iid, None)
-                    matched = True
-                if delivering.get(iid) is item:
-                    delivering.pop(iid, None)
-                    matched = True
-                if not matched:
-                    return False
-                self._record_completed_id_locked(iid)
-                return True
-            iid = int(item_or_id)
-            self._get_in_flight().pop(iid, None)
-            self._get_delivering().pop(iid, None)
+            if item.sink_id > 0 and int(item.sink_id) != self._get_sink_id():
+                return False
+            iid = int(item.item_id)
+            inflight = self._get_in_flight()
+            delivering = self._get_delivering()
+            matched = False
+            if inflight.get(iid) is item:
+                inflight.pop(iid, None)
+                matched = True
+            if delivering.get(iid) is item:
+                delivering.pop(iid, None)
+                matched = True
+            if not matched:
+                return False
             self._record_completed_id_locked(iid)
             return True
 
@@ -772,7 +842,10 @@ class TTSStreamSink:
         *,
         is_valid: Callable[..., bool] | None = None,
     ) -> bool:
-        """Atomically claim exclusive single-delivery ownership of THIS sink's exact item object (P1-R8-03 / P1-R9-01)."""
+        """Atomically claim exclusive single-delivery ownership of THIS sink's exact item object without invoking caller guards under _sink_lock (P1-R8-03 / P1-R9-01 / P1-R10-06)."""
+        if not isinstance(item, VersionedTTSOutput):
+            return False
+        # Phase 1 (short _sink_lock): verify ownership & internal validity.
         with self._get_sink_lock():
             if item.sink_id > 0 and int(item.sink_id) != self._get_sink_id():
                 return False
@@ -784,12 +857,22 @@ class TTSStreamSink:
                 inflight.pop(owned.item_id, None)
                 self._record_cancelled_id_locked(owned.item_id)
                 return False
-            if not self._eval_valid_guard(is_valid, owned):
-                inflight.pop(owned.item_id, None)
-                self._record_cancelled_id_locked(owned.item_id)
-                return False
-            inflight.pop(owned.item_id)
-            self._get_delivering()[owned.item_id] = owned
+            if is_valid is None:
+                inflight.pop(owned.item_id)
+                self._get_delivering()[owned.item_id] = owned
+        # Phase 2 (OUTSIDE _sink_lock): evaluate caller-provided is_valid guard cleanly.
+        if is_valid is not None:
+            guard_ok = self._eval_valid_guard(is_valid, owned)
+            with self._get_sink_lock():
+                inflight = self._get_in_flight()
+                if inflight.get(owned.item_id) is not owned:
+                    return False
+                if (not guard_ok) or (not self._is_output_valid_locked(owned)):
+                    inflight.pop(owned.item_id, None)
+                    self._record_cancelled_id_locked(owned.item_id)
+                    return False
+                inflight.pop(owned.item_id)
+                self._get_delivering()[owned.item_id] = owned
         try:
             return bool(self.on_flush_output(owned))
         finally:
@@ -827,6 +910,7 @@ class TTSStreamSink:
         session_output_epoch: int | None = None,
         safety_domain: int = 0,
         is_valid: Callable[..., bool] | None = None,
+        source_validator: Callable[[], bool] | None = None,
     ) -> bool:
         """Authorize & enqueue into the cancelable software queue; dispatch immediately unless ``deferred_dispatch=True``."""
         item = self._enqueue_item(
@@ -836,6 +920,7 @@ class TTSStreamSink:
             session_output_epoch=session_output_epoch,
             safety_domain=safety_domain,
             is_valid=is_valid,
+            source_validator=source_validator,
         )
         if item is None:
             return False
@@ -1012,7 +1097,9 @@ class SentenceChunkedTextSink(TTSStreamSink):
                 if self._phrase_entry_ids[idx] == rec_id:
                     self._phrase_entry_ids.pop(idx)
                     self.flushed_phrases.pop(idx)
-                    if did_evict and len(self.flushed_phrases) < self.max_history:
+                    # Restore newest non-revoked evicted entry whenever active history now has space
+                    # (handles both already-full and non-full -> full transitions cleanly; P2-R9-01).
+                    if len(self.flushed_phrases) < self.max_history:
                         while self._evicted_phrase_ring:
                             restored_id, restored_phrase = self._evicted_phrase_ring.pop()
                             if restored_id in self._revoked_hist_ids:
@@ -1070,26 +1157,77 @@ class SentenceChunkedTextSink(TTSStreamSink):
         return guard, ver, sid, (None if tls_ep is None else int(tls_ep)), dom
 
     def _can_emit(
-        self, *, expected_epoch: int | None = None, session_id: int | None = None, safety_domain: int | None = None
+        self,
+        *,
+        expected_epoch: int | None = None,
+        session_id: int | None = None,
+        safety_domain: int | None = None,
+        safety_version: int | None = None,
+        source_validator: Callable[[], bool] | None = None,
+        emit_guard: Callable[..., bool] | None = None,
+        use_tls_version: bool = True,
     ) -> bool:
-        guard, ver, active_sid, tls_ep, tls_dom = self._current_emit_ctx()
+        tls_guard, tls_ver, active_sid, tls_ep, tls_dom = self._current_emit_ctx()
         sid = active_sid if session_id is None else int(session_id)
         dom = tls_dom if safety_domain is None else int(safety_domain)
         ep_chk = tls_ep if expected_epoch is None else int(expected_epoch)
+        ver = safety_version if (safety_version is not None or not use_tls_version) else tls_ver
+        eff_guard = emit_guard if emit_guard is not None else tls_guard
+        eff_src_val = (
+            source_validator
+            if source_validator is not None
+            else (getattr(_SINK_EMIT_TLS, "source_validator", None) if use_tls_version else None)
+        )
+        # P0-R10-01: Domain-scoped emissions MUST carry an explicit safety_version; never upgrade None!
+        if dom > 0 and ver is None:
+            return False
         with self._get_sink_lock():
             if ver is not None and int(ver) < self._effective_min_version_locked(dom):
                 return False
             if ep_chk is not None and int(ep_chk) < int(self._session_epochs.get(sid, 0)):
                 return False
-        if guard is not None and not bool(guard()):
+        if eff_src_val is not None:
+            try:
+                if not bool(eff_src_val()):
+                    return False
+            except Exception:
+                return False
+        if eff_guard is not None and not bool(eff_guard()):
             return False
         return True
 
-    def _deliver_phrase(self, phrase: str, *, epoch: int | None = None, safety_domain: int | None = None) -> bool:
-        guard, ver, sid, tls_ep, tls_dom = self._current_emit_ctx()
+    def _deliver_phrase(
+        self,
+        phrase: str,
+        *,
+        epoch: int | None = None,
+        session_id: int | None = None,
+        safety_domain: int | None = None,
+        safety_version: int | None = None,
+        source_validator: Callable[[], bool] | None = None,
+        emit_guard: Callable[..., bool] | None = None,
+        explicit_ctx: bool = False,
+    ) -> bool:
+        tls_guard, tls_ver, active_sid, tls_ep, tls_dom = self._current_emit_ctx()
+        sid = active_sid if session_id is None else int(session_id)
         dom = tls_dom if safety_domain is None else int(safety_domain)
+        ver = safety_version if (explicit_ctx or safety_version is not None) else tls_ver
         eff_ep = (tls_ep if tls_ep is not None else self.session_output_epoch(sid)) if epoch is None else int(epoch)
-        if not self._can_emit(expected_epoch=eff_ep, session_id=sid, safety_domain=dom):
+        eff_src_val = (
+            source_validator
+            if (explicit_ctx or source_validator is not None)
+            else getattr(_SINK_EMIT_TLS, "source_validator", None)
+        )
+        eff_guard = emit_guard if (explicit_ctx or emit_guard is not None) else tls_guard
+        if not self._can_emit(
+            expected_epoch=eff_ep,
+            session_id=sid,
+            safety_domain=dom,
+            safety_version=ver,
+            source_validator=eff_src_val,
+            emit_guard=eff_guard,
+            use_tls_version=not explicit_ctx,
+        ):
             return False
         prev_rec = getattr(_SINK_EMIT_TLS, "last_phrase_rec", None)
         _SINK_EMIT_TLS.last_phrase_rec = None
@@ -1099,7 +1237,15 @@ class SentenceChunkedTextSink(TTSStreamSink):
         finally:
             _SINK_EMIT_TLS.last_phrase_rec = prev_rec
 
-        if not self._can_emit(expected_epoch=eff_ep, session_id=sid, safety_domain=dom):
+        if not self._can_emit(
+            expected_epoch=eff_ep,
+            session_id=sid,
+            safety_domain=dom,
+            safety_version=ver,
+            source_validator=eff_src_val,
+            emit_guard=eff_guard,
+            use_tls_version=not explicit_ctx,
+        ):
             self._rollback_recorded_phrase(rec_token)
             return False
         ok = self.on_flush_versioned(
@@ -1108,7 +1254,8 @@ class SentenceChunkedTextSink(TTSStreamSink):
             session_id=sid,
             session_output_epoch=eff_ep,
             safety_domain=dom,
-            is_valid=guard,
+            is_valid=eff_guard,
+            source_validator=eff_src_val,
         )
         if not ok:
             self._rollback_recorded_phrase(rec_token)
@@ -1117,16 +1264,27 @@ class SentenceChunkedTextSink(TTSStreamSink):
     def on_token(self, text_delta: str) -> list[str]:
         if not text_delta:
             return []
-        _, ver, sid, tls_ep, dom = self._current_emit_ctx()
-        if not self._can_emit(expected_epoch=tls_ep, session_id=sid, safety_domain=dom):
+        guard, ver, sid, tls_ep, dom = self._current_emit_ctx()
+        src_val = getattr(_SINK_EMIT_TLS, "source_validator", None)
+        if not self._can_emit(
+            expected_epoch=tls_ep,
+            session_id=sid,
+            safety_domain=dom,
+            safety_version=ver,
+            source_validator=src_val,
+            emit_guard=guard,
+        ):
             if tls_ep is None or tls_ep >= self.session_output_epoch(sid):
                 self.clear_session_buffer(sid)
             return []
         phrase_to_emit: str | None = None
         emit_epoch: int = 0
         with self._get_sink_lock():
+            if dom > 0 and ver is None:
+                return []
             if ver is not None and int(ver) < self._effective_min_version_locked(dom):
                 self._session_bufs.pop(sid, None)
+                self._session_buf_validators.pop(sid, None)
                 return []
             cur_ep = int(self._session_epochs.get(sid, 0))
             if tls_ep is not None and tls_ep < cur_ep:
@@ -1136,12 +1294,13 @@ class SentenceChunkedTextSink(TTSStreamSink):
             entry = self._session_bufs.get(sid)
             if entry is not None:
                 e_dom, e_ver, e_ep, _ = entry
-                if e_ep != eff_ep or e_dom != dom or (e_ver is not None and ver is not None and e_ver != ver):
+                e_src = self._session_buf_validators.get(sid)
+                if e_ep != eff_ep or e_dom != dom or e_ver != ver or (e_src is not None and src_val is None):
                     entry = None
             chunks = entry[3] if entry is not None else []
             chunks.append(text_delta)
             self._session_bufs[sid] = (dom, ver, eff_ep, chunks)
-            self._session_buf_validators[sid] = getattr(_SINK_EMIT_TLS, "source_validator", None)
+            self._session_buf_validators[sid] = src_val
             cur = "".join(chunks)
             should_flush = (
                 len(cur) >= self.max_chunk_chars
@@ -1152,14 +1311,33 @@ class SentenceChunkedTextSink(TTSStreamSink):
                 emit_epoch = eff_ep
                 self._session_bufs.pop(sid, None)
                 self._session_buf_validators.pop(sid, None)
-        if phrase_to_emit and self._deliver_phrase(phrase_to_emit, epoch=emit_epoch, safety_domain=dom):
+        if phrase_to_emit and self._deliver_phrase(
+            phrase_to_emit,
+            epoch=emit_epoch,
+            session_id=sid,
+            safety_domain=dom,
+            safety_version=ver,
+            source_validator=src_val,
+            emit_guard=guard,
+            explicit_ctx=True,
+        ):
             return [phrase_to_emit]
         return []
 
-    def flush_remaining(self) -> list[str]:
-        _, ver, sid, tls_ep, dom = self._current_emit_ctx()
+    def flush_remaining(self, *, session_id: int | None = None) -> list[str]:
+        tls_guard, ver, active_sid, tls_ep, dom = self._current_emit_ctx()
         tls_dom_raw = getattr(_SINK_EMIT_TLS, "safety_domain", None)
         with self._get_sink_lock():
+            if session_id is not None:
+                sid = int(session_id)
+            elif getattr(_SINK_EMIT_TLS, "session_id", None) is not None:
+                sid = active_sid
+            elif len(self._bound_session_ids) == 1:
+                sid = next(iter(self._bound_session_ids))
+            elif len(self._session_bufs) == 1:
+                sid = next(iter(self._session_bufs))
+            else:
+                sid = active_sid
             cur_ep = int(self._session_epochs.get(sid, 0))
             if tls_ep is not None and tls_ep < cur_ep:
                 return []
@@ -1177,7 +1355,11 @@ class SentenceChunkedTextSink(TTSStreamSink):
                 return []
             del self._session_bufs[sid]
             self._session_buf_validators.pop(sid, None)
-            eff_min = self._effective_min_version_locked(buf_dom if buf_dom > 0 else dom)
+            eff_dom = buf_dom if buf_dom > 0 else dom
+            # P0-R10-01: Domain-scoped buffer MUST carry its original safety_version; never upgrade to current min_v!
+            if eff_dom > 0 and buf_ver is None:
+                return []
+            eff_min = self._effective_min_version_locked(eff_dom)
             if buf_ep < cur_ep:
                 return []
             if buf_ver is not None and int(buf_ver) < eff_min:
@@ -1193,7 +1375,18 @@ class SentenceChunkedTextSink(TTSStreamSink):
             phrase = "".join(chunks).strip()
         if not phrase:
             return []
-        if not self._deliver_phrase(phrase, epoch=buf_ep, safety_domain=(buf_dom if buf_dom > 0 else dom)):
+        # P0-R10-01: Carry complete immutable buffer provenance (sid, eff_dom, buf_ver, buf_ep, buf_src_val)
+        # all the way through _deliver_phrase -> on_flush_versioned -> _enqueue_item, even outside TLS!
+        if not self._deliver_phrase(
+            phrase,
+            epoch=buf_ep,
+            session_id=sid,
+            safety_domain=eff_dom,
+            safety_version=buf_ver,
+            source_validator=buf_src_val,
+            emit_guard=tls_guard,
+            explicit_ctx=True,
+        ):
             return []
         return [phrase]
 
@@ -1358,6 +1551,7 @@ class DuplexTickResult:
     safety_version: int | None = None
     session_output_epoch: int | None = None
     safety_domain: int = 0
+    entry_rejected_reason: str | None = None
 
 
 class DuplexSession:
@@ -1394,6 +1588,16 @@ class DuplexSession:
         """Atomically read current sink identity and binding epoch under ``_state_lock`` (P0-R9-01B)."""
         with self._state_lock:
             return self.tts_sink, int(self._sink_binding_epoch)
+
+    def lifecycle_epoch(self) -> int:
+        """Atomically read current session lifecycle generation (incremented only on reset(); P1-R10-02)."""
+        with self._state_lock:
+            return int(getattr(self, "_lifecycle_epoch", 0))
+
+    def snapshot_session_binding(self) -> tuple[TTSStreamSink, int, int]:
+        """Atomically read ``(tts_sink, binding_epoch, lifecycle_epoch)`` under ``_state_lock``."""
+        with self._state_lock:
+            return self.tts_sink, int(self._sink_binding_epoch), int(getattr(self, "_lifecycle_epoch", 0))
 
     @property
     def tts_sink(self) -> TTSStreamSink:
@@ -1568,6 +1772,8 @@ class DuplexSession:
         expected_sink: TTSStreamSink | None = None,
         expected_binding_epoch: int | None = None,
         expected_bus_id: int | None = None,
+        expected_bus_key: tuple[int, int] | None = None,
+        expected_lifecycle_epoch: int | None = None,
         source_validator: Callable[[], bool] | None = None,
     ) -> DuplexTickResult:
         """Advance the full-duplex stream by one O(1) tick."""
@@ -1595,6 +1801,8 @@ class DuplexSession:
                 expected_sink=expected_sink,
                 expected_binding_epoch=expected_binding_epoch,
                 expected_bus_id=expected_bus_id,
+                expected_bus_key=expected_bus_key,
+                expected_lifecycle_epoch=expected_lifecycle_epoch,
                 source_validator=source_validator,
                 t0=t0,
             )
@@ -1624,27 +1832,35 @@ class DuplexSession:
         expected_sink: TTSStreamSink | None,
         expected_binding_epoch: int | None,
         expected_bus_id: int | None,
+        expected_bus_key: tuple[int, int] | None,
+        expected_lifecycle_epoch: int | None,
         source_validator: Callable[[], bool] | None,
         t0: float,
     ) -> DuplexTickResult:
         device = self.model.tok_emb.weight.device
 
-        # P0-R8-01A / P0-R9-01B / P1-R9-02: Capture (producer_sink, binding_epoch, lifecycle_epoch,
-        # producer_epoch) AT ENTRY under _state_lock. If sink or bus binding changed after bus
-        # subscription registration and before entry, fail closed immediately.
+        # P0-R8-01A / P0-R9-01B / P1-R9-02 / P1-R10-02: Capture and validate
+        # (producer_sink, binding_epoch, lifecycle_epoch, bus_key, producer_epoch) AT ENTRY under _state_lock.
         with self._state_lock:
             cur_bind_ep = int(getattr(self, "_sink_binding_epoch", 0))
+            cur_life_ep = int(getattr(self, "_lifecycle_epoch", 0))
             cur_bus_key = getattr(self, "_last_bus_key", None)
-            bus_mismatch = (
-                expected_bus_id is not None
-                and cur_bus_key is not None
-                and int(cur_bus_key[0]) != int(expected_bus_id)
+            life_mismatch = (
+                expected_lifecycle_epoch is not None and cur_life_ep != int(expected_lifecycle_epoch)
             )
-            if (
+            bus_mismatch = (
+                expected_bus_key is not None
+                and cur_bus_key != (int(expected_bus_key[0]), int(expected_bus_key[1]))
+            ) or (
+                expected_bus_id is not None
+                and (cur_bus_key is None or int(cur_bus_key[0]) != int(expected_bus_id))
+            )
+            sink_mismatch = (
                 (expected_sink is not None and self.tts_sink is not expected_sink)
                 or (expected_binding_epoch is not None and cur_bind_ep != int(expected_binding_epoch))
-                or bus_mismatch
-            ):
+            )
+            if life_mismatch or sink_mismatch or bus_mismatch:
+                rej_reason = "lifecycle_reset" if life_mismatch else "binding_changed"
                 tick_ms = (time.perf_counter() - t0) * 1000.0
                 probs = {
                     name: (1.0 if idx == int(DuplexAction.YIELD) else 0.0)
@@ -1667,10 +1883,11 @@ class DuplexSession:
                     safety_version=safety_version,
                     session_output_epoch=0,
                     safety_domain=safety_domain,
+                    entry_rejected_reason=rej_reason,
                 )
             producer_sink = self.tts_sink
             producer_binding_epoch = cur_bind_ep
-            producer_lifecycle_epoch = int(getattr(self, "_lifecycle_epoch", 0))
+            producer_lifecycle_epoch = cur_life_ep
             ep_fn_entry = getattr(producer_sink, "session_output_epoch", None)
             producer_epoch = int(ep_fn_entry(self.session_id)) if callable(ep_fn_entry) else 0
             entry_assistant_prev_id = int(self.assistant_prev_id)
@@ -1686,9 +1903,13 @@ class DuplexSession:
                 return True
             if int(getattr(self, "_lifecycle_epoch", 0)) != producer_lifecycle_epoch:
                 return True
-            if expected_bus_id is not None:
+            if expected_bus_key is not None:
                 bk = getattr(self, "_last_bus_key", None)
-                if bk is not None and int(bk[0]) != int(expected_bus_id):
+                if bk != (int(expected_bus_key[0]), int(expected_bus_key[1])):
+                    return True
+            elif expected_bus_id is not None:
+                bk = getattr(self, "_last_bus_key", None)
+                if bk is None or int(bk[0]) != int(expected_bus_id):
                     return True
             ep_fn = getattr(producer_sink, "session_output_epoch", None)
             if callable(ep_fn) and int(ep_fn(self.session_id)) != producer_epoch:
@@ -2002,11 +2223,23 @@ class DuplexSession:
                 ret_tick = self.tick_index - 1
 
         if user_only_to_commit is not None:
+            # P1-R10-03: Run expensive forward + write-gate proposal OUTSIDE _state_lock, then
+            # atomically re-verify _lifecycle_epoch inside _state_lock right before mutating memory!
+            def _tx_commit(apply_fn: Callable[[], Any]) -> tuple[bool, Any]:
+                with self._state_lock:
+                    if int(getattr(self, "_lifecycle_epoch", 0)) != producer_lifecycle_epoch:
+                        return False, None
+                    return True, apply_fn()
+
             with self._state_lock:
                 same_lifecycle = int(getattr(self, "_lifecycle_epoch", 0)) == producer_lifecycle_epoch
             if same_lifecycle:
                 obs = self.model.observe_user_turn(
-                    user_only_to_commit, allow_write=True, differentiable=False, commit=True
+                    user_only_to_commit,
+                    allow_write=True,
+                    differentiable=False,
+                    commit=True,
+                    commit_transaction=_tx_commit,
                 )
                 wrote_slots = int(obs.get("committed", 0))
                 max_beta = float(obs.get("max_beta", 0.0))
@@ -2043,22 +2276,27 @@ class DuplexSession:
         allow_write: bool = False,
         force_interrupt: bool = False,
     ) -> list[DuplexTickResult]:
-        """Feed an incremental user text chunk (or empty silence tick) into the full-duplex stream."""
+        """Feed an incremental user text chunk (or empty silence tick), aborting cleanly if reset() occurs mid-chunk (P1-R10-02)."""
+        start_life_ep = self.lifecycle_epoch()
         ids = self.tokenizer.encode(user_text, allow_special=False) if user_text else [DUPLEX_SILENCE_ID]
         results: list[DuplexTickResult] = []
         for idx, tok_id in enumerate(ids):
-            results.append(
-                self.step(
-                    tok_id,
-                    temperature=temperature,
-                    top_k=top_k,
-                    steps_override=steps_override,
-                    adaptive_halt=adaptive_halt,
-                    allow_write=allow_write,
-                    force_interrupt=force_interrupt and idx == 0 and bool(user_text),
-                    action_override=DuplexAction.LISTEN if (force_interrupt and idx > 0 and bool(user_text)) else None,
-                )
+            if self.lifecycle_epoch() != start_life_ep:
+                break
+            r = self.step(
+                tok_id,
+                temperature=temperature,
+                top_k=top_k,
+                steps_override=steps_override,
+                adaptive_halt=adaptive_halt,
+                allow_write=allow_write,
+                force_interrupt=force_interrupt and idx == 0 and bool(user_text),
+                action_override=DuplexAction.LISTEN if (force_interrupt and idx > 0 and bool(user_text)) else None,
+                expected_lifecycle_epoch=start_life_ep,
             )
+            results.append(r)
+            if r.entry_rejected_reason == "lifecycle_reset" or self.lifecycle_epoch() != start_life_ep:
+                break
         return results
 
     def drain_speaking(
@@ -2071,9 +2309,12 @@ class DuplexSession:
         adaptive_halt: bool = False,
         allow_write: bool = False,
     ) -> list[DuplexTickResult]:
-        """Run silence ticks until assistant finishes speaking or yields."""
+        """Run silence ticks until assistant finishes speaking or yields, aborting cleanly if reset() occurs."""
+        start_life_ep = self.lifecycle_epoch()
         results: list[DuplexTickResult] = []
         for _ in range(max(1, int(max_ticks))):
+            if self.lifecycle_epoch() != start_life_ep:
+                break
             r = self.step(
                 DUPLEX_SILENCE_ID,
                 temperature=temperature,
@@ -2081,8 +2322,11 @@ class DuplexSession:
                 steps_override=steps_override,
                 adaptive_halt=adaptive_halt,
                 allow_write=allow_write,
+                expected_lifecycle_epoch=start_life_ep,
             )
             results.append(r)
+            if r.entry_rejected_reason == "lifecycle_reset" or self.lifecycle_epoch() != start_life_ep:
+                break
             if r.emitted_token_id == EOS_ID or r.action in (DuplexAction.LISTEN, DuplexAction.YIELD):
                 break
         return results

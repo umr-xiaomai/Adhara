@@ -286,8 +286,8 @@ class SRGEpisodicMemoryBank(nn.Module):
         if bool(((row_max <= 1.0) & ((row_max * scaled_norms) <= 1e-8)).any().item()):
             raise ValueError("visual prototype feature has zero-norm (must have non-zero norm)")
         normed = (scaled / scaled_norms).to(dtype=torch.float32)
-        if (not torch.isfinite(normed).all()) or float(normed.norm(dim=-1).min().item()) <= 0.5:
-            raise ValueError("visual prototype normalization produced degenerate unit vector")
+        if (not torch.isfinite(normed).all()) or float((normed.norm(dim=-1) - 1.0).abs().max().item()) > 1e-4:
+            raise ValueError("visual prototype normalization produced non-unit vector")
         return normed
 
     @torch.no_grad()
@@ -751,6 +751,7 @@ class SRGEpisodicMemoryBank(nn.Module):
         allow_write: bool = True,
         commit: bool = True,
         force_write_scale: float | None = None,
+        commit_transaction: Any | None = None,
     ) -> dict[str, Any]:
         """Apply dual-gate write/overwrite routing to writable memory slots."""
         if not allow_write or not span_token_ids:
@@ -793,73 +794,89 @@ class SRGEpisodicMemoryBank(nn.Module):
         is_update = u_beta >= self.update_threshold
         ov_thr = self.overwrite_cos_update if is_update else self.overwrite_cos_new
 
-        with self._mem_lock:
-            if commit:
-                self._assert_writable()
-            w_occ = self.writable_mask & self.slot_occupied
-            occ_ids = torch.nonzero(w_occ, as_tuple=False).squeeze(-1)
-            # Strictly isolate chat turns from deterministic physical-entity slots so dialogue never
-            # overwrites or evicts tracked world-state entities under bank pressure.
-            entity_bound = set(self.entity_slot_map.values())
-            chat_occ_list = [int(i) for i in occ_ids.tolist() if int(i) not in entity_bound]
-            chat_occ_ids = (
-                torch.tensor(chat_occ_list, device=self.keys.device, dtype=torch.long)
-                if chat_occ_list
-                else occ_ids.new_empty((0,))
-            )
-            chosen_sid = -1
-            overwrote = False
-            best_cos = -1.0
+        def _apply_commit() -> dict[str, Any]:
+            with self._mem_lock:
+                if commit:
+                    self._assert_writable()
+                w_occ = self.writable_mask & self.slot_occupied
+                occ_ids = torch.nonzero(w_occ, as_tuple=False).squeeze(-1)
+                # Strictly isolate chat turns from deterministic physical-entity slots so dialogue never
+                # overwrites or evicts tracked world-state entities under bank pressure.
+                entity_bound = set(self.entity_slot_map.values())
+                chat_occ_list = [int(i) for i in occ_ids.tolist() if int(i) not in entity_bound]
+                chat_occ_ids = (
+                    torch.tensor(chat_occ_list, device=self.keys.device, dtype=torch.long)
+                    if chat_occ_list
+                    else occ_ids.new_empty((0,))
+                )
+                chosen_sid = -1
+                overwrote = False
+                best_cos = -1.0
 
-            if chat_occ_ids.numel() > 0:
-                k_occ = F.normalize(self.keys.index_select(0, chat_occ_ids).float(), dim=-1, eps=1e-6)
-                sims = torch.matmul(k_occ, key)
-                best_val, best_pos = torch.max(sims, dim=0)
-                best_cos = float(best_val.item())
-                if best_cos >= ov_thr:
-                    chosen_sid = int(chat_occ_ids[int(best_pos.item())].item())
-                    overwrote = True
-
-            if chosen_sid < 0:
-                w_free = self.writable_mask & (~self.slot_occupied)
-                free_ids = torch.nonzero(w_free, as_tuple=False).squeeze(-1)
-                if free_ids.numel() > 0:
-                    chosen_sid = int(free_ids[0].item())
-                elif chat_occ_ids.numel() > 0:
-                    # Full writable bank: evict only among non-entity chat slots.
+                if chat_occ_ids.numel() > 0:
                     k_occ = F.normalize(self.keys.index_select(0, chat_occ_ids).float(), dim=-1, eps=1e-6)
                     sims = torch.matmul(k_occ, key)
-                    min_pos = int(torch.argmin(sims).item())
-                    chosen_sid = int(chat_occ_ids[min_pos].item())
-                    overwrote = True
-                else:
-                    return {
-                        "wrote": False,
-                        "slot_id": -1,
-                        "overwrote": False,
-                        "reason": "entity_slots_full",
-                        "write_beta": w_beta,
-                        "update_beta": u_beta,
-                    }
+                    best_val, best_pos = torch.max(sims, dim=0)
+                    best_cos = float(best_val.item())
+                    if best_cos >= ov_thr:
+                        chosen_sid = int(chat_occ_ids[int(best_pos.item())].item())
+                        overwrote = True
 
-            if commit:
-                self._prune_slot_bindings(chosen_sid, keep_entity_id=None)
-                self.keys.data[chosen_sid].copy_(key.to(self.keys.dtype))
-                self.slot_occupied[chosen_sid] = True
-                self.active_mask[chosen_sid] = True
-                self.slot_betas[chosen_sid] = max(1e-4, min(1.0, w_beta))
-                self.slot_spans[chosen_sid] = span_ids
-                self._mutation_version += 1
+                if chosen_sid < 0:
+                    w_free = self.writable_mask & (~self.slot_occupied)
+                    free_ids = torch.nonzero(w_free, as_tuple=False).squeeze(-1)
+                    if free_ids.numel() > 0:
+                        chosen_sid = int(free_ids[0].item())
+                    elif chat_occ_ids.numel() > 0:
+                        # Full writable bank: evict only among non-entity chat slots.
+                        k_occ = F.normalize(self.keys.index_select(0, chat_occ_ids).float(), dim=-1, eps=1e-6)
+                        sims = torch.matmul(k_occ, key)
+                        min_pos = int(torch.argmin(sims).item())
+                        chosen_sid = int(chat_occ_ids[min_pos].item())
+                        overwrote = True
+                    else:
+                        return {
+                            "wrote": False,
+                            "slot_id": -1,
+                            "overwrote": False,
+                            "reason": "entity_slots_full",
+                            "write_beta": w_beta,
+                            "update_beta": u_beta,
+                        }
 
-        return {
-            "wrote": True,
-            "committed": 1 if commit else 0,
-            "slot_id": chosen_sid,
-            "overwrote": overwrote,
-            "best_cos": best_cos,
-            "write_beta": w_beta,
-            "update_beta": u_beta,
-        }
+                if commit:
+                    self._prune_slot_bindings(chosen_sid, keep_entity_id=None)
+                    self.keys.data[chosen_sid].copy_(key.to(self.keys.dtype))
+                    self.slot_occupied[chosen_sid] = True
+                    self.active_mask[chosen_sid] = True
+                    self.slot_betas[chosen_sid] = max(1e-4, min(1.0, w_beta))
+                    self.slot_spans[chosen_sid] = span_ids
+                    self._mutation_version += 1
+
+            return {
+                "wrote": True,
+                "committed": 1 if commit else 0,
+                "slot_id": chosen_sid,
+                "overwrote": overwrote,
+                "best_cos": best_cos,
+                "write_beta": w_beta,
+                "update_beta": u_beta,
+            }
+
+        if commit and commit_transaction is not None:
+            ok_tx, res_tx = commit_transaction(_apply_commit)
+            if not ok_tx:
+                return {
+                    "wrote": False,
+                    "committed": 0,
+                    "slot_id": -1,
+                    "overwrote": False,
+                    "reason": "commit_transaction_rejected",
+                    "write_beta": w_beta,
+                    "update_beta": u_beta,
+                }
+            return res_tx
+        return _apply_commit()
 
     @staticmethod
     def _token_features(token_ids: Sequence[int]) -> set[tuple[int, ...]]:

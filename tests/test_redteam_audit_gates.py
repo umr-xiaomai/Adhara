@@ -2709,6 +2709,341 @@ def test_codex_r9_final_zero_p0_gates():
         em.register_visual_prototype(2, torch.tensor([0.0, 0.0], dtype=torch.float32))
 
 
+def test_codex_r10_final_zero_p0_gates():
+    """Gate 31 (Codex Round 10 Final Zero-P0 / Zero-Blocking-P1 Closure — ALL 4 Groups + Minor P2):
+    - P0-R10-01: External TLS-free sink.flush_remaining() preserves full (domain, version, epoch,
+      source_validator) provenance; danger arriving during _record_phrase() rolls back history and
+      NEVER upgrades safety_version or enqueues stale text!
+    - P1-R10-01: complete_in_flight() strictly requires sink-owned VersionedTTSOutput (raw int
+      item_id=1 from another sink or nonexistent int returns False with zero mutation).
+    - P1-R10-02: reset_session() between FIFO dequeue and DuplexSession.step() entry fails closed
+      with zero pollution to _user_turn_ids, tick_index, FIFO, or output; step_text_chunk() aborts
+      cleanly on mid-chunk reset().
+    - P1-R10-03: Real allow_write=True memory commit paused inside propose_write() then reset()
+      completes with ZERO slot_spans mutation and ZERO _mutation_version increment!
+    - P1-R10-04: Sink rebind rejection restores reserved user token to FIFO head so next tick
+      consumes it (zero lost user token), whereas lifecycle reset discards stale token cleanly.
+    - P1-R10-05: Delayed post-commit danger check on old bus X cannot cancel newer bus Y output.
+    - P1-R10-06: Concurrent drain_to_device(is_valid=lambda item: session.snapshot_sink_binding()[0]
+      is sink) vs force_safety_yield() completes with zero AB-BA lock-order deadlock!
+    - P2 minor: Non-full -> full history rollback restores H1 cleanly to full max_history.
+    """
+    import threading
+    from adhara_core.duplex import (
+        DUPLEX_SILENCE_ID,
+        DuplexAction,
+        DuplexSession,
+        SentenceChunkedTextSink,
+        _SINK_EMIT_TLS,
+    )
+    from adhara_core.world_brain import (
+        Adhara31WorldBrain,
+        DeterministicPatchFrontend,
+        HorizonSafetyGuard,
+        WSVFiveHeadModule,
+        WorldStateBus,
+        WorldStatePacket,
+    )
+
+    torch.manual_seed(101)
+    tok = ByteBPETokenizer(regex_version="v2")
+    tok_a = [t for t in tok.encode("A", allow_special=False) if t > 3][0]
+    tok_b = [t for t in tok.encode("B", allow_special=False) if t > 3][0]
+
+    def _make_brain(sink: SentenceChunkedTextSink, seed: int):
+        m = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=seed)
+        m.eval()
+        m.enable_episodic_memory()
+        m.enable_duplex(tick_ms=80, world_state_dim=32)
+        b = Adhara31WorldBrain(
+            srg_model=m,
+            tokenizer=tok,
+            visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=seed),
+            wsv_heads=WSVFiveHeadModule(16),
+            horizon_guard=HorizonSafetyGuard(),
+            world_state_dim=32,
+        )
+        b.duplex_session.tts_sink = sink
+        return b, m
+
+    def _install_ctrl(model: AdharaSRG, action_holder: list[int], token_holder: list[int]):
+        orig_fwd = model.forward_duplex
+
+        def _ctrl_fwd(*args, **kwargs):
+            out = orig_fwd(*args, **kwargs)
+            cl = torch.full_like(out["control_logits"], -20.0)
+            cl[..., action_holder[0]] = 20.0
+            out["control_logits"] = cl
+            tl = torch.full_like(out["logits"], -20.0)
+            tl[..., token_holder[0]] = 20.0
+            out["logits"] = tl
+            return out
+
+        model.forward_duplex = _ctrl_fwd  # type: ignore[method-assign]
+
+    safe_pkt = WorldStatePacket(frame_ts_ms=10, visual_frontend="sim", horizon_margin_mm=50.0, abstention_triggered=False)
+    danger_pkt = WorldStatePacket(frame_ts_ms=20, visual_frontend="sim", horizon_margin_mm=0.2, abstention_triggered=True, abstention_reason="d")
+
+    # ------------------------------------------------------------------
+    # 1. P0-R10-01: External TLS-free flush_remaining() with danger arriving during _record_phrase()
+    # ------------------------------------------------------------------
+    sink_fl = SentenceChunkedTextSink(min_flush_chars=16, max_chunk_chars=32, deferred_dispatch=True)
+    brain_fl, model_fl = _make_brain(sink_fl, seed=1001)
+    _install_ctrl(model_fl, [int(DuplexAction.SPEAK)], [tok_a])
+    bus_fl = WorldStateBus(state_dim=32)
+    bus_fl.publish(safe_pkt)
+
+    brain_fl.step_duplex_from_bus(bus_fl, steps_override=1)
+    assert sink_fl.pending_text(session_id=brain_fl.duplex_session.session_id) != ""
+
+    orig_rec = sink_fl._record_phrase
+
+    def _danger_during_record(phrase: str):
+        orig_rec(phrase)
+        bus_fl.publish(danger_pkt)
+
+    sink_fl._record_phrase = _danger_during_record  # type: ignore[method-assign]
+    flushed_ext = sink_fl.flush_remaining()
+    assert bus_fl.is_safe_hold is True
+    assert flushed_ext == [], f"P0-R10-01: external flush_remaining() emitted after danger: {flushed_ext}"
+    assert sink_fl.flushed_phrases == [], f"P0-R10-01: failed rollback on flushed_phrases: {sink_fl.flushed_phrases}"
+    assert sink_fl.drain_to_device() == [], "P0-R10-01: stale text re-tagged and enqueued after danger!"
+
+    # Also verify domain-scoped enqueue refuses safety_version=None (never auto-upgrades to min_v)!
+    assert sink_fl.on_flush_versioned("UPGRADE", safety_version=None, session_id=1, safety_domain=bus_fl.bus_id) is False
+
+    # ------------------------------------------------------------------
+    # 2. P1-R10-01: Raw int item_id cannot complete or corrupt another sink's in-flight task
+    # ------------------------------------------------------------------
+    sa = SentenceChunkedTextSink(deferred_dispatch=True)
+    sb = SentenceChunkedTextSink(deferred_dispatch=True)
+    assert sa.on_flush_versioned("OLD", safety_version=0, session_id=7) is True
+    assert sb.on_flush_versioned("NEW", safety_version=0, session_id=7) is True
+    _, old_it = sa.consume_versioned_output()
+    _, new_it = sb.consume_versioned_output()
+    assert old_it is not None and new_it is not None and old_it.item_id == new_it.item_id == 1
+
+    assert sb.complete_in_flight(old_it.item_id) is False  # type: ignore[arg-type]
+    assert sb.complete_in_flight(999999) is False  # type: ignore[arg-type]
+    assert 999999 not in sb._get_completed_ids()[0]
+    assert sb.deliver_in_flight(new_it) is True, "Sink B's NEW item must still deliver after foreign int call!"
+
+    # ------------------------------------------------------------------
+    # 3. P1-R10-02: reset_session() between FIFO dequeue and DuplexSession.step() entry
+    # ------------------------------------------------------------------
+    sink_r2 = SentenceChunkedTextSink(min_flush_chars=1, max_chunk_chars=1, deferred_dispatch=True)
+    brain_r2, model_r2 = _make_brain(sink_r2, seed=1002)
+    _install_ctrl(model_r2, [int(DuplexAction.SPEAK)], [tok_a])
+    bus_r2 = WorldStateBus(state_dim=32)
+    bus_r2.publish(safe_pkt)
+
+    orig_step_r2 = brain_r2.duplex_session.step
+    did_reset_r2 = [False]
+
+    def _reset_before_entry(*args, **kwargs):
+        if not did_reset_r2[0]:
+            did_reset_r2[0] = True
+            brain_r2.reset_session()
+        return orig_step_r2(*args, **kwargs)
+
+    brain_r2.duplex_session.step = _reset_before_entry  # type: ignore[method-assign]
+    r_pre_rst = brain_r2.step_duplex_from_bus(bus_r2, user_text="A", steps_override=1)
+    brain_r2.duplex_session.step = orig_step_r2  # type: ignore[method-assign]
+    assert r_pre_rst.duplex.action == DuplexAction.YIELD and r_pre_rst.duplex.steps_executed == 0
+    assert brain_r2.duplex_session._user_turn_ids == [], "Pre-entry reset polluted _user_turn_ids!"
+    assert brain_r2.duplex_session.tick_index == 0, "Pre-entry reset bumped tick_index!"
+    assert len(brain_r2._pending_user_tokens) == 0, "Pre-entry reset restored dead token to new FIFO!"
+    assert sink_r2.drain_to_device() == []
+
+    # Also test step_text_chunk() aborts immediately when reset() runs after first token!
+    orig_step_chunk = brain_r2.duplex_session.step
+    chunk_calls = [0]
+
+    def _reset_mid_chunk(*args, **kwargs):
+        res = orig_step_chunk(*args, **kwargs)
+        chunk_calls[0] += 1
+        if chunk_calls[0] == 1:
+            brain_r2.duplex_session.reset()
+        return res
+
+    brain_r2.duplex_session.step = _reset_mid_chunk  # type: ignore[method-assign]
+    chunk_res = brain_r2.duplex_session.step_text_chunk("ABC", steps_override=1)
+    brain_r2.duplex_session.step = orig_step_chunk  # type: ignore[method-assign]
+    assert len(chunk_res) == 1 and brain_r2.duplex_session._user_turn_ids == [] and brain_r2.duplex_session.tick_index == 0
+
+    # ------------------------------------------------------------------
+    # 4. P1-R10-03: Real allow_write=True memory commit paused in propose_write() + reset()
+    # ------------------------------------------------------------------
+    m_mem = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=1003)
+    m_mem.eval()
+    m_mem.enable_episodic_memory()
+    m_mem.enable_duplex(tick_ms=80, world_state_dim=32)
+    em_mem = m_mem.episodic_memory
+    assert em_mem is not None
+    # Ensure write gate definitely triggers commit if not cancelled!
+    em_mem.write_threshold = 0.0
+
+    entered_prop = threading.Event()
+    release_prop = threading.Event()
+    orig_prop = em_mem.propose_write
+
+    def _pausing_propose(*args, **kwargs):
+        out_p = orig_prop(*args, **kwargs)
+        out_p["write_beta"] = torch.ones_like(out_p["write_beta"])
+        entered_prop.set()
+        release_prop.wait(timeout=5.0)
+        return out_p
+
+    em_mem.propose_write = _pausing_propose  # type: ignore[method-assign]
+    sess_mem = DuplexSession(m_mem, tok, tts_sink=SentenceChunkedTextSink(), silence_write_patience=1)
+    # Turn 1: record user token U=tok_a in session
+    sess_mem.step(user_token_id=tok_a, steps_override=1, allow_write=True)
+    assert sess_mem._user_turn_ids == [tok_a]
+    mut_before = em_mem._mutation_version
+    spans_before = dict(em_mem.slot_spans)
+
+    # Turn 2: silence triggers observe_user_turn -> pauses inside propose_write -> reset()!
+    mem_res_box: list = []
+    t_mem = threading.Thread(
+        target=lambda: mem_res_box.append(
+            sess_mem.step(user_token_id=DUPLEX_SILENCE_ID, steps_override=1, allow_write=True)
+        )
+    )
+    t_mem.start()
+    assert entered_prop.wait(timeout=5.0), "Memory commit did not reach propose_write()"
+    sess_mem.reset()
+    release_prop.set()
+    t_mem.join(timeout=5.0)
+    assert not t_mem.is_alive()
+    assert em_mem._mutation_version == mut_before, (
+        f"P1-R10-03: reset during propose_write still mutated memory (v{mut_before}->{em_mem._mutation_version})!"
+    )
+    assert dict(em_mem.slot_spans) == spans_before
+    assert mem_res_box and mem_res_box[0].wrote_slots == 0
+
+    # ------------------------------------------------------------------
+    # 5. P1-R10-04: Sink rebind rejection preserves reserved user token at FIFO head
+    # ------------------------------------------------------------------
+    sink_rb_a = SentenceChunkedTextSink(min_flush_chars=1, max_chunk_chars=1, deferred_dispatch=True)
+    sink_rb_b = SentenceChunkedTextSink(min_flush_chars=1, max_chunk_chars=1, deferred_dispatch=True)
+    brain_fifo, model_fifo = _make_brain(sink_rb_a, seed=1004)
+    _install_ctrl(model_fifo, [int(DuplexAction.SPEAK)], [tok_a])
+    bus_fifo = WorldStateBus(state_dim=32)
+    bus_fifo.publish(safe_pkt)
+
+    orig_step_f = brain_fifo.duplex_session.step
+    rebound_once = [False]
+
+    def _rebind_at_entry(*args, **kwargs):
+        if not rebound_once[0]:
+            rebound_once[0] = True
+            brain_fifo.duplex_session.tts_sink = sink_rb_b
+        return orig_step_f(*args, **kwargs)
+
+    brain_fifo.duplex_session.step = _rebind_at_entry  # type: ignore[method-assign]
+    r_rej = brain_fifo.step_duplex_from_bus(bus_fifo, user_text="A", steps_override=1)
+    brain_fifo.duplex_session.step = orig_step_f  # type: ignore[method-assign]
+    assert r_rej.duplex.entry_rejected_reason == "binding_changed"
+    assert list(brain_fifo._pending_user_tokens) == [tok_a], (
+        f"P1-R10-04: rebind rejection dropped user token! FIFO={list(brain_fifo._pending_user_tokens)}"
+    )
+    # Next normal tick consumes the preserved token A cleanly!
+    brain_fifo.step_duplex_from_bus(bus_fifo, steps_override=1)
+    assert tok_a in brain_fifo.duplex_session._user_turn_ids
+
+    # ------------------------------------------------------------------
+    # 6. P1-R10-05: Delayed post-commit danger on old bus X cannot cancel newer bus Y output
+    # ------------------------------------------------------------------
+    sink_ov = SentenceChunkedTextSink(min_flush_chars=1, max_chunk_chars=1, deferred_dispatch=True)
+    brain_ov, model_ov = _make_brain(sink_ov, seed=1005)
+    tok_ov = [tok_a]
+    _install_ctrl(model_ov, [int(DuplexAction.SPEAK)], tok_ov)
+    bus_ox = WorldStateBus(state_dim=32)
+    bus_oy = WorldStateBus(state_dim=32)
+    bus_ox.publish(safe_pkt)
+    bus_oy.publish(safe_pkt)
+
+    orig_step_ov = brain_ov.duplex_session.step
+    ov_in_step = threading.Event()
+    ov_release = threading.Event()
+    first_ov = [True]
+
+    def _pause_after_step_x(*args, **kwargs):
+        res = orig_step_ov(*args, **kwargs)
+        if first_ov[0]:
+            first_ov[0] = False
+            # Pause AFTER bus_ox's step() finished and BEFORE world_brain's post-commit danger check!
+            ov_in_step.set()
+            ov_release.wait(timeout=5.0)
+        return res
+
+    brain_ov.duplex_session.step = _pause_after_step_x  # type: ignore[method-assign]
+    t_ox = threading.Thread(target=lambda: brain_ov.step_duplex_from_bus(bus_ox, steps_override=1))
+    t_ox.start()
+    assert ov_in_step.wait(timeout=5.0)
+    # While T1 is paused before line 1910, T2 switches to bus_oy and emits "B", then bus_ox turns dangerous!
+    tok_ov[0] = tok_b
+    r_oy = brain_ov.step_duplex_from_bus(bus_oy, steps_override=1)
+    assert r_oy.duplex.action == DuplexAction.SPEAK
+    bus_ox.publish(danger_pkt)
+    ov_release.set()
+    t_ox.join(timeout=5.0)
+    assert not t_ox.is_alive()
+    drained_ov = sink_ov.drain_to_device()
+    assert drained_ov == ["B"], f"P1-R10-05: delayed bus_ox post-commit check cancelled bus_oy output! got {drained_ov}"
+
+    # ------------------------------------------------------------------
+    # 7. P1-R10-06: Concurrent drain_to_device(is_valid=session.snapshot_sink_binding) vs force_safety_yield() -> ZERO deadlock!
+    # ------------------------------------------------------------------
+    sink_dl = SentenceChunkedTextSink(deferred_dispatch=True)
+    brain_dl, _ = _make_brain(sink_dl, seed=1006)
+    sess_dl = brain_dl.duplex_session
+    dl_stop = threading.Event()
+    dl_err: list[BaseException] = []
+
+    def _consumer_loop():
+        try:
+            for _ in range(80):
+                if dl_stop.is_set():
+                    break
+                sink_dl.on_flush_versioned("PING", safety_version=0, session_id=sess_dl.session_id)
+                sink_dl.drain_to_device(
+                    is_valid=lambda item: sess_dl.snapshot_sink_binding()[0] is sink_dl
+                )
+        except BaseException as exc:
+            dl_err.append(exc)
+
+    def _yield_loop():
+        try:
+            for _ in range(80):
+                sess_dl.force_safety_yield(reason="deadlock_probe")
+        except BaseException as exc:
+            dl_err.append(exc)
+
+    tc = threading.Thread(target=_consumer_loop)
+    ty = threading.Thread(target=_yield_loop)
+    tc.start(); ty.start()
+    tc.join(timeout=5.0); ty.join(timeout=5.0)
+    dl_stop.set()
+    assert not tc.is_alive() and not ty.is_alive(), "P1-R10-06: AB-BA deadlock between drain_to_device(is_valid) and force_safety_yield()!"
+    assert not dl_err, f"Unexpected error in deadlock stress: {dl_err}"
+
+    # ------------------------------------------------------------------
+    # 8. P2 minor: Non-full -> full history rollback restores H1 cleanly to full max_history
+    # ------------------------------------------------------------------
+    h2 = SentenceChunkedTextSink(max_history=16)
+    for i in range(1, 16):
+        h2._record_phrase(f"H{i}")
+    h2._record_phrase("A")
+    tok_a2 = getattr(_SINK_EMIT_TLS, "last_phrase_rec")
+    h2._record_phrase("B")  # evicts H1 into ring
+    h2._rollback_recorded_phrase(tok_a2)
+    assert h2.flushed_phrases == [f"H{i}" for i in range(1, 16)] + ["B"], (
+        f"Non-full -> full history rollback missed H1: {h2.flushed_phrases}"
+    )
+
+
+
 
 
 

@@ -2105,6 +2105,7 @@ class AdharaSRG(nn.Module):
         differentiable: bool = False,
         commit: bool = False,
         force_write_scale: float | None = None,
+        commit_transaction: Any | None = None,
     ) -> dict[str, Any]:
         """Online single-turn observation writing user input into writable pool slots.
 
@@ -2139,6 +2140,7 @@ class AdharaSRG(nn.Module):
                     allow_write=allow_write,
                     commit=commit,
                     force_write_scale=force_write_scale,
+                    commit_transaction=commit_transaction,
                 )
                 return {
                     "wrote": bool(res.get("wrote", False)),
@@ -2176,8 +2178,15 @@ class AdharaSRG(nn.Module):
                 candidate = {}
                 if beta[0] >= self.config.write_gate_threshold:
                     candidate = self.unit_pool.span_candidate(key[0], value[0])
-                count = self.unit_pool.commit_slot_candidate(candidate) if commit else 0
-                return dict(wrote=bool(candidate), touched_slots=len(candidate), committed=count,
+                if commit and candidate:
+                    if commit_transaction is not None:
+                        ok_tx, res_tx = commit_transaction(lambda: self.unit_pool.commit_slot_candidate(candidate))
+                        count = int(res_tx) if ok_tx else 0
+                    else:
+                        count = self.unit_pool.commit_slot_candidate(candidate)
+                else:
+                    count = 0
+                return dict(wrote=bool(candidate) and (not commit or count > 0), touched_slots=len(candidate), committed=count,
                             max_beta=float(beta[0]), candidate=candidate, overrides={})
             tokens = self.tok_emb(user_ids) if self.config.write_context_gate else None
             proposals = self.write_head(h_seq, r_seq, token_mask=token_mask, tokens=tokens)
@@ -2219,9 +2228,16 @@ class AdharaSRG(nn.Module):
                 key_shift=self.config.write_key_shift,
                 gate_threshold=self.config.write_gate_threshold,
             )
-            committed = self.unit_pool.commit_slot_candidate(candidate) if (commit and candidate) else 0
+            if commit and candidate:
+                if commit_transaction is not None:
+                    ok_tx, res_tx = commit_transaction(lambda: self.unit_pool.commit_slot_candidate(candidate))
+                    committed = int(res_tx) if ok_tx else 0
+                else:
+                    committed = self.unit_pool.commit_slot_candidate(candidate)
+            else:
+                committed = 0
             return {
-                "wrote": bool(candidate),
+                "wrote": bool(candidate) and (not commit or committed > 0),
                 "committed": committed,
                 "touched_slots": len(candidate),
                 "max_beta": max_beta,
