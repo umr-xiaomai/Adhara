@@ -693,3 +693,238 @@ def test_codex_r1_p1_04_07_13_and_p2_01_regressions():
         assert torch.isfinite(out_ign["loss"]) and float(out_ign["loss"].item()) == 0.0
 
 
+def test_codex_r2_p0_e_cross_pool_sse_zero_causal_leak_and_no_051_seat_jump():
+    """Exact Codex R2 P0-E & P1-05/06 counterexamples: zero future/batch leak, exact K width, no 0.50->0.51 seat jump."""
+    # P0-E: Cross-pool paired writable (7) <-> locked (8), varying token 1 (e1 vs -e1) and batch sample 1
+    torch.manual_seed(201)
+    cfg = SRGConfig.from_preset(
+        "tiny", vocab_size=320, d_model=64, d_routing=16, d_kv_latent=32, unit_rank=16,
+        n_steps=2, page_size=8, init_pages=1, max_pages=2, writable_slots=1,
+        top_k_units=2, top_k_writable=1, pair_unbind_steps=100, pair_balance_weight=0.0,
+    )
+    m = AdharaSRG(cfg)
+    m.eval()
+    e0 = torch.zeros(16); e0[0] = 1.0
+    e1 = torch.zeros(16); e1[1] = 1.0
+    with torch.no_grad():
+        pg0 = m.unit_pool.pages[0]
+        pg0.k_in.data[7].copy_(e0)
+        pg0.variance_axis.data[7].copy_(e1)
+        pg0.k_in.data[0].copy_(e1)
+        pg0.k_in.data[1].copy_(e1)
+        pg0.balance_bias.data.fill_(-5.0)
+        pg0.balance_bias.data[0] = 2.5
+        pg0.balance_bias.data[1] = 2.0
+        pg0.balance_bias.data[7] = -2.0
+    pairs = m.unit_pool.split_expand([7], target_writable=False, epsilon=0.02)
+    assert pairs == [(7, 8)]
+    with torch.no_grad():
+        m.unit_pool.pages[1].balance_bias.data[0] = -2.0
+        x = torch.randn(2, 2, 64)
+        r_a = torch.stack([torch.stack([e1, e1]), torch.stack([e1, e1])], dim=0)
+        r_b = torch.stack([torch.stack([e1, -e1]), torch.stack([-e1, -e1])], dim=0)
+        damp = torch.zeros(2, 2, m.unit_pool.total_slots)
+        dx_a, dr_a, _, idx_a, g_a = m.unit_pool.forward_step(x, r_a, damp, update_stats=False)
+        dx_b, dr_b, _, idx_b, g_b = m.unit_pool.forward_step(x, r_b, damp, update_stats=False)
+        # Token (batch=0, pos=0) must be 100% invariant to future token (pos=1) AND other batch row (batch=1)!
+        assert idx_a[0, 0].tolist() == idx_b[0, 0].tolist(), f"P0-E leak: {idx_a[0,0].tolist()} vs {idx_b[0,0].tolist()}"
+        assert float((g_a[0, 0] - g_b[0, 0]).abs().max().item()) == 0.0
+        assert float((dx_a[0, 0] - dx_b[0, 0]).abs().max().item()) == 0.0
+
+    # P1-05/06: Pre-split width must be 8 (6L+2W), and 0.50 -> 0.51 loser (-98) must NOT steal a writable seat!
+    torch.manual_seed(202)
+    cfg2 = SRGConfig.from_preset(
+        "tiny", vocab_size=320, d_model=64, d_routing=16, d_kv_latent=32, unit_rank=16,
+        n_steps=2, page_size=8, init_pages=1, max_pages=2, writable_slots=2,
+        top_k_units=8, top_k_writable=1, pair_unbind_steps=100, pair_balance_weight=0.0,
+    )
+    m2 = AdharaSRG(cfg2)
+    m2.eval()
+    with torch.no_grad():
+        x1 = torch.randn(1, 1, 64)
+        kp0 = torch.nn.functional.normalize(m2.unit_pool.pages[0].k_in[0].float(), dim=-1)
+        _, _, _, pre_idx, _ = m2.unit_pool.forward_step(x1, kp0.view(1, 1, -1), torch.zeros(1, 1, 8), update_stats=False)
+        assert len(set(pre_idx[0, 0].tolist())) == 8, f"Pre-split selected <8 units: {pre_idx[0, 0].tolist()}"
+
+    p0, c0 = m2.unit_pool.split_expand([0], epsilon=0.02, target_writable=False)[0]
+    pp, pl = divmod(p0, 8)
+    cp, cl = divmod(c0, 8)
+    with torch.no_grad():
+        kp = torch.nn.functional.normalize(m2.unit_pool.pages[pp].k_in[pl].float(), dim=-1)
+        for ttl_val in (50, 49):  # progress=0.50 and progress=0.51 (loser penalty=-98)
+            m2.unit_pool.pages[pp].pair_ttl[pl] = ttl_val
+            m2.unit_pool.pages[cp].pair_ttl[cl] = ttl_val
+            _, _, _, idx_t, _ = m2.unit_pool.forward_step(
+                x1, kp.view(1, 1, -1), torch.zeros(1, 1, m2.unit_pool.total_slots), update_stats=False
+            )
+            ids = idx_t[0, 0].tolist()
+            assert len(ids) == 8 and len(set(ids)) == 8
+            assert c0 not in ids, f"Penalized loser c0={c0} stole normal seat at ttl={ttl_val}: {ids}"
+
+
+def test_codex_r2_p0_b1_b2_b3_atomic_safety_commit_and_late_danger_latch():
+    """Exact Codex R2 P0-B1/B2/B3 counterexamples: version veto, mid-decode atomic TTS abort, and late-danger clear block."""
+    from adhara_core import SentenceChunkedTextSink
+
+    srg = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=203)
+    tok = ByteBPETokenizer(regex_version="v2")
+    srg.enable_duplex(tick_ms=80, world_state_dim=32)
+    brain = Adhara31WorldBrain(
+        srg_model=srg, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=203),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(safety_margin_mm=1.0), world_state_dim=32,
+    )
+    brain.duplex_session.tts_sink = SentenceChunkedTextSink(max_chunk_chars=1)
+    bus = WorldStateBus(state_dim=32, safety_margin_mm=1.0)
+
+    # B3: publish(safe ts=101) -> publish(danger ts=99) -> clear MUST be rejected until a fresh safe frame arrives AFTER danger!
+    bus.publish(WorldStatePacket(frame_ts_ms=101, visual_frontend="sim", horizon_margin_mm=20.0))
+    bus.publish(WorldStatePacket(frame_ts_ms=99, visual_frontend="sim", horizon_margin_mm=0.2, abstention_triggered=True))
+    assert bus.is_safe_hold is True
+    assert bus.acknowledge_safe_clear(expected_version=bus.safety_version) is False
+    bus.publish(WorldStatePacket(frame_ts_ms=102, visual_frontend="sim", horizon_margin_mm=20.0))
+    assert bus.acknowledge_safe_clear(expected_version=bus.safety_version) is True
+
+    # B1: danger + clear happens mid-forward (safety_version changes, is_safe_hold ends False) -> stale forward MUST abort!
+    orig_fwd = srg.forward_duplex
+    def _fwd_danger_and_clear(*args, **kwargs):
+        out = orig_fwd(*args, **kwargs)
+        out["control_logits"].zero_()
+        out["control_logits"][..., int(DuplexAction.SPEAK)] = 20.0
+        bus.publish(WorldStatePacket(frame_ts_ms=200, visual_frontend="sim", horizon_margin_mm=0.2, abstention_triggered=True))
+        bus.publish(WorldStatePacket(frame_ts_ms=205, visual_frontend="sim", horizon_margin_mm=25.0))
+        assert bus.acknowledge_safe_clear(expected_version=bus.safety_version) is True
+        return out
+    srg.forward_duplex = _fwd_danger_and_clear  # type: ignore[method-assign]
+    res_b1 = brain.step_duplex_from_bus(bus, user_text="", steps_override=1)
+    srg.forward_duplex = orig_fwd  # type: ignore[method-assign]
+    assert res_b1.duplex.action == DuplexAction.YIELD and res_b1.duplex.abort_tts is True
+    assert res_b1.duplex.tts_flushed == [] and res_b1.duplex.emitted_text == ""
+
+    # B2: danger fires INSIDE _decode_incremental_delta right before tts_sink.on_token -> atomic try_commit_output aborts!
+    def _fwd_force_speak(*args, **kwargs):
+        out = orig_fwd(*args, **kwargs)
+        out["control_logits"].zero_()
+        out["control_logits"][..., int(DuplexAction.SPEAK)] = 20.0
+        a_tok = tok.encode("A", allow_special=False)[0]
+        out["logits"].zero_()
+        out["logits"][..., a_tok] = 20.0
+        return out
+    orig_dec = brain.duplex_session._decode_incremental_delta
+    def _dec_with_late_danger(tid: int) -> str:
+        txt = orig_dec(tid)
+        bus.publish(WorldStatePacket(frame_ts_ms=300, visual_frontend="sim", horizon_margin_mm=0.1, abstention_triggered=True))
+        return txt
+    srg.forward_duplex = _fwd_force_speak  # type: ignore[method-assign]
+    brain.duplex_session._decode_incremental_delta = _dec_with_late_danger  # type: ignore[method-assign]
+    res_b2 = brain.step_duplex_from_bus(bus, user_text="", steps_override=1)
+    srg.forward_duplex = orig_fwd  # type: ignore[method-assign]
+    brain.duplex_session._decode_incremental_delta = orig_dec  # type: ignore[method-assign]
+    assert res_b2.safe_hold is True
+    assert res_b2.duplex.action == DuplexAction.YIELD and res_b2.duplex.abort_tts is True
+    assert res_b2.duplex.tts_flushed == [] and res_b2.duplex.emitted_text == ""
+
+
+def test_codex_r2_p0_d_p1_09_11_12_and_p2_regressions():
+    """Verify MVP3 overwrite accounting + real retrieve, unified stats parity, atomic proto checks, fixed routing & E16 dual gate."""
+    from adhara_core.training_state import sync_and_flush_routing_stats
+    from scripts import bench_m2_matched_arms as m2
+    from scripts import run_adhara31_mvp as mvp
+
+    # P0-D: Tight writable capacity (3 slots for 4 entities) must report real cross_entity_overwrites > 0 AND real retrieve metrics!
+    cfg_tight = SRGConfig.from_preset(
+        "tiny", vocab_size=320, d_model=64, d_routing=16, d_kv_latent=32, unit_rank=16,
+        n_steps=2, episodic_memory_enabled=True, episodic_slots=8, episodic_writable_slots=3,
+    )
+    srg_t = AdharaSRG(cfg_tight)
+    tok = ByteBPETokenizer(regex_version="v2")
+    srg_t.enable_duplex(tick_ms=80, world_state_dim=32)
+    brain_t = Adhara31WorldBrain(
+        srg_model=srg_t, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=204),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(), world_state_dim=32,
+    )
+    m3_rep = mvp.run_mvp3_t6_hard_occlusion_replay(brain_t, horizons=[5], n_entities=4)
+    assert m3_rep["adhara31_cross_entity_overwrites"] > 0
+    assert m3_rep["neural_only_actual_overwrites"] >= 5
+    h5 = m3_rep["horizons"]["frames_5"]
+    assert "neural_only_storage_survival" in h5
+    assert "neural_only_retrieve_recall_at_1" in h5 and "neural_only_retrieve_recall_at_4" in h5
+
+    # P1-11 & P1-12: Invalid proto fails BEFORE mutating bank, dim mismatch raises ValueError, OOD runs read-only during hold
+    mem = srg_t.episodic_memory
+    assert mem is not None
+    mem.clear_writable()
+    h_d = torch.randn(1, 3, srg_t.d_model)
+    with pytest.raises(ValueError, match="finite"):
+        mem.commit_entity_state("bad_e", h_d, [12, 13], visual_prototype=torch.full((16,), float("nan")))
+    assert "bad_e" not in mem.entity_slot_map
+    mem.commit_entity_state("good_e", h_d, [12, 13], visual_prototype=torch.eye(16)[0])
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        mem.add_entity_visual_view("good_e", torch.eye(32)[0])
+    # OOD lookup still identifies registered object during safe_hold while short-circuiting steps_executed=0
+    from adhara_core.world_brain import EntityState
+    pkt_hold = WorldStatePacket(
+        frame_ts_ms=500, visual_frontend="sim",
+        entities=[EntityState(track_id="q1", type_label="unknown", unknown_ood=True)],
+        horizon_margin_mm=0.2, abstention_triggered=True,
+    )
+    res_hold = brain_t.step_world_tick(pkt_hold, roi_features={"q1": torch.eye(16)[0]}, ood_min_cosine=0.5, ood_min_margin=0.0)
+    assert res_hold.safe_hold is True and res_hold.duplex.steps_executed == 0
+    assert res_hold.ood_matches["q1"]["matched"] is True and res_hold.ood_matches["q1"]["entity_id"] == "good_e"
+
+    # P1-09: Default forward() stat flush matches trainer's sync_and_flush_routing_stats() bit-for-bit
+    m_a = _make_clean_srg(prelude=0, n_steps=4, coda=0, seed=205)
+    m_b = copy.deepcopy(m_a)
+    m_a.train(); m_b.train()
+    m_b._defer_stats_to_step = True
+    x = torch.randint(8, 250, (2, 16))
+    m_a(x, targets=x, update_stats=True, return_logits=False)
+    m_b(x, targets=x, update_stats=True, return_logits=False)
+    sync_and_flush_routing_stats(m_b, advance_pair_ttl=False)
+    assert torch.allclose(m_a.sequence_ops.balance_bias, m_b.sequence_ops.balance_bias, atol=1e-6)
+    assert torch.allclose(m_a.unit_pool.pages[0].balance_bias, m_b.unit_pool.pages[0].balance_bias, atol=1e-6)
+
+    # P2-N1/N2/N3: zero-valid val raises ValueError, duplex all-ignore targets finite 0.0, incremental UTF-8 handles U+FFFD
+    with pytest.raises(ValueError, match="zero valid supervised tokens"):
+        m2.evaluate_ce(m_a, [(x, torch.full_like(x, -100))], device=torch.device("cpu"), use_bf16=False)
+    m_dup = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=206)
+    m_dup.enable_duplex(tick_ms=80, world_state_dim=32)
+    out_d = m_dup.forward_duplex(
+        torch.randint(8, 120, (1, 4)), torch.randint(8, 120, (1, 4)),
+        target_text_ids=torch.full((1, 4), -100), target_actions=torch.full((1, 4), -100),
+        update_stats=False,
+    )
+    assert torch.isfinite(out_d["loss"]) and float(out_d["loss"].item()) == 0.0
+    sess = DuplexSession(m_dup, tok)
+    fffd_ids = tok.encode("\ufffd", allow_special=False)
+    decoded_fffd = "".join(sess._decode_incremental_delta(tid) for tid in fffd_ids)
+    assert decoded_fffd == "\ufffd"
+
+    # Isomorphic fixed routing produces identical IDs across totally different inputs + uniform 1/K gates
+    m_fix = _make_clean_srg(prelude=0, n_steps=3, coda=0, seed=207)
+    m_fix.eval()
+    m_fix._fixed_seq_routing = True
+    m_fix._fixed_unit_routing = True
+    x1 = torch.randint(8, 120, (1, 12))
+    x2 = torch.randint(121, 240, (1, 12))
+    with torch.no_grad():
+        t1 = m_fix(x1, update_stats=False, record_trace=True)["trace"]
+        t2 = m_fix(x2, update_stats=False, record_trace=True)["trace"]
+    assert torch.equal(t1["seq_op_tensor"], t2["seq_op_tensor"])
+    assert torch.equal(t1["unit_tensor"], t2["unit_tensor"])
+
+    # E16 dual raw+centered gate & view aggregation modes
+    mem.clear_writable()
+    eye = torch.eye(16)
+    mem.commit_entity_state("c0", h_d, [10], visual_prototype=torch.stack([eye[0], (eye[0] + 0.2 * eye[1])]))
+    mem.commit_entity_state("c1", h_d, [11], visual_prototype=torch.stack([eye[2], (eye[2] + 0.2 * eye[3])]))
+    mem.commit_entity_state("c2", h_d, [12], visual_prototype=torch.stack([eye[4], (eye[4] + 0.2 * eye[5])]))
+    for agg in ("max", "top2_mean", "hybrid", "mean"):
+        r_m = mem.match_visual_prototype(eye[0], min_cosine=0.5, min_raw_cosine=0.5, min_margin=0.05, view_agg=agg)
+        assert r_m["matched"] is True and r_m["entity_id"] == "c0" and "raw_cosine" in r_m
+    r_ood = mem.match_visual_prototype(eye[10], min_cosine=0.3, min_raw_cosine=0.5, min_margin=0.0, view_agg="hybrid")
+    assert r_ood["abstained"] is True and r_ood["reason"] in ("low_cosine", "low_raw_cosine")
+
+
+

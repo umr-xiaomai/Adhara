@@ -559,65 +559,77 @@ def train_with_expansion(
                 model._discard_pending_ckpt_stats()
                 loss_history.append(0.0)
                 last_step = step
-                continue
-            for micro, ((x, y), n_tok_m, mtp_m) in enumerate(zip(micro_batches, micro_tok_counts, micro_mtp_counts)):
-                # Weight main CE and EVERY MTP stage independently by its exact global valid token share.
-                ce_scale = n_tok_m / mean_rank_tok
-                mtp_scales = (
-                    [(mtp_m[k] / mean_rank_mtp[k]) if mean_rank_mtp[k] > 0.0 else 0.0 for k in range(n_mtp_stages)]
-                    if n_mtp_stages > 0
-                    else None
-                )
-                defer = world > 1 and micro + 1 < train_cfg.grad_accum
-                with network.no_sync() if defer else nullcontext():
-                    with autocast_context(device, amp_dtype):
-                        out = network(
-                            x,
-                            targets=y,
-                            steps_override=steps_ov,
-                            update_stats=True,
-                            use_cache=False,
-                            return_logits=False,
-                            halt_loss_weight=train_cfg.halt_loss_weight,
-                            loss_scale=ce_scale,
-                            mtp_stage_scales=mtp_scales,
-                        )
-                        loss = out["loss"]
-                    scaler.scale(loss).backward()
-                step_loss += loss.detach().double()
-
-            scaler.unscale_(optimizer)
-            if device.type == "npu":
-                trainable = [p for p in (network if is_fsdp(network) else model).parameters() if p.requires_grad]
-                clear_spurious_npu_overflow(device, trainable)
-            clip_grad_norm(network, model, train_cfg.grad_clip)
-            scale_before = scaler.get_scale() if use_scaler else None
-            scaler.step(optimizer)
-            scaler.update()
-            scale_after = scaler.get_scale() if use_scaler else None
-            step_skipped = (
-                scale_before is not None
-                and scale_after is not None
-                and scale_after < scale_before
-            )
-            if world > 1:
-                skip_t = torch.tensor([1 if step_skipped else 0], device=device, dtype=torch.int32)
-                torch.distributed.all_reduce(skip_t, op=torch.distributed.ReduceOp.MAX)
-                step_skipped = bool(int(skip_t.item()) != 0)
-            if step_skipped:
-                model._discard_pending_ckpt_stats()
             else:
-                sync_and_flush_routing_stats(model, advance_pair_ttl=True)
+                for micro, ((x, y), n_tok_m, mtp_m) in enumerate(zip(micro_batches, micro_tok_counts, micro_mtp_counts)):
+                    # Weight main CE and EVERY MTP stage independently by its exact global valid token share.
+                    ce_scale = n_tok_m / mean_rank_tok
+                    mtp_scales = (
+                        [(mtp_m[k] / mean_rank_mtp[k]) if mean_rank_mtp[k] > 0.0 else 0.0 for k in range(n_mtp_stages)]
+                        if n_mtp_stages > 0
+                        else None
+                    )
+                    defer = world > 1 and micro + 1 < train_cfg.grad_accum
+                    with network.no_sync() if defer else nullcontext():
+                        with autocast_context(device, amp_dtype):
+                            out = network(
+                                x,
+                                targets=y,
+                                steps_override=steps_ov,
+                                update_stats=True,
+                                use_cache=False,
+                                return_logits=False,
+                                halt_loss_weight=train_cfg.halt_loss_weight,
+                                loss_scale=ce_scale,
+                                aux_loss_scale=ce_scale,
+                                mtp_stage_scales=mtp_scales,
+                            )
+                            loss = out["loss"]
+                        scaler.scale(loss).backward()
+                    step_loss += loss.detach().double()
 
-            if world > 1:
-                torch.distributed.all_reduce(step_loss)
-            step_loss = float(step_loss / world)
-            if not math.isfinite(step_loss):
-                raise FloatingPointError(f"nonfinite loss at step {step}")
-            loss_history.append(step_loss)
-            last_step = step
-            if rank == 0 and train_cfg.log_every and step % train_cfg.log_every == 0:
-                print(f"step={step} lr={lr:.8f} loss={step_loss:.6f}", flush=True)
+                scaler.unscale_(optimizer)
+                if device.type == "npu":
+                    trainable = [p for p in (network if is_fsdp(network) else model).parameters() if p.requires_grad]
+                    clear_spurious_npu_overflow(device, trainable)
+                grad_norm = clip_grad_norm(network, model, train_cfg.grad_clip)
+                pre_step_nonfinite = not math.isfinite(float(grad_norm))
+                if world > 1:
+                    nf_t = torch.tensor([1 if pre_step_nonfinite else 0], device=device, dtype=torch.int32)
+                    torch.distributed.all_reduce(nf_t, op=torch.distributed.ReduceOp.MAX)
+                    pre_step_nonfinite = bool(int(nf_t.item()) != 0)
+                if pre_step_nonfinite:
+                    optimizer.zero_grad(set_to_none=True)
+                    if use_scaler:
+                        scaler.update()
+                    step_skipped = True
+                else:
+                    scale_before = scaler.get_scale() if use_scaler else None
+                    scaler.step(optimizer)
+                    scaler.update()
+                    scale_after = scaler.get_scale() if use_scaler else None
+                    step_skipped = (
+                        scale_before is not None
+                        and scale_after is not None
+                        and scale_after < scale_before
+                    )
+                    if world > 1:
+                        skip_t = torch.tensor([1 if step_skipped else 0], device=device, dtype=torch.int32)
+                        torch.distributed.all_reduce(skip_t, op=torch.distributed.ReduceOp.MAX)
+                        step_skipped = bool(int(skip_t.item()) != 0)
+                if step_skipped:
+                    model._discard_pending_ckpt_stats()
+                else:
+                    sync_and_flush_routing_stats(model, advance_pair_ttl=True)
+
+                if world > 1:
+                    torch.distributed.all_reduce(step_loss)
+                step_loss = float(step_loss / world)
+                if not math.isfinite(step_loss):
+                    raise FloatingPointError(f"nonfinite loss at step {step}")
+                loss_history.append(step_loss)
+                last_step = step
+                if rank == 0 and train_cfg.log_every and step % train_cfg.log_every == 0:
+                    print(f"step={step} lr={lr:.8f} loss={step_loss:.6f}", flush=True)
 
             if step in exp_set and model.unit_pool.num_pages < model.config.max_pages:
                 was_fsdp = is_fsdp(network)
@@ -845,7 +857,11 @@ def train_sft(
                 micro_items.append((x_m, masked_y, weights, w_sum, mtp_w))
 
             n_mtp_stages = len(micro_items[0][4]) if micro_items else 0
-            local_sums = [local_weight_sum] + [
+            local_pos_counts = [
+                float(((it[1] != -100) & (it[2] > 0)).sum().item()) if it[2] is not None else float((it[1] != -100).sum().item())
+                for it in micro_items
+            ]
+            local_sums = [local_weight_sum, sum(local_pos_counts)] + [
                 sum(it[4][k] for it in micro_items) for k in range(n_mtp_stages)
             ]
             if world > 1:
@@ -855,74 +871,87 @@ def train_sft(
             else:
                 mean_sums = local_sums
             mean_rank_w = mean_sums[0]
-            mean_rank_mtp = mean_sums[1:]
+            mean_rank_pos = mean_sums[1]
+            mean_rank_mtp = mean_sums[2:]
 
             if mean_rank_w <= 0.0:
                 model._discard_pending_ckpt_stats()
                 loss_history.append(0.0)
-                continue
-
-            for micro, (x, masked_y, weights, w_sum, mtp_w) in enumerate(micro_items):
-                ce_scale = w_sum / mean_rank_w
-                mtp_scales = (
-                    [(mtp_w[k] / mean_rank_mtp[k]) if mean_rank_mtp[k] > 0.0 else 0.0 for k in range(n_mtp_stages)]
-                    if n_mtp_stages > 0
-                    else None
-                )
-                defer = world > 1 and micro + 1 < sft_cfg.grad_accum
-                with network.no_sync() if defer else nullcontext():
-                    with autocast_context(device, amp_dtype):
-                        out = network(
-                            x,
-                            targets=masked_y,
-                            target_weights=weights,
-                            steps_override=steps_ov,
-                            update_stats=True,
-                            use_cache=False,
-                            return_logits=False,
-                            halt_loss_weight=sft_cfg.halt_loss_weight,
-                            loss_scale=ce_scale,
-                            mtp_stage_scales=mtp_scales,
-                        )
-                        loss = out["loss"]
-                    scaler.scale(loss).backward()
-                step_loss += loss.detach().double()
-                if out.get("halt_loss") is not None:
-                    final_halt_loss = float(out["halt_loss"].detach().item())
-
-            total_supervised += step_sup
-
-            scaler.unscale_(optimizer)
-            if device.type == "npu":
-                trainable = [p for p in (network if is_fsdp(network) else model).parameters() if p.requires_grad]
-                clear_spurious_npu_overflow(device, trainable)
-            clip_grad_norm(network, model, sft_cfg.grad_clip)
-            scale_before = scaler.get_scale() if use_scaler else None
-            scaler.step(optimizer)
-            scaler.update()
-            scale_after = scaler.get_scale() if use_scaler else None
-            step_skipped = (
-                scale_before is not None
-                and scale_after is not None
-                and scale_after < scale_before
-            )
-            if world > 1:
-                skip_t = torch.tensor([1 if step_skipped else 0], device=device, dtype=torch.int32)
-                torch.distributed.all_reduce(skip_t, op=torch.distributed.ReduceOp.MAX)
-                step_skipped = bool(int(skip_t.item()) != 0)
-            if step_skipped:
-                model._discard_pending_ckpt_stats()
             else:
-                sync_and_flush_routing_stats(model, advance_pair_ttl=True)
+                for micro, ((x, masked_y, weights, w_sum, mtp_w), n_pos_m) in enumerate(zip(micro_items, local_pos_counts)):
+                    ce_scale = w_sum / mean_rank_w
+                    aux_scale = (n_pos_m / mean_rank_pos) if mean_rank_pos > 0.0 else 0.0
+                    mtp_scales = (
+                        [(mtp_w[k] / mean_rank_mtp[k]) if mean_rank_mtp[k] > 0.0 else 0.0 for k in range(n_mtp_stages)]
+                        if n_mtp_stages > 0
+                        else None
+                    )
+                    defer = world > 1 and micro + 1 < sft_cfg.grad_accum
+                    with network.no_sync() if defer else nullcontext():
+                        with autocast_context(device, amp_dtype):
+                            out = network(
+                                x,
+                                targets=masked_y,
+                                target_weights=weights,
+                                steps_override=steps_ov,
+                                update_stats=True,
+                                use_cache=False,
+                                return_logits=False,
+                                halt_loss_weight=sft_cfg.halt_loss_weight,
+                                loss_scale=ce_scale,
+                                aux_loss_scale=aux_scale,
+                                mtp_stage_scales=mtp_scales,
+                            )
+                            loss = out["loss"]
+                        scaler.scale(loss).backward()
+                    step_loss += loss.detach().double()
+                    if out.get("halt_loss") is not None:
+                        final_halt_loss = float(out["halt_loss"].detach().item())
 
-            if world > 1:
-                torch.distributed.all_reduce(step_loss)
-            step_val = float(step_loss / world)
-            if not math.isfinite(step_val):
-                raise FloatingPointError(f"nonfinite SFT loss at step {step}")
-            loss_history.append(step_val)
-            if rank == 0 and sft_cfg.log_every and step % sft_cfg.log_every == 0:
-                print(f"sft step={step} lr={lr:.8f} loss={step_val:.6f}", flush=True)
+                total_supervised += step_sup
+
+                scaler.unscale_(optimizer)
+                if device.type == "npu":
+                    trainable = [p for p in (network if is_fsdp(network) else model).parameters() if p.requires_grad]
+                    clear_spurious_npu_overflow(device, trainable)
+                grad_norm = clip_grad_norm(network, model, sft_cfg.grad_clip)
+                pre_step_nonfinite = not math.isfinite(float(grad_norm))
+                if world > 1:
+                    nf_t = torch.tensor([1 if pre_step_nonfinite else 0], device=device, dtype=torch.int32)
+                    torch.distributed.all_reduce(nf_t, op=torch.distributed.ReduceOp.MAX)
+                    pre_step_nonfinite = bool(int(nf_t.item()) != 0)
+                if pre_step_nonfinite:
+                    optimizer.zero_grad(set_to_none=True)
+                    if use_scaler:
+                        scaler.update()
+                    step_skipped = True
+                else:
+                    scale_before = scaler.get_scale() if use_scaler else None
+                    scaler.step(optimizer)
+                    scaler.update()
+                    scale_after = scaler.get_scale() if use_scaler else None
+                    step_skipped = (
+                        scale_before is not None
+                        and scale_after is not None
+                        and scale_after < scale_before
+                    )
+                    if world > 1:
+                        skip_t = torch.tensor([1 if step_skipped else 0], device=device, dtype=torch.int32)
+                        torch.distributed.all_reduce(skip_t, op=torch.distributed.ReduceOp.MAX)
+                        step_skipped = bool(int(skip_t.item()) != 0)
+                if step_skipped:
+                    model._discard_pending_ckpt_stats()
+                else:
+                    sync_and_flush_routing_stats(model, advance_pair_ttl=True)
+
+                if world > 1:
+                    torch.distributed.all_reduce(step_loss)
+                step_val = float(step_loss / world)
+                if not math.isfinite(step_val):
+                    raise FloatingPointError(f"nonfinite SFT loss at step {step}")
+                loss_history.append(step_val)
+                if rank == 0 and sft_cfg.log_every and step % sft_cfg.log_every == 0:
+                    print(f"sft step={step} lr={lr:.8f} loss={step_val:.6f}", flush=True)
     finally:
         model._defer_stats_to_step = False
 

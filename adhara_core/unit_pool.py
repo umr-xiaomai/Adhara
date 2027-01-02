@@ -1179,6 +1179,7 @@ class PagedUnitPool(nn.Module):
         update_stats: bool = False,
         slot_overrides: dict[int, dict[str, torch.Tensor]] | None = None,
         fixed_top_idx: torch.Tensor | None = None,
+        fixed_gates: torch.Tensor | None = None,
         fixed_members: torch.Tensor | None = None,
         member_trace: list | None = None,
         key_cache: list[torch.Tensor] | None = None,
@@ -1270,12 +1271,10 @@ class PagedUnitPool(nn.Module):
 
         if fixed_top_idx is not None:
             top_idx = fixed_top_idx
+            valid_sel = torch.ones_like(top_idx, dtype=torch.bool)
             n_active = n_writable_act + n_locked_act if update_stats else total_slots
         else:
             with torch.no_grad():
-                active_writable_mask = all_active & all_writable
-                active_locked_mask = all_active & (~all_writable)
-
                 scores = (
                     raw_cos / self.routing_temp
                     + all_bias.view(1, 1, total_slots)
@@ -1283,6 +1282,7 @@ class PagedUnitPool(nn.Module):
                 )
                 scores = scores.masked_fill(~all_active.view(1, 1, total_slots), float("-inf"))
 
+                soft_mask: torch.Tensor | None = None
                 if active_pair is not None and loses_pair is not None and pair_progress is not None:
                     # Hard -inf exclusion through progress <= 0.5 (exact Step-0 zero-shock and zero
                     # dead-candidate displacement at the midpoint), then smooth barrier penalty
@@ -1296,62 +1296,54 @@ class PagedUnitPool(nn.Module):
                         soft_pen = (2.0 * (1.0 - ramp) / ramp.clamp(min=1e-4)).clamp(max=1e4).view(1, 1, total_slots)
                         scores = torch.where(soft_mask, scores - soft_pen, scores)
 
-                # Dual-State Guaranteed Read Quota: reserve top_k_writable slots inside the fixed Top-K budget
-                # so live writable-slot memories are never drowned out as foundation pages scale up, while
-                # never selecting -inf excluded slots or duplicating IDs when paired exclusion narrows a pool.
+                # Strictly Per-Token Dual-State Quota (ZERO cross-token/batch reductions):
+                # Each token independently reserves up to k_w unpenalized finite writable seats as a
+                # floor, then fills all remaining seats (up to k_eff) strictly by score across BOTH
+                # locked and writable pools combined. Eliminates cross-token causal leakage (P0-E),
+                # pre-split seat deficits, and 0.50->0.51 loser forced-seat jumps (P1-05/06).
                 n_active = n_writable_act + n_locked_act
                 k_eff = min(self.top_k, max(1, n_active))
-
                 k_w = min(self.top_k_writable, n_writable_act, max(0, k_eff - 1))
-                k_l = min(k_eff - k_w, n_locked_act)
-                if k_w > 0 and k_l > 0:
-                    scores_locked = scores.masked_fill(~active_locked_mask.view(1, 1, total_slots), float("-inf"))
+
+                if k_w > 0 and n_locked_act > 0:
                     w_scores = scores.index_select(-1, writable_indices)
-                    min_fin_l = int(torch.isfinite(scores_locked).sum(dim=-1).min().item()) if active_pair is not None else n_locked_act
-                    min_fin_w = int(torch.isfinite(w_scores).sum(dim=-1).min().item()) if active_pair is not None else n_writable_act
-                    if min_fin_l >= k_l and min_fin_w >= k_w:
-                        _, top_l = torch.topk(scores_locked, k=k_l, dim=-1)
-                        _, rel_w = torch.topk(w_scores, k=k_w, dim=-1)
-                        top_w = writable_indices[rel_w]
-                        top_idx = torch.cat([top_l, top_w], dim=-1)
-                    else:
-                        k_l_eff = min(k_l, max(0, min_fin_l))
-                        k_w_eff = min(k_w, max(0, min_fin_w))
-                        picked_parts: list[torch.Tensor] = []
-                        rem_scores = scores.clone()
-                        if k_l_eff > 0:
-                            _, top_l = torch.topk(scores_locked, k=k_l_eff, dim=-1)
-                            picked_parts.append(top_l)
-                            rem_scores.scatter_(-1, top_l, float("-inf"))
-                        if k_w_eff > 0:
-                            _, rel_w = torch.topk(w_scores, k=k_w_eff, dim=-1)
-                            top_w = writable_indices[rel_w]
-                            picked_parts.append(top_w)
-                            rem_scores.scatter_(-1, top_w, float("-inf"))
-                        deficit = k_eff - (k_l_eff + k_w_eff)
-                        if deficit > 0:
-                            avail_rem = int(torch.isfinite(rem_scores).sum(dim=-1).min().item())
-                            take_rem = min(deficit, max(0, avail_rem))
-                            if take_rem > 0:
-                                _, top_extra = torch.topk(rem_scores, k=take_rem, dim=-1)
-                                picked_parts.append(top_extra)
-                        top_idx = torch.cat(picked_parts, dim=-1) if picked_parts else torch.topk(scores, k=1, dim=-1).indices
+                    w_floor_scores = (
+                        w_scores.masked_fill(soft_mask.index_select(-1, writable_indices), float("-inf"))
+                        if soft_mask is not None
+                        else w_scores
+                    )
+                    w_vals, rel_w = torch.topk(w_floor_scores, k=k_w, dim=-1)
+                    w_valid = torch.isfinite(w_vals)
+                    top_w = writable_indices[rel_w]
+                    row_max = torch.where(
+                        torch.isfinite(scores), scores, torch.full_like(scores, -1e9)
+                    ).max(dim=-1, keepdim=True).values
+                    rank_scores = scores.clone()
+                    boosted = row_max + 1e5 + w_vals.clamp(-1e4, 1e4)
+                    orig_w = scores.gather(-1, top_w)
+                    rank_scores.scatter_(-1, top_w, torch.where(w_valid, boosted, orig_w))
+                    top_rank, top_idx = torch.topk(rank_scores, k=k_eff, dim=-1)
+                    valid_sel = torch.isfinite(top_rank)
                 else:
-                    min_fin_all = int(torch.isfinite(scores).sum(dim=-1).min().item()) if active_pair is not None else n_active
-                    k_take = min(k_eff, max(1, min_fin_all))
-                    _, top_idx = torch.topk(scores, k=k_take, dim=-1)
+                    top_rank, top_idx = torch.topk(scores, k=k_eff, dim=-1)
+                    valid_sel = torch.isfinite(top_rank)
 
         # Decoupled local sigmoid gates (invariant to total page count), with C^0 continuous
-        # losing-twin gate ramp (0 at progress=0.5 -> 1 at progress=1.0) eliminating any midpoint jump.
-        top_raw = torch.gather(raw_cos, dim=-1, index=top_idx)
-        raw_gates = torch.sigmoid(top_raw / self.routing_temp)
-        if active_pair is not None and loses_pair is not None and pair_progress is not None:
-            top_loses = torch.gather(loses_pair, dim=-1, index=top_idx)
-            if bool(top_loses.any()):
-                top_prog = pair_progress.index_select(0, top_idx.reshape(-1)).view_as(top_idx)
-                loser_scale = ((top_prog - 0.5) * 2.0).clamp(0.0, 1.0)
-                raw_gates = torch.where(top_loses, raw_gates * loser_scale, raw_gates)
-        norm_gates = raw_gates / (raw_gates.sum(dim=-1, keepdim=True) + 1e-6)
+        # losing-twin gate ramp (0 at progress=0.5 -> 1 at progress=1.0) and exact 0.0 mask
+        # on any -inf padding slot when fewer than k_eff finite units exist for a token.
+        if fixed_gates is not None:
+            norm_gates = fixed_gates.to(device=device, dtype=torch.float32)
+        else:
+            top_raw = torch.gather(raw_cos, dim=-1, index=top_idx)
+            raw_gates = torch.sigmoid(top_raw / self.routing_temp)
+            if active_pair is not None and loses_pair is not None and pair_progress is not None:
+                top_loses = torch.gather(loses_pair, dim=-1, index=top_idx)
+                if bool(top_loses.any()):
+                    top_prog = pair_progress.index_select(0, top_idx.reshape(-1)).view_as(top_idx)
+                    loser_scale = ((top_prog - 0.5) * 2.0).clamp(0.0, 1.0)
+                    raw_gates = torch.where(top_loses, raw_gates * loser_scale, raw_gates)
+            raw_gates = torch.where(valid_sel, raw_gates, torch.zeros_like(raw_gates))
+            norm_gates = raw_gates / (raw_gates.sum(dim=-1, keepdim=True) + 1e-6)
 
         next_damping = self.revisit_decay * eff_damping
         next_damping = next_damping.scatter_add(dim=-1, index=top_idx, src=norm_gates.detach())
@@ -1591,6 +1583,9 @@ class PagedUnitPool(nn.Module):
         n_locked_act = int((active & (~writable)).sum().item())
         k_w = min(self.top_k_writable, n_writable_act, max(0, int(k_eff) - 1))
         k_l = min(int(k_eff) - k_w, n_locked_act)
+        rem = max(0, min(int(k_eff), n_writable_act + n_locked_act) - (k_w + k_l))
+        if rem > 0 and n_writable_act > k_w:
+            k_w = min(n_writable_act, k_w + rem)
         if k_w > 0 and k_l > 0:
             t_w = float(k_w) / float(max(1, n_writable_act))
             t_l = float(k_l) / float(max(1, n_locked_act))

@@ -379,7 +379,7 @@ def evaluate_ce(
             total_loss += float(ce.detach().float().item()) * n_tok
             total_tokens += n_tok
     if total_tokens == 0:
-        return 0.0, 1.0
+        raise ValueError("evaluate_ce: zero valid supervised tokens in validation batches")
     mean_ce = total_loss / float(total_tokens)
     return mean_ce, math.exp(min(20.0, mean_ce))
 
@@ -456,9 +456,14 @@ def _analytical_flops_ledger(
         )
         # Input injection runs strictly on step_idx > 0 (n_steps - 1 times).
         inj_lin = max(0, n_steps - 1) * d * d if model.input_inj_proj is not None else 0
-        # Training MTP head cost (fuse_proj 2d^2 + FixedStageOp attn refiner + vocab head dV per stage).
+        # Training MTP head cost per stage j=1..mtp_steps uses exact shifted length max(0, T - j).
         mtp_steps = len(model.mtp_head.mtp_stages) if model.mtp_head is not None else 0
-        mtp_lin = mtp_steps * (2 * d * d + 3 * d * int(cfg.residual_ff_dim) + d * dkv + d * d + 2 * dkv * d + d * d + d * v)
+        mtp_stage_lin = 2 * d * d + 3 * d * int(cfg.residual_ff_dim) + d * dkv + d * d + 2 * dkv * d + d * d + d * v
+        mtp_train_fwd_flops = 0
+        for j in range(1, mtp_steps + 1):
+            t_j = max(0, t - j)
+            if t_j > 0:
+                mtp_train_fwd_flops += t_j * (2 * mtp_stage_lin) + 2 * t_j * (t_j + 1) * d
 
         alg_lin_per_tok = 2 * (d * dr + fixed_lin + n_steps * (shared_per_step + int(cfg.top_k_seq_ops) * avg_seq_lin) + inj_lin + d * v)
         exec_lin_per_tok = 2 * (d * dr + fixed_lin + n_steps * (shared_per_step + exec_seq_lin) + inj_lin + d * v)
@@ -475,7 +480,6 @@ def _analytical_flops_ledger(
         delta_hd = max(1, d // max(1, int(cfg.delta_heads)))
         delta_flops = int(round((n_fixed_delta + n_steps * exp_delta_per_step) * t * int(cfg.delta_heads) * 6 * delta_hd * delta_hd))
         exec_delta_flops = int(round((n_fixed_delta + n_steps * exec_delta_per_step) * t * int(cfg.delta_heads) * 6 * delta_hd * delta_hd))
-        mtp_train_fwd_flops = t * (2 * mtp_lin) + mtp_steps * 2 * t * (t + 1) * d
         total_fwd = lin_flops + sdpa_flops + delta_flops
         total_exec_fwd = exec_lin_flops + exec_sdpa_flops + exec_delta_flops
         train_mult = 4.0 if grad_ckpt else 3.0
@@ -575,20 +579,36 @@ def run_arm(
     sse_step = max(2, steps // 2) if arm == "srg_v44_sse" else -1
     sse_events: list[dict[str, Any]] = []
     tokens_seen = 0
-    excluded_eval_s = 0.0
+    effective_supervised_tokens = 0
+    sse_eval_s = 0.0
+    sse_growth_s = 0.0
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
     t0 = time.perf_counter()
 
     model.train()
     for step in range(steps):
         if step == sse_step and isinstance(model, AdharaSRG):
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
             t_ev0 = time.perf_counter()
             pre_ce, pre_ppl = evaluate_ce(model, val_batches, device=device, use_bf16=use_bf16)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t_gr0 = time.perf_counter()
             split_budget = max(4, model.config.page_size // 2)
             ev = model.unit_pool.grow_page(n_split=split_budget, epsilon=model.config.split_epsilon)
             cur_lr = _wsd_lr(step, steps, lr)
             opt = sync_optimizer_after_expansion(opt, model, device=device, lr=cur_lr, weight_decay=0.1)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t_gr1 = time.perf_counter()
             post_ce, post_ppl = evaluate_ce(model, val_batches, device=device, use_bf16=use_bf16)
-            excluded_eval_s += time.perf_counter() - t_ev0
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t_ev1 = time.perf_counter()
+            sse_growth_s += t_gr1 - t_gr0
+            sse_eval_s += (t_gr0 - t_ev0) + (t_ev1 - t_gr1)
             sse_events.append(
                 {
                     "step": step,
@@ -597,6 +617,7 @@ def run_arm(
                     "pre_ppl": round(pre_ppl, 4),
                     "post_ppl": round(post_ppl, 4),
                     "delta_ppl": round(post_ppl - pre_ppl, 4),
+                    "growth_sec": round(t_gr1 - t_gr0, 4),
                 }
             )
             model.train()
@@ -608,6 +629,11 @@ def run_arm(
         x, y = train_batches[step % len(train_batches)]
         x_d = x.to(device=device, dtype=torch.long)
         y_d = y.to(device=device, dtype=torch.long)
+        n_sup = int((y_d != -100).sum().item())
+        tokens_seen += int(x_d.numel())
+        if n_sup == 0:
+            continue
+        effective_supervised_tokens += n_sup
         opt.zero_grad(set_to_none=True)
         with ctx:
             if isinstance(model, AdharaSRG):
@@ -622,16 +648,18 @@ def run_arm(
             if model.gradient_checkpointing:
                 model._flush_pending_ckpt_stats()
             model.unit_pool.step_pair_unbinding()
-        tokens_seen += int(x_d.numel())
 
     if device.type == "cuda":
         torch.cuda.synchronize(device)
-    elapsed = max(1e-6, (time.perf_counter() - t0) - excluded_eval_s)
+    total_wall_s = max(1e-6, time.perf_counter() - t0)
+    # Exclude only diagnostic pre/post eval probes from net training throughput; keep real SSE growth in e2e & net.
+    elapsed = max(1e-6, total_wall_s - sse_eval_s)
     # Capture training peak VRAM BEFORE deepcopy/CPU FLOP profiling so profiling clones never inflate it.
     peak_vram_gib = (
         float(torch.cuda.max_memory_allocated(device)) / float(1024**3) if device.type == "cuda" else 0.0
     )
     val_ce, val_ppl = evaluate_ce(model, val_batches, device=device, use_bf16=use_bf16)
+    val_eff_tokens = int(sum(int((yb != -100).sum().item()) for _, yb in val_batches))
     eval_gflops, train_gflops = _profile_arm_gflops(model, val_batches[0], device=device)
     analytical_flops = _analytical_flops_ledger(
         model,
@@ -646,6 +674,8 @@ def run_arm(
     return {
         "arm": arm,
         "scale": scale,
+        "lr": float(lr),
+        "grad_ckpt": bool(grad_ckpt and isinstance(model, AdharaSRG)),
         "z_loss_weight": float(model.config.z_loss_weight) if isinstance(model, AdharaSRG) else 0.0,
         "init_total_params": param_info["total_params"],
         "final_total_params": final_total,
@@ -656,8 +686,14 @@ def run_arm(
         "anatomy_passed": anatomy_ok,
         "steps": steps,
         "tokens_seen": tokens_seen,
+        "effective_supervised_tokens": effective_supervised_tokens,
+        "val_effective_tokens": val_eff_tokens,
         "elapsed_s": round(elapsed, 3),
+        "total_wall_s": round(total_wall_s, 3),
+        "sse_growth_s": round(sse_growth_s, 4),
+        "sse_eval_s": round(sse_eval_s, 4),
         "tok_per_sec": round(tokens_seen / elapsed, 2),
+        "e2e_tok_per_sec": round(tokens_seen / total_wall_s, 2),
         "peak_vram_gib": round(peak_vram_gib, 3),
         "val_ce": round(val_ce, 5),
         "val_ppl": round(val_ppl, 4),

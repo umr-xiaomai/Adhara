@@ -25,7 +25,7 @@ import math
 from pathlib import Path
 import threading
 import time
-from typing import Any, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 
 import torch
 import torch.nn as nn
@@ -904,6 +904,7 @@ class WorldBrainTickResult:
     ood_matches: dict[str, dict[str, Any]]
     system0_ms: float
     total_ms: float
+    cross_entity_overwrites: int = 0
 
 
 class WorldStateBus:
@@ -926,6 +927,8 @@ class WorldStateBus:
         self._safety_version: int = 0
         self._last_frame_ts_ms: int = -1
         self._last_danger_ts_ms: int = -1
+        self._last_danger_seq: int = 0
+        self._last_safe_seq: int = 0
         self._abstention: bool = False
         self._abstention_reason: str | None = None
         self._safety_latched: bool = False
@@ -945,37 +948,45 @@ class WorldStateBus:
         packet: WorldStatePacket,
         roi_features: dict[str, torch.Tensor] | None = None,
     ) -> int:
-        # Defensive deep-copy and tensor clone outside the lock prevent caller mutations
-        # from corrupting live System-1 bus reads.
+        # Check danger & latch IMMEDIATELY before any slow GPU->CPU ROI tensor copy so safety
+        # latching is never delayed by feature transfer overhead.
         pkt_copy = copy.deepcopy(packet)
         is_danger, danger_reason = self._is_packet_dangerous(pkt_copy)
         if is_danger and not pkt_copy.abstention_triggered:
             pkt_copy.abstention_triggered = True
             pkt_copy.abstention_reason = danger_reason
         vec = pkt_copy.to_state_vector(self.state_dim).clone()
-        feats_cpu = (
-            {str(k): v.detach().cpu().float().clone() for k, v in roi_features.items()}
-            if roi_features
-            else {}
-        )
         pkt_ts = int(pkt_copy.frame_ts_ms)
-        with self._lock:
-            # Emergency safety triggers ALWAYS engage the sticky latch and bump safety_version & seq,
-            # even when delivered from a faster 20 Hz reflex thread with an earlier frame timestamp.
-            if is_danger:
+        if is_danger:
+            with self._lock:
                 self._safety_latched = True
                 self._safety_latch_reason = danger_reason or "horizon_safety_hold"
                 self._last_danger_ts_ms = max(self._last_danger_ts_ms, pkt_ts)
                 self._safety_version += 1
                 self._seq += 1
-                if self._packet is None or pkt_ts >= self._last_frame_ts_ms:
+                self._last_danger_seq = self._seq
+                seq_assigned = self._seq
+                updated_pkt = self._packet is None or pkt_ts >= self._last_frame_ts_ms
+                if updated_pkt:
                     self._packet = pkt_copy
-                    self._roi_features = feats_cpu
+                    self._roi_features = {}
                     self._state_vec = vec
                     self._last_frame_ts_ms = pkt_ts
                 self._abstention = True
                 self._abstention_reason = self._safety_latch_reason
-                return self._seq
+            if roi_features and updated_pkt:
+                feats_cpu = {str(k): v.detach().cpu().float().clone() for k, v in roi_features.items()}
+                with self._lock:
+                    if self._seq == seq_assigned:
+                        self._roi_features = feats_cpu
+            return seq_assigned
+
+        feats_cpu = (
+            {str(k): v.detach().cpu().float().clone() for k, v in roi_features.items()}
+            if roi_features
+            else {}
+        )
+        with self._lock:
             # Reject stale safe frames (older than latest frame OR not strictly newer than latest danger).
             if (self._packet is not None and pkt_ts < self._last_frame_ts_ms) or (
                 self._last_danger_ts_ms >= 0 and pkt_ts <= self._last_danger_ts_ms
@@ -989,14 +1000,19 @@ class WorldStateBus:
             self._abstention = False
             self._abstention_reason = None
             self._seq += 1
+            self._last_safe_seq = self._seq
             return self._seq
 
     def acknowledge_safe_clear(self, *, expected_version: int | None = None) -> bool:
-        """Explicitly clear the sticky safety latch once a strictly newer safe frame has arrived."""
+        """Explicitly clear the sticky safety latch once a fresh safe frame arrives AFTER the danger event."""
         with self._lock:
             if expected_version is not None and int(expected_version) != self._safety_version:
                 return False
             if self._packet is not None and self._packet.abstention_triggered:
+                return False
+            # Require BOTH a strictly newer frame timestamp AND a fresh safe publish strictly
+            # after the danger publish sequence (blocks late-danger ts=99 cleared by prior safe ts=101).
+            if self._last_danger_seq > 0 and self._last_safe_seq <= self._last_danger_seq:
                 return False
             if self._last_danger_ts_ms >= 0 and self._last_frame_ts_ms <= self._last_danger_ts_ms:
                 return False
@@ -1007,10 +1023,23 @@ class WorldStateBus:
             self._safety_version += 1
             return True
 
-    def snapshot(self) -> tuple[WorldStatePacket | None, torch.Tensor, dict[str, torch.Tensor], int]:
+    def try_commit_output(
+        self, expected_safety_version: int, commit_fn: Callable[[], Any]
+    ) -> tuple[bool, Any]:
+        """Atomically verify safety latch + version and run a fast non-blocking output commit under lock."""
+        with self._lock:
+            if self._safety_latched or self._abstention or self._safety_version != int(expected_safety_version):
+                return False, None
+            return True, commit_fn()
+
+    def snapshot_with_version(
+        self,
+    ) -> tuple[WorldStatePacket | None, torch.Tensor, dict[str, torch.Tensor], int, int, bool]:
+        """Atomically capture packet, state vector, ROIs, seq, safety_version, and safe_hold in one lock."""
         with self._lock:
             pkt_out = copy.deepcopy(self._packet) if self._packet is not None else None
             vec_out = self._state_vec.clone()
+            hold = bool(self._safety_latched or self._abstention)
             if self._safety_latched:
                 if pkt_out is not None and not pkt_out.abstention_triggered:
                     pkt_out.abstention_triggered = True
@@ -1022,7 +1051,13 @@ class WorldStateBus:
                 vec_out,
                 {k: v.clone() for k, v in self._roi_features.items()},
                 self._seq,
+                self._safety_version,
+                hold,
             )
+
+    def snapshot(self) -> tuple[WorldStatePacket | None, torch.Tensor, dict[str, torch.Tensor], int]:
+        pkt_out, vec_out, rois_out, seq, _, _ = self.snapshot_with_version()
+        return pkt_out, vec_out, rois_out, seq
 
     @property
     def safety_version(self) -> int:
@@ -1133,22 +1168,17 @@ class Adhara31WorldBrain:
         t0 = time.perf_counter()
         summary = f"entity={track_id} | label={description.strip()}"
         h_seq, span_ids = self._encode_text_hidden(summary)
+        # Single atomic lock transaction: commit entity slot AND attach visual prototype together
+        # so concurrent writers can never swap slots between calls (P1-11).
         res = self.srg.episodic_memory.commit_entity_state(
             track_id,
             h_seq,
             span_ids,
-            visual_prototype=None,
+            visual_prototype=visual_feature,
+            append_visual_prototype=bool(append_view),
+            max_visual_views=int(max_views),
             beta=1.0,
         )
-        if res.get("wrote") and int(res.get("slot_id", -1)) >= 0:
-            n_views = self.srg.episodic_memory.register_visual_prototype(
-                int(res["slot_id"]),
-                visual_feature,
-                append=bool(append_view),
-                max_views=int(max_views),
-            )
-            res["has_visual_prototype"] = True
-            res["num_views"] = n_views
         res["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
         res["summary"] = summary
         return res
@@ -1182,15 +1212,11 @@ class Adhara31WorldBrain:
         *,
         max_views: int = 8,
     ) -> int:
-        """Append an additional viewpoint prototype to an already-registered object slot."""
+        """Atomically append an additional viewpoint prototype to an already-registered object slot."""
         assert self.srg.episodic_memory is not None
-        sid = self.srg.episodic_memory.entity_slot_map.get(str(track_id))
-        if sid is None:
-            raise KeyError(f"unknown track_id {track_id!r}; call register_unknown_object first")
-        return self.srg.episodic_memory.register_visual_prototype(
-            sid,
+        return self.srg.episodic_memory.add_entity_visual_view(
+            str(track_id),
             visual_feature,
-            append=True,
             max_views=int(max_views),
         )
 
@@ -1203,6 +1229,9 @@ class Adhara31WorldBrain:
         min_cosine: float = 0.65,
         min_margin: float = 0.05,
         centered: bool = True,
+        min_raw_cosine: float = 0.0,
+        view_agg: str = "max",
+        view_count_penalty: float = 0.0,
     ) -> dict[str, Any]:
         """Match an unseen/OOD visual crop vector against registered 1-shot prototypes."""
         assert self.srg.episodic_memory is not None
@@ -1212,6 +1241,9 @@ class Adhara31WorldBrain:
             min_cosine=min_cosine,
             min_margin=min_margin,
             centered=centered,
+            min_raw_cosine=min_raw_cosine,
+            view_agg=view_agg,
+            view_count_penalty=view_count_penalty,
         )
         if match["matched"] and match["token_ids"]:
             match["decoded_text"] = self.tokenizer.decode(match["token_ids"])
@@ -1367,12 +1399,25 @@ class Adhara31WorldBrain:
         t0 = time.perf_counter()
         committed = 0
         overwritten = 0
+        cross_overwritten = 0
         ood_matches: dict[str, dict[str, Any]] = {}
         safe_hold = bool(
             packet.abstention_triggered
             or (not math.isfinite(float(packet.horizon_margin_mm)))
             or float(packet.horizon_margin_mm) <= float(self.horizon_guard.safety_margin_mm)
         )
+
+        # Run read-only OOD visual prototype lookup even during safe_hold so previously
+        # registered objects remain recognizable while safety YIELD still short-circuits (P1-12).
+        if roi_features is not None:
+            for ent in packet.entities:
+                feat = roi_features.get(ent.track_id)
+                if ent.unknown_ood and feat is not None:
+                    m = self.identify_object(feat, min_cosine=ood_min_cosine, min_margin=ood_min_margin)
+                    ood_matches[ent.track_id] = m
+                    if m["matched"]:
+                        ent.unknown_ood = False
+                        ent.note = m["decoded_text"]
 
         # Red Line #3: System-0a 20 Hz safety reflex NEVER blocks on System-1 neural forward.
         if safe_hold and safety_reflex_shortcircuit:
@@ -1389,27 +1434,19 @@ class Adhara31WorldBrain:
                 committed_entities=0,
                 overwritten_entities=0,
                 safe_hold=True,
-                ood_matches={},
+                ood_matches=ood_matches,
                 system0_ms=round((sys0_done - t0) * 1000.0, 3),
                 total_ms=round(total_ms, 3),
+                cross_entity_overwrites=0,
             )
 
-        # Track A/B: deterministic physical entity state persistence + OOD prototype lookup
+        # Track A/B: deterministic physical entity state persistence
         for ent in packet.entities:
             feat = roi_features.get(ent.track_id) if roi_features is not None else None
-            if ent.unknown_ood and feat is not None:
-                m = self.identify_object(feat, min_cosine=ood_min_cosine, min_margin=ood_min_margin)
-                ood_matches[ent.track_id] = m
-                if m["matched"]:
-                    ent.unknown_ood = False
-                    ent.note = m["decoded_text"]
-
-            # Never wipe a previously stored host/pose when an object becomes occluded;
-            # update its slot with explicit occluded state (preserving host_id if present).
+            # Never wipe a previously stored host/pose OR allocate a new empty occluded record
+            # (which could evict valid tracked entities) when an occluded entity has no host info.
             if commit_visible_entities and (ent.present_after or ent.host_id or ent.occluded):
-                prev_sid = self.srg.episodic_memory.entity_slot_map.get(ent.track_id, -1)
-                if ent.occluded and not ent.present_after and not ent.host_id and prev_sid >= 0:
-                    # Keep the richer pre-occlusion record intact in deterministic entity_slot_map.
+                if ent.occluded and not ent.present_after and not ent.host_id:
                     continue
                 h_seq, span_ids = self._encode_text_hidden(ent.to_summary_text())
                 res = self.srg.episodic_memory.commit_entity_state(
@@ -1424,6 +1461,8 @@ class Adhara31WorldBrain:
                     committed += 1
                     if res.get("overwrote"):
                         overwritten += 1
+                    if res.get("cross_entity_overwrite"):
+                        cross_overwritten += 1
 
         sys0_done = time.perf_counter()
 
@@ -1450,6 +1489,7 @@ class Adhara31WorldBrain:
             ood_matches=ood_matches,
             system0_ms=round((sys0_done - t0) * 1000.0, 3),
             total_ms=round(total_ms, 3),
+            cross_entity_overwrites=cross_overwritten,
         )
 
     @torch.no_grad()
@@ -1463,8 +1503,7 @@ class Adhara31WorldBrain:
         steps_override: int | None = None,
     ) -> WorldBrainTickResult:
         """Advance System-1 full-duplex chat cleanly from a decoupled ``WorldStateBus`` without blocking on Vision."""
-        pkt, state_vec, _, _ = bus.snapshot()
-        pre_safety_ver = bus.safety_version
+        pkt, state_vec, _, _, pre_safety_ver, bus_hold = bus.snapshot_with_version()
         if pkt is None:
             pkt = WorldStatePacket(
                 frame_ts_ms=int(time.time() * 1000),
@@ -1472,7 +1511,7 @@ class Adhara31WorldBrain:
             )
         t0 = time.perf_counter()
         safe_hold = bool(
-            bus.is_safe_hold
+            bus_hold
             or pkt.abstention_triggered
             or (not math.isfinite(float(pkt.horizon_margin_mm)))
             or float(pkt.horizon_margin_mm) <= float(self.horizon_guard.safety_margin_mm)
@@ -1492,13 +1531,18 @@ class Adhara31WorldBrain:
                 ood_matches={},
                 system0_ms=0.0,
                 total_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                cross_entity_overwrites=0,
             )
         user_tok_id = self._next_user_token_id(user_text)
 
-        # Atomic pre-commit safety re-check: if a danger frame latches on the bus WHILE
-        # forward_duplex() is executing, suppress SPEAK/TTS emission and emit YIELD immediately.
+        # Atomic versioned safety gate + commit guard: ANY safety latch OR safety_version bump
+        # between snapshot_with_version() and the exact instant of TTS/audio enqueue rejects
+        # the stale forward output and forces YIELD + abort_tts (closing P0-B1 & P0-B2).
         def _bus_tripped() -> bool:
-            return bool(bus.is_safe_hold or (bus.safety_version != pre_safety_ver and bus.is_safe_hold))
+            return bool(bus.is_safe_hold or bus.safety_version != pre_safety_ver)
+
+        def _commit_guard(fn: Callable[[], Any]) -> tuple[bool, Any]:
+            return bus.try_commit_output(pre_safety_ver, fn)
 
         duplex_res = self.duplex_session.step(
             user_token_id=user_tok_id,
@@ -1507,8 +1551,9 @@ class Adhara31WorldBrain:
             action_override=DuplexAction.YIELD if safe_hold else None,
             steps_override=steps_override,
             safety_gate=_bus_tripped,
+            safety_commit_guard=_commit_guard,
         )
-        tripped_mid_tick = bool(safe_hold or bus.is_safe_hold)
+        tripped_mid_tick = bool(safe_hold or bus.is_safe_hold or bus.safety_version != pre_safety_ver)
         self.step_counter += 1
         return WorldBrainTickResult(
             packet=pkt,
@@ -1519,15 +1564,16 @@ class Adhara31WorldBrain:
             ood_matches={},
             system0_ms=0.0,
             total_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            cross_entity_overwrites=0,
         )
 
     def lookup_entity_state(self, track_id: str) -> str | None:
-        """Exact O(1) deterministic lookup of a tracked physical entity (survives full occlusion)."""
+        """Exact O(1) atomic deterministic lookup of a tracked physical entity (survives full occlusion)."""
         assert self.srg.episodic_memory is not None
-        sid = self.srg.episodic_memory.entity_slot_map.get(str(track_id))
-        if sid is None or sid not in self.srg.episodic_memory.slot_spans:
+        span = self.srg.episodic_memory.lookup_entity_span(str(track_id))
+        if span is None:
             return None
-        return self.tokenizer.decode(self.srg.episodic_memory.slot_spans[sid])
+        return self.tokenizer.decode(span)
 
     @torch.no_grad()
     def query_memory_text(self, query_text: str, *, top_k: int = 4) -> list[dict[str, Any]]:

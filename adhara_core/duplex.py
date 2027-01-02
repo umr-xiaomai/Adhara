@@ -10,12 +10,13 @@ Supports simultaneous user-input and assistant-output streaming at fixed tick in
 
 from __future__ import annotations
 
+import codecs
 from dataclasses import dataclass, field
 from enum import IntEnum
 import math
 import random
 import time
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
 
 import torch
 import torch.nn as nn
@@ -486,24 +487,19 @@ class DuplexSession:
         self._consec_user_silence: int = 0
         self._pending_out_tokens: list[int] = []
         self._decoded_prefix: str = ""
+        self._utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         if isinstance(self.tts_sink, SentenceChunkedTextSink):
             self.tts_sink._buf.clear()
 
     def _decode_incremental_delta(self, tok_id: int) -> str:
-        """Decode UTF-8 multi-byte token streams in O(1) bounded memory without corrupting split characters."""
-        self._pending_out_tokens.append(int(tok_id))
-        full_text = self.tokenizer.decode(self._pending_out_tokens, skip_special=True)
-        # Wait if trailing replacement char indicates an incomplete UTF-8 byte sequence (cap to 8 tokens).
-        if full_text.endswith("\ufffd") and len(self._pending_out_tokens) < 8:
-            return ""
-        if full_text.startswith(self._decoded_prefix):
-            delta = full_text[len(self._decoded_prefix) :]
-        else:
-            delta = full_text
-        # Flush completed UTF-8 boundary immediately so continuous SPEAK stays strictly O(1) RAM/CPU.
-        self._pending_out_tokens.clear()
-        self._decoded_prefix = ""
-        return delta
+        """Decode UTF-8 multi-byte token streams in O(1) memory using an incremental UTF-8 decoder."""
+        id_map = getattr(self.tokenizer, "_id_to_bytes", None)
+        if isinstance(id_map, dict):
+            raw = id_map.get(int(tok_id))
+            if raw is None:
+                return ""
+            return self._utf8_decoder.decode(raw, final=False)
+        return self.tokenizer.decode([int(tok_id)], skip_special=True)
 
     @staticmethod
     def _trim_cache_entry(entry: dict[str, Any] | None, max_len: int) -> None:
@@ -527,6 +523,7 @@ class DuplexSession:
     def _reset_decoder_buffer(self) -> None:
         self._pending_out_tokens.clear()
         self._decoded_prefix = ""
+        self._utf8_decoder.reset()
 
     def force_safety_yield(self, *, reason: str = "horizon_safety_hold") -> DuplexTickResult:
         """Execute an immediate <1 ms System-0a safety YIELD without waiting on System-1 forward."""
@@ -572,7 +569,8 @@ class DuplexSession:
         allow_write: bool = False,
         force_interrupt: bool = False,
         action_override: DuplexAction | None = None,
-        safety_gate: Any | None = None,
+        safety_gate: Callable[[], bool] | None = None,
+        safety_commit_guard: Callable[[Callable[[], Any]], tuple[bool, Any]] | None = None,
     ) -> DuplexTickResult:
         """Advance the full-duplex stream by one O(1) tick."""
         t0 = time.perf_counter()
@@ -645,20 +643,45 @@ class DuplexSession:
         abort_tts = False
         emitted_audio: list[int] | None = None
 
-        if action == DuplexAction.YIELD:
+        def _force_yield_abort(reason: str) -> None:
+            nonlocal action, abort_tts, emitted_id, emitted_text, tts_flushed, emitted_audio
+            action = DuplexAction.YIELD
             abort_tts = True
+            emitted_id = DUPLEX_SILENCE_ID
+            emitted_text = ""
+            tts_flushed = []
+            emitted_audio = None
             self.speaking = False
             self.assistant_prev_id = DUPLEX_SILENCE_ID
             self.assistant_prev_audio = None
             self._reset_decoder_buffer()
-            self.tts_sink.on_abort("horizon_safety_hold" if safety_tripped else "user_barge_in")
+            self.tts_sink.on_abort(reason)
+
+        def _guarded_commit(fn: Callable[[], Any]) -> tuple[bool, Any]:
+            if safety_commit_guard is not None:
+                return safety_commit_guard(fn)
+            if safety_gate is not None and safety_gate():
+                return False, None
+            return True, fn()
+
+        if action == DuplexAction.YIELD:
+            _force_yield_abort("horizon_safety_hold" if safety_tripped else "user_barge_in")
         elif action == DuplexAction.LISTEN:
-            if self.speaking and isinstance(self.tts_sink, SentenceChunkedTextSink):
-                tts_flushed.extend(self.tts_sink.flush_remaining())
-            self.speaking = False
-            self.assistant_prev_id = DUPLEX_SILENCE_ID
-            self.assistant_prev_audio = None
-            self._reset_decoder_buffer()
+            def _commit_listen() -> list[str]:
+                flushed: list[str] = []
+                if self.speaking and isinstance(self.tts_sink, SentenceChunkedTextSink):
+                    flushed.extend(self.tts_sink.flush_remaining())
+                self.speaking = False
+                self.assistant_prev_id = DUPLEX_SILENCE_ID
+                self.assistant_prev_audio = None
+                self._reset_decoder_buffer()
+                return flushed
+
+            ok, res_flushed = _guarded_commit(_commit_listen)
+            if ok:
+                tts_flushed.extend(res_flushed)
+            else:
+                _force_yield_abort("horizon_safety_hold")
         else:
             text_logits = out["logits"][0, -1].float().clone()
             # Never emit PAD_ID (silence) when floor controller chose SPEAK or BACKCHANNEL.
@@ -672,25 +695,48 @@ class DuplexSession:
                     scaled = scaled.masked_fill(scaled < v[-1], float("-inf"))
                 next_id = int(torch.multinomial(F.softmax(scaled, dim=-1), num_samples=1).item())
 
-            if next_id == EOS_ID:
-                if isinstance(self.tts_sink, SentenceChunkedTextSink):
-                    tts_flushed.extend(self.tts_sink.flush_remaining())
-                self.speaking = False
-                self.assistant_prev_id = DUPLEX_SILENCE_ID
-                self.assistant_prev_audio = None
-                self._reset_decoder_buffer()
-                emitted_id = EOS_ID
-            else:
-                emitted_id = next_id
-                self.speaking = action == DuplexAction.SPEAK
-                self.assistant_prev_id = next_id
-                emitted_text = self._decode_incremental_delta(next_id)
-                if emitted_text:
-                    tts_flushed.extend(self.tts_sink.on_token(emitted_text))
-
+            cand_audio: list[int] | None = None
             if out.get("audio_logits") is not None:
-                emitted_audio = [int(torch.argmax(al[0, -1]).item()) for al in out["audio_logits"]]
-                self.assistant_prev_audio = emitted_audio
+                cand_audio = [int(torch.argmax(al[0, -1]).item()) for al in out["audio_logits"]]
+
+            if next_id == EOS_ID:
+                def _commit_eos() -> list[str]:
+                    flushed: list[str] = []
+                    if isinstance(self.tts_sink, SentenceChunkedTextSink):
+                        flushed.extend(self.tts_sink.flush_remaining())
+                    self.speaking = False
+                    self.assistant_prev_id = DUPLEX_SILENCE_ID
+                    self.assistant_prev_audio = None
+                    self._reset_decoder_buffer()
+                    return flushed
+
+                ok, res_flushed = _guarded_commit(_commit_eos)
+                if ok:
+                    tts_flushed.extend(res_flushed)
+                    emitted_id = EOS_ID
+                    if cand_audio is not None:
+                        emitted_audio = cand_audio
+                        self.assistant_prev_audio = cand_audio
+                else:
+                    _force_yield_abort("horizon_safety_hold")
+            else:
+                cand_text = self._decode_incremental_delta(next_id)
+
+                def _commit_speak() -> list[str]:
+                    self.speaking = action == DuplexAction.SPEAK
+                    self.assistant_prev_id = next_id
+                    if cand_audio is not None:
+                        self.assistant_prev_audio = cand_audio
+                    return list(self.tts_sink.on_token(cand_text)) if cand_text else []
+
+                ok, res_flushed = _guarded_commit(_commit_speak)
+                if ok:
+                    emitted_id = next_id
+                    emitted_text = cand_text
+                    tts_flushed.extend(res_flushed)
+                    emitted_audio = cand_audio
+                else:
+                    _force_yield_abort("horizon_safety_hold")
 
         # Strict user-only online episodic write on end-of-user-utterance silence boundary,
         # always clearing and bounding _user_turn_ids so long-running sessions never leak RAM.

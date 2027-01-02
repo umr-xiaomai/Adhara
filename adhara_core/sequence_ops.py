@@ -1133,6 +1133,7 @@ class SequenceOpPool(nn.Module):
         ablate_transitions: bool = False,
         update_balance: bool = False,
         fixed_top_idx: torch.Tensor | None = None,
+        fixed_gates: torch.Tensor | None = None,
         has_doc_boundary: bool | None = None,
         need_cache: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any], torch.Tensor]:
@@ -1170,9 +1171,12 @@ class SequenceOpPool(nn.Module):
                 )
                 _, top_idx = torch.topk(scores, k=self.top_k, dim=-1)
 
-        top_raw = torch.gather(raw_cos, dim=-1, index=top_idx)
-        raw_gates = torch.sigmoid(top_raw / self.seq_op_temp)
-        norm_gates = raw_gates / (raw_gates.sum(dim=-1, keepdim=True) + 1e-6)
+        if fixed_gates is not None:
+            norm_gates = fixed_gates.to(device=x.device, dtype=torch.float32)
+        else:
+            top_raw = torch.gather(raw_cos, dim=-1, index=top_idx)
+            raw_gates = torch.sigmoid(top_raw / self.seq_op_temp)
+            norm_gates = raw_gates / (raw_gates.sum(dim=-1, keepdim=True) + 1e-6)
 
         dense_gates = torch.zeros((bsz, seq_len, self.n_total), device=x.device, dtype=torch.float32)
         dense_gates.scatter_add_(dim=-1, index=top_idx, src=norm_gates)

@@ -897,7 +897,16 @@ class AdharaSRG(nn.Module):
             step_cache=step_cache,
             ablate_transitions=ablate_transitions,
             update_balance=update_stats,
-            fixed_top_idx=fixed_op_ids,
+            fixed_top_idx=(
+                self._build_fixed_seq_routing(x_cond.shape[0], x_cond.shape[1], step_idx, x_cond.device)[0]
+                if getattr(self, "_fixed_seq_routing", False) and fixed_op_ids is None
+                else fixed_op_ids
+            ),
+            fixed_gates=(
+                self._build_fixed_seq_routing(x_cond.shape[0], x_cond.shape[1], step_idx, x_cond.device)[1]
+                if getattr(self, "_fixed_seq_routing", False)
+                else None
+            ),
             has_doc_boundary=has_doc_boundary,
             need_cache=need_cache,
         )
@@ -908,6 +917,11 @@ class AdharaSRG(nn.Module):
             routing_state = self.contextual.fuse(routing_state, source, dr_seq)
         x_for_pool = self.unit_in_norm(source)
         execution = []
+        fixed_u_pair = (
+            self._build_fixed_unit_routing(x_for_pool.shape[0], x_for_pool.shape[1], step_idx, x_for_pool.device)
+            if getattr(self, "_fixed_unit_routing", False)
+            else (None, None)
+        )
         dx_pool, dr_pool, next_unit_damp, unit_ids, _ = self.unit_pool.forward_step(
             x_for_pool,
             routing_state,
@@ -915,7 +929,8 @@ class AdharaSRG(nn.Module):
             ablate_transitions=ablate_transitions,
             update_stats=update_stats,
             slot_overrides=slot_overrides,
-            fixed_top_idx=fixed_unit_ids,
+            fixed_top_idx=(fixed_u_pair[0] if fixed_unit_ids is None else fixed_unit_ids),
+            fixed_gates=fixed_u_pair[1],
             fixed_members=fixed_members, member_trace=execution,
             key_cache=key_cache,
             active_token_mask=active_token_mask,
@@ -1006,25 +1021,66 @@ class AdharaSRG(nn.Module):
         }
 
     @torch.no_grad()
+    def _build_fixed_seq_routing(
+        self, bsz: int, seq_len: int, step_idx: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Deterministic input-independent periodic seq-op IDs + uniform gates for causal ablation."""
+        n_tot = int(self.sequence_ops.n_total)
+        k_s = min(int(self.sequence_ops.top_k), max(1, n_tot))
+        pos = torch.arange(seq_len, device=device, dtype=torch.long)
+        offs = torch.arange(k_s, device=device, dtype=torch.long)
+        # Deterministic rotation across (step, pos) covering all n_tot ops with zero data dependence.
+        idx = ((pos.unsqueeze(-1) * k_s + int(step_idx) * k_s + offs.unsqueeze(0)) % max(1, n_tot)).unsqueeze(0).expand(bsz, -1, -1).contiguous()
+        gates = torch.full((bsz, seq_len, k_s), 1.0 / float(k_s), device=device, dtype=torch.float32)
+        return idx, gates
+
+    @torch.no_grad()
+    def _build_fixed_unit_routing(
+        self, bsz: int, seq_len: int, step_idx: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Deterministic input-independent split-quota periodic unit IDs + uniform gates covering all active units."""
+        active = torch.cat([p.active_mask for p in self.unit_pool.pages], dim=0)
+        writable = torch.cat([p.writable_mask for p in self.unit_pool.pages], dim=0)
+        locked_ids = torch.nonzero(active & (~writable), as_tuple=False).squeeze(-1)
+        writable_ids = torch.nonzero(active & writable, as_tuple=False).squeeze(-1)
+        n_l = int(locked_ids.numel())
+        n_w = int(writable_ids.numel())
+        n_act = n_l + n_w
+        k_eff = min(int(self.unit_pool.top_k), max(1, n_act))
+        k_w = min(int(self.unit_pool.top_k_writable), n_w, max(0, k_eff - 1))
+        k_l = min(k_eff - k_w, n_l)
+        rem = max(0, k_eff - k_l - k_w)
+        if rem > 0 and n_w > k_w:
+            k_w = min(n_w, k_w + rem)
+        pos = torch.arange(seq_len, device=device, dtype=torch.long)
+        parts: list[torch.Tensor] = []
+        if k_l > 0:
+            offs_l = torch.arange(k_l, device=device, dtype=torch.long)
+            rel_l = (pos.unsqueeze(-1) * k_l + int(step_idx) * max(1, k_l * 7) + offs_l.unsqueeze(0)) % n_l
+            parts.append(locked_ids[rel_l])
+        if k_w > 0:
+            offs_w = torch.arange(k_w, device=device, dtype=torch.long)
+            rel_w = (pos.unsqueeze(-1) * k_w + int(step_idx) * max(1, k_w * 3) + offs_w.unsqueeze(0)) % n_w
+            parts.append(writable_ids[rel_w])
+        idx = torch.cat(parts, dim=-1).unsqueeze(0).expand(bsz, -1, -1).contiguous()
+        gates = torch.full((bsz, seq_len, idx.shape[-1]), 1.0 / float(idx.shape[-1]), device=device, dtype=torch.float32)
+        return idx, gates
+
+    @torch.no_grad()
     def _flush_pending_ckpt_stats(self) -> None:
-        if not self._pending_ckpt_stats:
-            self._pending_ckpt_keys = None
+        raw = self._extract_pending_raw_stats()
+        if raw is None:
             return
-        all_keys = self._pending_ckpt_keys
-        if all_keys is None:
-            all_keys = torch.cat(
-                [F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.unit_pool.pages], dim=0
-            )
-        n_active = self.unit_pool.active_unit_count()
-        for r_det, op_ids, unit_ids in self._pending_ckpt_stats:
-            indices = op_ids.reshape(-1)
-            op_counts = torch.zeros(self.sequence_ops.n_total, device=op_ids.device)
-            op_counts.scatter_add_(0, indices, torch.ones_like(indices, dtype=op_counts.dtype))
-            op_rate = op_counts / float(max(1, op_ids.shape[0] * op_ids.shape[1]))
-            self.sequence_ops.apply_balance_update(op_rate)
-            self.unit_pool._update_balance_and_variance_axes(r_det, unit_ids, all_keys, n_active)
-        self._pending_ckpt_stats.clear()
-        self._pending_ckpt_keys = None
+        op_rate = raw["op_counts"] / max(1.0, float(raw["op_tokens"].item()))
+        self.sequence_ops.apply_balance_update(op_rate)
+        self.unit_pool.apply_raw_stats(
+            raw["unit_counts"],
+            float(raw["unit_tokens"].item()),
+            raw["var_sum"],
+            raw["oja_step"],
+            raw["all_keys"],
+            int(raw["k_eff"]),
+        )
 
     def forward(
         self,
@@ -1048,6 +1104,7 @@ class AdharaSRG(nn.Module):
         target_weights: torch.Tensor | None = None,
         halt_loss_weight: float = 0.0,
         loss_scale: float = 1.0,
+        aux_loss_scale: float | None = None,
         mtp_stage_scales: Sequence[float] | None = None,
     ) -> dict[str, Any]:
         """Forward pass through the layerless Self-Routing Graph."""
@@ -1586,10 +1643,11 @@ class AdharaSRG(nn.Module):
                 ignore_index=-100,
                 return_per_token_ce=bool(train_halt and halt_states),
             )
-            loss = ce_loss
+            eff_aux_scale = float(loss_scale if aux_loss_scale is None else aux_loss_scale)
+            loss = ce_loss * float(loss_scale)
             if self.config.z_loss_weight > 0.0:
                 z_loss = z_raw
-                loss = loss + float(self.config.z_loss_weight) * z_loss
+                loss = loss + float(self.config.z_loss_weight) * z_loss * eff_aux_scale
             flat_targets = targets.reshape(-1)
             if target_weights is None:
                 halt_mask = (flat_targets != -100).float()
@@ -1609,7 +1667,7 @@ class AdharaSRG(nn.Module):
                     per_tok_halt = F.binary_cross_entropy_with_logits(h_logit, s_target, reduction="none")
                     halt_losses.append((per_tok_halt * halt_mask).sum() / halt_mask.sum().clamp_min(1.0))
                 halt_loss = torch.stack(halt_losses).mean()
-                loss = loss + float(halt_loss_weight) * halt_loss
+                loss = loss + float(halt_loss_weight) * halt_loss * eff_aux_scale
         else:
             logits = self._compute_logits(x)
             if ctx is not None:
@@ -1622,6 +1680,7 @@ class AdharaSRG(nn.Module):
                 logits = weights[..., :1].to(logits.dtype) * logits + 30 * F.linear(readout, basis).to(logits.dtype)
 
             if targets is not None:
+                eff_aux_scale = float(loss_scale if aux_loss_scale is None else aux_loss_scale)
                 flat_logits = logits.reshape(-1, self.vocab_size).float()
                 flat_targets = targets.reshape(-1)
                 if target_weights is None:
@@ -1630,11 +1689,11 @@ class AdharaSRG(nn.Module):
                         ce_loss = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100)
                     else:
                         ce_loss = flat_logits.sum() * 0.0
-                    loss = ce_loss
+                    loss = ce_loss * float(loss_scale)
                     if self.config.z_loss_weight > 0.0:
                         lse = torch.logsumexp(flat_logits, dim=-1)
                         z_loss = (lse.square() * valid_mask).sum() / valid_mask.sum().clamp_min(1)
-                        loss = loss + float(self.config.z_loss_weight) * z_loss
+                        loss = loss + float(self.config.z_loss_weight) * z_loss * eff_aux_scale
                     halt_mask = valid_mask.float()
                 else:
                     per_tok = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100, reduction="none")
@@ -1646,12 +1705,12 @@ class AdharaSRG(nn.Module):
                         ce_loss = (per_tok * w_flat).sum() / w_denom
                     else:
                         ce_loss = flat_logits.sum() * 0.0
-                    loss = ce_loss
+                    loss = ce_loss * float(loss_scale)
                     if self.config.z_loss_weight > 0.0:
                         valid_mask = w_flat > 0
                         lse = torch.logsumexp(flat_logits, dim=-1)
                         z_loss = (lse.square() * valid_mask).sum() / valid_mask.sum().clamp_min(1)
-                        loss = loss + float(self.config.z_loss_weight) * z_loss
+                        loss = loss + float(self.config.z_loss_weight) * z_loss * eff_aux_scale
                     halt_mask = (w_flat > 0).float()
 
                 if train_halt and halt_states:
@@ -1674,7 +1733,7 @@ class AdharaSRG(nn.Module):
                         per_tok_halt = F.binary_cross_entropy_with_logits(h_logit, s_target, reduction="none")
                         halt_losses.append((per_tok_halt * halt_mask).sum() / halt_mask.sum().clamp_min(1.0))
                     halt_loss = torch.stack(halt_losses).mean()
-                    loss = loss + float(halt_loss_weight) * halt_loss
+                    loss = loss + float(halt_loss_weight) * halt_loss * eff_aux_scale
 
         if targets is not None and self.mtp_head is not None and float(self.config.mtp_loss_weight) > 0.0 and seq_len > 1:
             mtp_loss = self.mtp_head.compute_loss(
@@ -1694,11 +1753,7 @@ class AdharaSRG(nn.Module):
                 if loss is None:
                     loss = mtp_loss * float(self.config.mtp_loss_weight)
                 else:
-                    loss = loss * float(loss_scale) + float(self.config.mtp_loss_weight) * mtp_loss
-            elif loss is not None and float(loss_scale) != 1.0:
-                loss = loss * float(loss_scale)
-        elif loss is not None and float(loss_scale) != 1.0:
-            loss = loss * float(loss_scale)
+                    loss = loss + float(self.config.mtp_loss_weight) * mtp_loss
 
         out: dict[str, Any] = {
             "logits": logits,
@@ -1805,19 +1860,22 @@ class AdharaSRG(nn.Module):
         if target_actions is not None:
             flat_ctrl = control_logits.reshape(-1, control_logits.shape[-1]).float()
             flat_act = target_actions.reshape(-1)
-            control_loss = F.cross_entropy(flat_ctrl, flat_act, weight=action_class_weights, ignore_index=-100)
+            if bool((flat_act != -100).any().item()):
+                control_loss = F.cross_entropy(flat_ctrl, flat_act, weight=action_class_weights, ignore_index=-100)
+            else:
+                control_loss = flat_ctrl.sum() * 0.0
             term = float(control_loss_weight) * control_loss
             total_loss = term if total_loss is None else (total_loss + term)
 
         if target_audio_codes is not None and audio_logits is not None:
-            per_cb = [
-                F.cross_entropy(
-                    al.reshape(-1, al.shape[-1]).float(),
-                    target_audio_codes[..., c].reshape(-1),
-                    ignore_index=-100,
-                )
-                for c, al in enumerate(audio_logits)
-            ]
+            per_cb = []
+            for c, al in enumerate(audio_logits):
+                flat_al = al.reshape(-1, al.shape[-1]).float()
+                flat_ac = target_audio_codes[..., c].reshape(-1)
+                if bool((flat_ac != -100).any().item()):
+                    per_cb.append(F.cross_entropy(flat_al, flat_ac, ignore_index=-100))
+                else:
+                    per_cb.append(flat_al.sum() * 0.0)
             audio_loss = torch.stack(per_cb).mean()
             term = float(audio_loss_weight) * audio_loss
             total_loss = term if total_loss is None else (total_loss + term)

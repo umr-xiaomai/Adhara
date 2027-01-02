@@ -189,6 +189,7 @@ def test_checkpoint_statistics_once_per_step_and_backward(monkeypatch):
     x = torch.randint(8, cfg.vocab_size, (2, 9))
     models = [AdharaSRG(cfg), AdharaSRG(cfg)]
     models[1].load_state_dict(models[0].state_dict())
+    final_states = []
     for enabled, model in enumerate(models):
         model.train()
         model.gradient_checkpointing = bool(enabled)
@@ -197,13 +198,13 @@ def test_checkpoint_statistics_once_per_step_and_backward(monkeypatch):
                    model.sequence_ops.usage_ema, model.sequence_ops.balance_bias)
         before = [t.clone() for t in tracked]
         calls = []
-        record = model.unit_pool._update_balance_and_variance_axes
+        record = model.unit_pool.apply_raw_stats
 
         def counted(*args):
             calls.append(1)
             record(*args)
 
-        monkeypatch.setattr(model.unit_pool, "_update_balance_and_variance_axes", counted)
+        monkeypatch.setattr(model.unit_pool, "apply_raw_stats", counted)
         out = model(x, targets=x, update_stats=True)
         queued = len(model._pending_ckpt_stats)
         assert queued == (cfg.n_steps if enabled else 0)
@@ -214,9 +215,12 @@ def test_checkpoint_statistics_once_per_step_and_backward(monkeypatch):
             assert not calls
             assert all(torch.equal(a, b) for a, b in zip(before, tracked))
         model._flush_pending_ckpt_stats()
-        assert len(calls) == cfg.n_steps
+        assert len(calls) == 1
         assert not model._pending_ckpt_stats
         assert all(not torch.equal(a, b) for a, b in zip(before, tracked))
+        final_states.append([t.clone() for t in tracked])
+    for a, b in zip(*final_states):
+        assert torch.allclose(a, b, atol=1e-6)
 
 
 def test_localized_training_labels():

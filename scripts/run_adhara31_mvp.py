@@ -521,14 +521,21 @@ def run_mvp2_jepa_wsv_heads(
     eval_batches: list[dict[str, torch.Tensor]] = []
     train_pair_ids: list[str] = []
     eval_pair_ids: list[str] = []
+    train_content_keys: set[tuple[str, str]] = set()
+    eval_content_keys: set[tuple[str, str]] = set()
     for p in pairs:
         b = _extract_wsv_batch(p, brain.visual_frontend, brain.wsv_heads.label_maps)
+        ckey = (str(p.get("before_path", "")), str(p.get("after_path", "")))
         if p["split"] == "train":
             train_batches.append(b)
             train_pair_ids.append(str(p["pair_id"]))
+            if ckey != ("", ""):
+                train_content_keys.add(ckey)
         else:
             eval_batches.append(b)
             eval_pair_ids.append(str(p["pair_id"]))
+            if ckey != ("", ""):
+                eval_content_keys.add(ckey)
     if not eval_batches:
         if len(train_batches) < 2:
             raise ValueError("WSV training/evaluation requires at least 2 disjoint scene pairs")
@@ -537,8 +544,17 @@ def run_mvp2_jepa_wsv_heads(
         eval_pair_ids = train_pair_ids[-cut:]
         train_batches = train_batches[:-cut]
         train_pair_ids = train_pair_ids[:-cut]
+        train_content_keys.clear()
+        eval_content_keys.clear()
     if not train_batches or not eval_batches:
         raise ValueError(f"WSV split must be non-empty on both sides (train={len(train_batches)}, eval={len(eval_batches)})")
+    overlap_ids = set(train_pair_ids) & set(eval_pair_ids)
+    overlap_content = train_content_keys & eval_content_keys
+    if overlap_ids or overlap_content:
+        raise ValueError(
+            f"WSV train/eval split leakage detected: overlap_pair_ids={sorted(overlap_ids)[:4]}, "
+            f"overlap_image_pairs={len(overlap_content)}"
+        )
 
     extract_sec = round(time.perf_counter() - t0, 2)
 
@@ -560,14 +576,40 @@ def run_mvp2_jepa_wsv_heads(
         zero_vision: bool = False,
         zero_geom: bool = False,
         mask_only: bool = False,
+        presence_only: bool = False,
+        shuffle_vision: bool = False,
     ) -> tuple[list[float], dict[str, dict[str, float]], float]:
+        shuf_rng = random.Random(seed + 997)
+
         def _transform(b: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-            if not zero_vision and not zero_geom and not mask_only:
+            if not (zero_vision or zero_geom or mask_only or presence_only or shuffle_vision):
                 return b
             out_b = dict(b)
             if zero_vision or mask_only:
                 out_b["slot_before"] = torch.zeros_like(b["slot_before"])
                 out_b["slot_after"] = torch.zeros_like(b["slot_after"])
+            if presence_only:
+                # Retain ONLY scalar before/after presence indicators (zero vision & zero box coords).
+                pres_b = (b["slot_before"].abs().sum(dim=-1, keepdim=True) > 0).to(b["slot_before"].dtype)
+                pres_a = (b["slot_after"].abs().sum(dim=-1, keepdim=True) > 0).to(b["slot_after"].dtype)
+                sb = torch.zeros_like(b["slot_before"])
+                sa = torch.zeros_like(b["slot_after"])
+                sb[:, :1] = pres_b
+                sa[:, :1] = pres_a
+                out_b["slot_before"] = sb
+                out_b["slot_after"] = sa
+                out_b["slot_geom"] = torch.zeros_like(b["slot_geom"])
+                out_b["pair_dist"] = torch.zeros_like(b["pair_dist"])
+                out_b["pair_bbox_geom"] = torch.zeros_like(b["pair_bbox_geom"])
+            if shuffle_vision:
+                # Keep real geometry + masks intact, permute visual features across entities in scene.
+                n_e = int(b["slot_before"].shape[0])
+                if n_e > 1:
+                    perm = list(range(n_e))
+                    shuf_rng.shuffle(perm)
+                    idx_t = torch.tensor(perm, device=b["slot_before"].device, dtype=torch.long)
+                    out_b["slot_before"] = b["slot_before"].index_select(0, idx_t)
+                    out_b["slot_after"] = b["slot_after"].index_select(0, idx_t)
             if zero_geom:
                 out_b["slot_geom"] = torch.zeros_like(b["slot_geom"])
                 out_b["pair_dist"] = torch.zeros_like(b["pair_dist"])
@@ -675,6 +717,12 @@ def run_mvp2_jepa_wsv_heads(
     _, mask_only_heads, mask_only_f1 = _train_and_eval_variant(
         _clone_fresh_heads(), train_batches, eval_batches, mask_only=True
     )
+    _, presence_only_heads, presence_only_f1 = _train_and_eval_variant(
+        _clone_fresh_heads(), train_batches, eval_batches, presence_only=True
+    )
+    _, shuffled_vision_heads, shuffled_vision_f1 = _train_and_eval_variant(
+        _clone_fresh_heads(), train_batches, eval_batches, shuffle_vision=True
+    )
 
     save_wsv_heads(
         brain.wsv_heads,
@@ -697,6 +745,8 @@ def run_mvp2_jepa_wsv_heads(
             "geom_only_zero_vision": {"five_head_mean_macro_f1": geom_only_f1, "heads": geom_only_heads},
             "vision_only_zero_geom": {"five_head_mean_macro_f1": vision_only_f1, "heads": vision_only_heads},
             "mask_only_zero_vision_and_geom": {"five_head_mean_macro_f1": mask_only_f1, "heads": mask_only_heads},
+            "presence_only_before_after": {"five_head_mean_macro_f1": presence_only_f1, "heads": presence_only_heads},
+            "shuffled_vision_real_geom": {"five_head_mean_macro_f1": shuffled_vision_f1, "heads": shuffled_vision_heads},
         },
     }
 
@@ -757,9 +807,14 @@ def run_mvp3_t6_hard_occlusion_replay(
         entities=init_entities,
         horizon_margin_mm=12.0,
     )
-    brain.step_world_tick(pkt0, commit_visible_entities=True, steps_override=2)
-    initial_entity_slots = dict(mem.entity_slot_map)
-    actual_cross_entity_overwrites = 0
+    # Count cross-entity evictions across ALL phases: initial registration + 500 distractors + checkpoints.
+    reg_tick = brain.step_world_tick(pkt0, commit_visible_entities=True, steps_override=2)
+    actual_cross_entity_overwrites = int(reg_tick.cross_entity_overwrites)
+
+    # Pre-encode natural query hidden states once for real neural_only_bank.retrieve() Recall@1/@4.
+    query_cache: dict[str, tuple[torch.Tensor, list[int]]] = {}
+    for eid in ground_truth:
+        query_cache[eid] = brain._encode_text_hidden(f"entity={eid} where is {eid} host")
 
     # Stream ALL max(horizons) occlusion frames with real memory commits on every single frame!
     max_h = max(horizons)
@@ -782,13 +837,13 @@ def run_mvp3_t6_hard_occlusion_replay(
             cached_distractor_enc[d_summary] = brain._encode_text_hidden(d_summary)
         d_h, d_span = cached_distractor_enc[d_summary]
 
-        # Track actual cross-entity slot clobbering on EVERY frame (never hardcoded!).
-        before_map = dict(mem.entity_slot_map)
-        mem.commit_entity_state(d_id, d_h, d_span, beta=1.0)
-        neural_only_bank.commit_turn(d_h, d_span, allow_write=True)
-        for tracked_eid, prev_sid in initial_entity_slots.items():
-            if tracked_eid in before_map and mem.entity_slot_map.get(tracked_eid) != prev_sid:
-                actual_cross_entity_overwrites += 1
+        # Authoritative overwrite accounting from every single commit return dict!
+        e_res = mem.commit_entity_state(d_id, d_h, d_span, beta=1.0)
+        if e_res.get("cross_entity_overwrite"):
+            actual_cross_entity_overwrites += 1
+        n_res = neural_only_bank.commit_turn(d_h, d_span, allow_write=True)
+        if n_res.get("overwrote"):
+            neural_only_overwrites += 1
         frames_executed += 1
 
         if frame_idx in horizons:
@@ -810,21 +865,35 @@ def run_mvp3_t6_hard_occlusion_replay(
                 entities=occ_batch,
                 horizon_margin_mm=10.0,
             )
-            brain.step_world_tick(pkt_f, commit_visible_entities=True, steps_override=1)
+            chk_tick = brain.step_world_tick(pkt_f, commit_visible_entities=True, steps_override=1)
+            actual_cross_entity_overwrites += int(chk_tick.cross_entity_overwrites)
 
-            # Evaluate all three baselines genuinely from current packet / banks:
+            # Evaluate all four distinct metrics genuinely:
+            # (1) Stateless WSV, (2) Neural-only storage survival upper bound,
+            # (3) Real neural_only_bank.retrieve() Recall@1 and Recall@4,
+            # (4) Deterministic Adhara3.1 entity_slot_map Recall@1.
             stateless_by_id = {e.track_id: e for e in pkt_f.entities}
             stateless_hits = sum(
                 1 for eid, host in ground_truth.items()
                 if stateless_by_id[eid].present_after and stateless_by_id[eid].host_id == host
             )
             neural_decoded_spans = [brain.tokenizer.decode(sp) for sp in neural_only_bank.slot_spans.values()]
-            neural_hits = sum(
+            neural_survival_hits = sum(
                 1 for eid, host in ground_truth.items()
                 if any((eid in txt and f"host={host}" in txt) for txt in neural_decoded_spans)
             )
+            neural_r1_hits = 0
+            neural_r4_hits = 0
             adhara_hits = 0
             for eid, expected_host in ground_truth.items():
+                q_h, q_ids = query_cache[eid]
+                n_hits = neural_only_bank.retrieve(q_h, query_token_ids=q_ids, top_k=4)
+                decoded_n = [brain.tokenizer.decode(h["token_ids"]) for h in n_hits]
+                if decoded_n and (eid in decoded_n[0] and f"host={expected_host}" in decoded_n[0]):
+                    neural_r1_hits += 1
+                if any((eid in txt and f"host={expected_host}" in txt) for txt in decoded_n):
+                    neural_r4_hits += 1
+
                 t0 = time.perf_counter()
                 rec = brain.lookup_entity_state(eid)
                 t_lookup.append((time.perf_counter() - t0) * 1000.0)
@@ -832,7 +901,9 @@ def run_mvp3_t6_hard_occlusion_replay(
                     adhara_hits += 1
             horizon_results[f"frames_{frame_idx}"] = {
                 "stateless_wsv_recall": round(stateless_hits / n_entities, 4),
-                "neural_only_em_recall": round(neural_hits / n_entities, 4),
+                "neural_only_storage_survival": round(neural_survival_hits / n_entities, 4),
+                "neural_only_retrieve_recall_at_1": round(neural_r1_hits / n_entities, 4),
+                "neural_only_retrieve_recall_at_4": round(neural_r4_hits / n_entities, 4),
                 "adhara31_dual_track_recall": round(adhara_hits / n_entities, 4),
                 "adhara31_hits": f"{adhara_hits}/{n_entities}",
                 "gain_pp": round((adhara_hits - stateless_hits) / n_entities * 100.0, 2),
@@ -840,6 +911,8 @@ def run_mvp3_t6_hard_occlusion_replay(
 
     return {
         "tracked_entities": n_entities,
+        "writable_capacity_slots": int(mem.n_writable),
+        "neural_write_gate_bias_forced": 5.0,
         "frames_executed": frames_executed,
         "identical_template_neural_collisions_without_entity_map": neural_only_collisions,
         "neural_only_actual_overwrites": neural_only_overwrites,
@@ -988,7 +1061,7 @@ def run_mvp5_duplex_safety_and_sse(
     bargein_yield_ok = 0
 
     for i in range(n_safety_trials):
-        brain.duplex_session.reset()
+        brain.reset_session()
         # Put session into active SPEAK state
         brain.duplex_session.step(action_override=DuplexAction.SPEAK)
         hz = brain.horizon_guard.evaluate_step(clearance_mm=0.8, action_delta_mm=(0.2, 0.0, 0.0))
@@ -1001,14 +1074,15 @@ def run_mvp5_duplex_safety_and_sse(
             abstention_reason=hz["abstention_reason"],
         )
         _sync_cuda(device)
+        ts0 = time.perf_counter()
         res = brain.step_world_tick(pkt, commit_visible_entities=False)
         _sync_cuda(device)
-        safety_lat.append(res.duplex.tick_ms)
+        safety_lat.append((time.perf_counter() - ts0) * 1000.0)
         if res.duplex.action == DuplexAction.YIELD and res.duplex.abort_tts and res.safe_hold:
             safety_yield_ok += 1
 
     for i in range(n_bargein_trials):
-        brain.duplex_session.reset()
+        brain.reset_session()
         brain.duplex_session.step(action_override=DuplexAction.SPEAK)
         pkt = WorldStatePacket(
             frame_ts_ms=5000 + i * 80,
@@ -1018,9 +1092,10 @@ def run_mvp5_duplex_safety_and_sse(
             abstention_triggered=False,
         )
         _sync_cuda(device)
+        tb0 = time.perf_counter()
         res = brain.step_world_tick(pkt, user_text="stop", force_interrupt=True, commit_visible_entities=False)
         _sync_cuda(device)
-        bargein_lat.append(res.duplex.tick_ms)
+        bargein_lat.append((time.perf_counter() - tb0) * 1000.0)
         if res.duplex.action == DuplexAction.YIELD and res.duplex.abort_tts:
             bargein_yield_ok += 1
 
@@ -1056,11 +1131,15 @@ def run_mvp5_duplex_safety_and_sse(
         "safety_1mm_yield_rate": f"{safety_yield_ok}/{n_safety_trials}",
         "bargein_yield_rate": f"{bargein_yield_ok}/{n_bargein_trials}",
         "safety_reflex_ms_p50": _percentile(safety_lat, 50.0),
+        "safety_reflex_ms_p95": _percentile(safety_lat, 95.0),
+        "safety_reflex_ms_p99": _percentile(safety_lat, 99.0),
         "bargein_override_ms_p50": _percentile(bargein_lat, 50.0),
+        "bargein_override_ms_p95": _percentile(bargein_lat, 95.0),
+        "bargein_override_ms_p99": _percentile(bargein_lat, 99.0),
         "yield_tick_ms_p50": _percentile(all_yield_lat, 50.0),
         "yield_tick_ms_p95": _percentile(all_yield_lat, 95.0),
         "yield_tick_ms_p99": _percentile(all_yield_lat, 99.0),
-        "within_80ms_budget_p95": _percentile(all_yield_lat, 95.0) <= 80.0,
+        "within_80ms_budget_p95": _percentile(bargein_lat, 95.0) <= 80.0 and _percentile(safety_lat, 95.0) <= 80.0,
         "sse_growth": {
             "grown": bool(split_info.get("grown", can_grow and pages_after > pages_before)),
             "pages_before": pages_before,
@@ -1098,7 +1177,7 @@ def _format_markdown(report: dict[str, Any]) -> str:
         "|---|---|---|",
         f"| **MVP-1 Footprint** | Full-stack Peak VRAM / System-0 Pair Latency / Horizon Rate | `{m1['vram']['peak_gib']:.3f} GiB` / `{m1['system0_pair_ms_median']} ms` / `{m1['horizon_max_hz']} Hz` |",
         f"| **MVP-2 WSV 5 Heads** | 5-Head Mean Macro-F1 (`{m2['train_pairs']} train / {m2['eval_pairs']} eval`) | `{m2['five_head_mean_macro_f1'] * 100:.2f}%` (Change `{m2['heads']['change']['macro_f1']*100:.1f}%`, Type `{m2['heads']['type']['macro_f1']*100:.1f}%`, Rel `{m2['heads']['relation']['macro_f1']*100:.1f}%`) |",
-        f"| **MVP-3 T6-Hard Occlusion** | Long-Occlusion Recall (`{m3['tracked_entities']}` identical-template entities) | Stateless `0.0%` vs **Adhara3.1 `{list(m3['horizons'].values())[-1]['adhara31_dual_track_recall']*100:.1f}%`** (`0` cross-entity overwrites; neural-only collisions: `{m3['identical_template_neural_collisions_without_entity_map']}`) |",
+        f"| **MVP-3 T6-Hard Occlusion** | Long-Occlusion Recall (`{m3['tracked_entities']}` identical-template entities) | Stateless `0.0%` vs **Adhara3.1 `{list(m3['horizons'].values())[-1]['adhara31_dual_track_recall']*100:.1f}%`** (`{m3['adhara31_cross_entity_overwrites']}` cross-entity overwrites; neural-only R@1: `{list(m3['horizons'].values())[-1]['neural_only_retrieve_recall_at_1']*100:.1f}%`, overwrites: `{m3['neural_only_actual_overwrites']}`) |",
         f"| **MVP-4 T10 1-Shot OOD** | 1-Shot Visual Prototype Recognition / Unseen Abstention | `{m4['oneshot_recognition_hits']}` (`{m4['oneshot_recognition_accuracy']*100:.1f}%`) / `{m4['unseen_distractor_abstentions']}` (`{m4['unseen_distractor_abstention_rate']*100:.1f}%`), reg `{m4['registration_latency_ms_mean']} ms` |",
         f"| **MVP-5 Duplex + SSE** | 1 mm Safety & Barge-in `YIELD` P95 / Live SSE `|ΔNLL|` | Safety `{m5['safety_1mm_yield_rate']}`, Barge-in `{m5['bargein_yield_rate']}`, P95 `{m5['yield_tick_ms_p95']} ms` / SSE `{m5['sse_growth']['pages_before']}→{m5['sse_growth']['pages_after']}`p `|ΔNLL|={m5['sse_growth']['delta_nll_abs']}` |",
         "",

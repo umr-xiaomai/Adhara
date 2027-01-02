@@ -180,18 +180,31 @@ class SRGEpisodicMemoryBank(nn.Module):
                 else:
                     self.visual_prototypes[sid_i] = F.normalize(t.reshape(-1), dim=-1, eps=1e-6)
 
-    def _prune_slot_bindings(self, sid: int, *, keep_entity_id: str | None = None) -> None:
-        evicted_other = False
+    def _prune_slot_bindings(self, sid: int, *, keep_entity_id: str | None = None) -> list[str]:
+        evicted: list[str] = []
         for eid, mapped in list(self.entity_slot_map.items()):
             if mapped == sid and eid != keep_entity_id:
                 del self.entity_slot_map[eid]
-                evicted_other = True
-        if keep_entity_id is None or evicted_other:
+                evicted.append(eid)
+        if keep_entity_id is None or evicted:
             self.visual_prototypes.pop(sid, None)
+        return evicted
 
     @staticmethod
     def _proto_views_2d(proto: torch.Tensor) -> torch.Tensor:
         return proto.unsqueeze(0) if proto.ndim == 1 else proto
+
+    @staticmethod
+    def _validate_and_norm_proto(feature: torch.Tensor) -> torch.Tensor:
+        raw = feature.detach().cpu().float()
+        if raw.numel() == 0:
+            raise ValueError("visual prototype feature must be non-empty")
+        if not torch.isfinite(raw).all():
+            raise ValueError("visual prototype feature must contain only finite values")
+        new_views = raw if raw.ndim == 2 else raw.reshape(1, -1)
+        if float(new_views.norm(dim=-1).min().item()) <= 1e-8:
+            raise ValueError("visual prototype feature must have non-zero norm")
+        return F.normalize(new_views, dim=-1, eps=1e-6)
 
     @torch.no_grad()
     def register_visual_prototype(
@@ -210,26 +223,63 @@ class SRGEpisodicMemoryBank(nn.Module):
         sid = int(slot_id)
         if not (0 <= sid < self.n_slots):
             raise ValueError(f"slot_id {sid} out of range [0, {self.n_slots})")
-        raw = feature.detach().cpu().float()
-        if raw.numel() == 0:
-            raise ValueError("visual prototype feature must be non-empty")
-        if not torch.isfinite(raw).all():
-            raise ValueError("visual prototype feature must contain only finite values")
-        new_views = raw if raw.ndim == 2 else raw.reshape(1, -1)
-        new_views = F.normalize(new_views, dim=-1, eps=1e-6)
+        new_views = self._validate_and_norm_proto(feature)
         cap = max(1, int(max_views))
 
         with self._mem_lock:
             if append and sid in self.visual_prototypes:
                 old_views = self._proto_views_2d(self.visual_prototypes[sid])
-                if old_views.shape[-1] == new_views.shape[-1]:
-                    combined = torch.cat([old_views, new_views], dim=0)[-cap:]
-                    self.visual_prototypes[sid] = combined[0] if combined.shape[0] == 1 else combined
-                    return int(combined.shape[0])
+                if old_views.shape[-1] != new_views.shape[-1]:
+                    raise ValueError(
+                        f"visual prototype dimension mismatch on slot {sid}: "
+                        f"existing={old_views.shape[-1]} vs new={new_views.shape[-1]}"
+                    )
+                combined = torch.cat([old_views, new_views], dim=0)[-cap:]
+                self.visual_prototypes[sid] = combined[0] if combined.shape[0] == 1 else combined
+                return int(combined.shape[0])
 
             trimmed = new_views[-cap:]
             self.visual_prototypes[sid] = trimmed[0] if trimmed.shape[0] == 1 else trimmed
             return int(trimmed.shape[0])
+
+    @torch.no_grad()
+    def add_entity_visual_view(
+        self,
+        entity_id: str,
+        feature: torch.Tensor,
+        *,
+        max_views: int = 8,
+    ) -> int:
+        """Atomically look up ``entity_id`` and append a visual prototype view under one lock."""
+        eid = str(entity_id).strip()
+        new_views = self._validate_and_norm_proto(feature)
+        cap = max(1, int(max_views))
+        with self._mem_lock:
+            sid = self.entity_slot_map.get(eid)
+            if sid is None:
+                raise KeyError(f"unknown track_id {eid!r}; call register_unknown_object first")
+            if sid in self.visual_prototypes:
+                old_views = self._proto_views_2d(self.visual_prototypes[sid])
+                if old_views.shape[-1] != new_views.shape[-1]:
+                    raise ValueError(
+                        f"visual prototype dimension mismatch on entity {eid!r} (slot {sid}): "
+                        f"existing={old_views.shape[-1]} vs new={new_views.shape[-1]}"
+                    )
+                combined = torch.cat([old_views, new_views], dim=0)[-cap:]
+                self.visual_prototypes[sid] = combined[0] if combined.shape[0] == 1 else combined
+                return int(combined.shape[0])
+            trimmed = new_views[-cap:]
+            self.visual_prototypes[sid] = trimmed[0] if trimmed.shape[0] == 1 else trimmed
+            return int(trimmed.shape[0])
+
+    @torch.no_grad()
+    def lookup_entity_span(self, entity_id: str) -> list[int] | None:
+        """Atomically look up the token span bound to ``entity_id`` under the memory lock."""
+        with self._mem_lock:
+            sid = self.entity_slot_map.get(str(entity_id))
+            if sid is None or sid not in self.slot_spans:
+                return None
+            return list(self.slot_spans[sid])
 
     @torch.no_grad()
     def commit_entity_state(
@@ -252,7 +302,16 @@ class SRGEpisodicMemoryBank(nn.Module):
         """
         eid = str(entity_id).strip()
         if not eid or not span_token_ids:
-            return {"wrote": False, "slot_id": -1, "overwrote": False, "entity_id": eid}
+            return {
+                "wrote": False,
+                "slot_id": -1,
+                "overwrote": False,
+                "cross_entity_overwrite": False,
+                "evicted_entity_id": None,
+                "entity_id": eid,
+            }
+        # Validate prototype BEFORE mutating any bank state so invalid inputs never leave partial writes.
+        normed_proto = self._validate_and_norm_proto(visual_prototype) if visual_prototype is not None else None
 
         prop = self.propose_write(h_seq, token_mask=token_mask)
         key = prop["key"][0].to(device=self.keys.device, dtype=torch.float32)
@@ -283,7 +342,14 @@ class SRGEpisodicMemoryBank(nn.Module):
                     w_occ = self.writable_mask & self.slot_occupied
                     occ_ids = torch.nonzero(w_occ, as_tuple=False).squeeze(-1)
                     if occ_ids.numel() == 0:
-                        return {"wrote": False, "slot_id": -1, "overwrote": False, "entity_id": eid}
+                        return {
+                            "wrote": False,
+                            "slot_id": -1,
+                            "overwrote": False,
+                            "cross_entity_overwrite": False,
+                            "evicted_entity_id": None,
+                            "entity_id": eid,
+                        }
                     bound = set(self.entity_slot_map.values())
                     non_entity = [int(i) for i in occ_ids.tolist() if int(i) not in bound]
                     cand_ids = (
@@ -296,7 +362,25 @@ class SRGEpisodicMemoryBank(nn.Module):
                     chosen_sid = int(cand_ids[min_pos].item())
                     overwrote = True
 
-            self._prune_slot_bindings(chosen_sid, keep_entity_id=eid)
+            # Pre-check append dimension compatibility before mutating state.
+            existing_proto = (
+                carried_proto
+                if carried_proto is not None
+                else (self.visual_prototypes.get(chosen_sid) if same_entity_update else None)
+            )
+            if (
+                normed_proto is not None
+                and append_visual_prototype
+                and existing_proto is not None
+            ):
+                old_v = self._proto_views_2d(existing_proto)
+                if old_v.shape[-1] != normed_proto.shape[-1]:
+                    raise ValueError(
+                        f"visual prototype dimension mismatch on entity {eid!r}: "
+                        f"existing={old_v.shape[-1]} vs new={normed_proto.shape[-1]}"
+                    )
+
+            evicted_eids = self._prune_slot_bindings(chosen_sid, keep_entity_id=eid)
             self.keys.data[chosen_sid].copy_(key.to(self.keys.dtype))
             self.slot_occupied[chosen_sid] = True
             self.active_mask[chosen_sid] = True
@@ -306,21 +390,31 @@ class SRGEpisodicMemoryBank(nn.Module):
             if carried_proto is not None:
                 self.visual_prototypes[chosen_sid] = carried_proto
                 same_entity_update = True
-            if visual_prototype is not None:
-                self.register_visual_prototype(
-                    chosen_sid,
-                    visual_prototype,
-                    append=bool(append_visual_prototype and same_entity_update),
-                    max_views=max_visual_views,
-                )
+            num_views = 0
+            if normed_proto is not None:
+                cap = max(1, int(max_visual_views))
+                if append_visual_prototype and same_entity_update and chosen_sid in self.visual_prototypes:
+                    old_v = self._proto_views_2d(self.visual_prototypes[chosen_sid])
+                    combined = torch.cat([old_v, normed_proto], dim=0)[-cap:]
+                    self.visual_prototypes[chosen_sid] = combined[0] if combined.shape[0] == 1 else combined
+                    num_views = int(combined.shape[0])
+                else:
+                    trimmed = normed_proto[-cap:]
+                    self.visual_prototypes[chosen_sid] = trimmed[0] if trimmed.shape[0] == 1 else trimmed
+                    num_views = int(trimmed.shape[0])
+            elif chosen_sid in self.visual_prototypes:
+                num_views = int(self._proto_views_2d(self.visual_prototypes[chosen_sid]).shape[0])
             has_proto = chosen_sid in self.visual_prototypes
         return {
             "wrote": True,
             "committed": 1,
             "slot_id": chosen_sid,
             "overwrote": overwrote,
+            "cross_entity_overwrite": bool(evicted_eids),
+            "evicted_entity_id": evicted_eids[0] if evicted_eids else None,
             "entity_id": eid,
             "has_visual_prototype": has_proto,
+            "num_views": num_views,
         }
 
     @torch.no_grad()
@@ -332,13 +426,19 @@ class SRGEpisodicMemoryBank(nn.Module):
         min_cosine: float = 0.65,
         min_margin: float = 0.05,
         centered: bool = True,
+        min_raw_cosine: float = 0.0,
+        view_agg: str = "max",
+        view_count_penalty: float = 0.0,
     ) -> dict[str, Any]:
         """Match a shallow visual crop vector against registered prototypes with margin abstention.
 
         When ``centered=True`` and at least three prototypes are registered, subtracts the
         registered-bank centroid (strictly leak-free, computed only over stored prototypes)
         before L2 normalization to remove frozen ViT/V-JEPA 2 feature-cone anisotropy without
-        collapsing 2-prototype banks onto a degenerate 1D antipodal axis.
+        collapsing 2-prototype banks onto a degenerate 1D antipodal axis. Supports optional
+        ``min_raw_cosine`` dual-gating, multi-view aggregation (``max``, ``top2_mean``,
+        ``hybrid``, ``mean``), and ``view_count_penalty`` (``beta * ln(m)``) to control
+        unseen OOD false-accept inflation as registered view count grows.
         """
         if not self.visual_prototypes:
             return {
@@ -348,6 +448,7 @@ class SRGEpisodicMemoryBank(nn.Module):
                 "slot_id": -1,
                 "entity_id": None,
                 "cosine": 0.0,
+                "raw_cosine": 0.0,
                 "margin": 0.0,
                 "centered": False,
                 "token_ids": [],
@@ -362,6 +463,7 @@ class SRGEpisodicMemoryBank(nn.Module):
                 "slot_id": -1,
                 "entity_id": None,
                 "cosine": 0.0,
+                "raw_cosine": 0.0,
                 "margin": 0.0,
                 "centered": False,
                 "token_ids": [],
@@ -384,12 +486,32 @@ class SRGEpisodicMemoryBank(nn.Module):
                 "slot_id": -1,
                 "entity_id": None,
                 "cosine": 0.0,
+                "raw_cosine": 0.0,
                 "margin": 0.0,
                 "centered": False,
                 "token_ids": [],
                 "candidates": [],
             }
 
+        def _agg_scores(sims: torch.Tensor) -> float:
+            m = int(sims.numel())
+            if m <= 1:
+                base = float(sims.max().item())
+            elif view_agg == "mean":
+                base = float(sims.mean().item())
+            elif view_agg == "top2_mean":
+                base = float(torch.topk(sims, k=min(2, m)).values.mean().item())
+            elif view_agg == "hybrid":
+                base = 0.65 * float(sims.max().item()) + 0.35 * float(sims.mean().item())
+            elif view_agg == "max":
+                base = float(sims.max().item())
+            else:
+                raise ValueError(f"unsupported view_agg={view_agg!r}")
+            if float(view_count_penalty) > 0.0 and m > 1:
+                base -= float(view_count_penalty) * math.log(float(m))
+            return base
+
+        raw_by_sid: dict[int, float] = {sid: _agg_scores(torch.matmul(views, q)) for sid, views in valid_items}
         use_centered = False
         scored: list[tuple[float, int]] = []
         if centered and len(valid_items) >= 3:
@@ -407,31 +529,39 @@ class SRGEpisodicMemoryBank(nn.Module):
                         valid_center = False
                         break
                     v_n = F.normalize(v_c, dim=-1, eps=1e-6)
-                    best_view_cos = float(torch.matmul(v_n, q_n).max().item())
-                    tmp_scored.append((best_view_cos, sid))
+                    tmp_scored.append((_agg_scores(torch.matmul(v_n, q_n)), sid))
                 if valid_center:
                     scored = tmp_scored
                     use_centered = True
         if not scored:
-            scored = [(float(torch.matmul(views, q).max().item()), sid) for sid, views in valid_items]
+            scored = [(raw_by_sid[sid], sid) for sid, _ in valid_items]
 
         scored.sort(key=lambda item: item[0], reverse=True)
         # Compute runner-up margin BEFORE slicing top_k so top_k=1 never disables low-margin abstention.
         best_cos, best_sid = scored[0]
+        best_raw = float(raw_by_sid[best_sid])
         has_runner_up = len(scored) > 1
         second_cos = scored[1][0] if has_runner_up else -1.0
         margin = (best_cos - second_cos) if has_runner_up else best_cos
-        abstained = (
-            (not math.isfinite(best_cos))
-            or (best_cos < float(min_cosine))
-            or (has_runner_up and ((not math.isfinite(margin)) or margin < float(min_margin)))
-        )
+        raw_fail = float(min_raw_cosine) > 0.0 and ((not math.isfinite(best_raw)) or best_raw < float(min_raw_cosine))
+        cos_fail = (not math.isfinite(best_cos)) or (best_cos < float(min_cosine))
+        margin_fail = has_runner_up and ((not math.isfinite(margin)) or margin < float(min_margin))
+        abstained = cos_fail or raw_fail or margin_fail
+        reason = None
+        if abstained:
+            if cos_fail:
+                reason = "low_cosine"
+            elif raw_fail:
+                reason = "low_raw_cosine"
+            else:
+                reason = "low_margin"
         top_list = scored[: max(1, int(top_k))]
         candidates = [
             {
                 "slot_id": sid,
                 "entity_id": rev_entity.get(sid),
                 "cosine": float(cos),
+                "raw_cosine": float(raw_by_sid[sid]),
                 "token_ids": list(span_snap.get(sid, ())),
             }
             for cos, sid in top_list
@@ -439,10 +569,11 @@ class SRGEpisodicMemoryBank(nn.Module):
         return {
             "matched": not abstained,
             "abstained": abstained,
-            "reason": None if not abstained else ("low_cosine" if (not math.isfinite(best_cos) or best_cos < float(min_cosine)) else "low_margin"),
+            "reason": reason,
             "slot_id": -1 if abstained else best_sid,
             "entity_id": None if abstained else rev_entity.get(best_sid),
             "cosine": float(best_cos),
+            "raw_cosine": best_raw,
             "margin": float(margin),
             "centered": use_centered,
             "token_ids": [] if abstained else list(span_snap.get(best_sid, ())),
@@ -622,9 +753,14 @@ class SRGEpisodicMemoryBank(nn.Module):
         min_cosine: float | None = None,
     ) -> list[dict[str, Any]]:
         """Coarse-to-fine neural-gated IDF hybrid retrieval with null-sink abstention."""
-        valid_mask = self.active_mask & self.slot_occupied
-        if not self.slot_spans or not bool(valid_mask.any().item()):
-            return []
+        with self._mem_lock:
+            valid_mask = (self.active_mask & self.slot_occupied).clone()
+            if not self.slot_spans or not bool(valid_mask.any().item()):
+                return []
+            keys_snap = self.keys.detach().float().clone()
+            betas_snap = self.slot_betas.detach().float().clone()
+            spans_snap = {sid: list(sp) for sid, sp in self.slot_spans.items()}
+            null_val = float(self.null_logit.detach().float().item())
 
         k_req = self.top_k if top_k is None else int(top_k)
         w_thr = self.min_weight if min_weight is None else float(min_weight)
@@ -632,24 +768,39 @@ class SRGEpisodicMemoryBank(nn.Module):
         lex_alpha = self.hybrid_lexical_weight
         k_cand = min(int(valid_mask.sum().item()), max(k_req, self.candidate_top_k))
 
-        q_flat = F.normalize(q_vec.reshape(1, self.key_dim).to(self.keys.device, dtype=torch.float32), dim=-1, eps=1e-6)
-        k_norm = F.normalize(self.keys.float(), dim=-1, eps=1e-6)
+        q_flat = F.normalize(q_vec.reshape(1, self.key_dim).to(keys_snap.device, dtype=torch.float32), dim=-1, eps=1e-6)
+        k_norm = F.normalize(keys_snap, dim=-1, eps=1e-6)
         raw_cos = (q_flat @ k_norm.T).masked_fill(~valid_mask, -1e9)
         top_cos, top_idx = torch.topk(raw_cos, k=k_cand, dim=-1)
 
         raw_cands = [
             (int(sid), float(cos))
             for sid, cos in zip(top_idx[0].tolist(), top_cos[0].tolist())
-            if int(sid) in self.slot_spans and float(cos) >= c_thr
+            if int(sid) in spans_snap and float(cos) >= c_thr
         ]
         if not raw_cands:
             return []
 
-        lex_map = (
-            self._lexical_overlap_scores(query_token_ids, [sid for sid, _ in raw_cands])
-            if (lex_alpha > 0.0 and query_token_ids)
-            else {}
-        )
+        lex_map: dict[int, float] = {}
+        if lex_alpha > 0.0 and query_token_ids:
+            q_feats = self._token_features(query_token_ids)
+            if q_feats:
+                n_docs = len(spans_snap)
+                df: dict[tuple[int, ...], int] = {f: 0 for f in q_feats}
+                cand_feats: dict[int, set[tuple[int, ...]]] = {}
+                cand_set = {sid for sid, _ in raw_cands}
+                for sid, span in spans_snap.items():
+                    s_feats = self._token_features(span)
+                    hit = q_feats & s_feats
+                    for f in hit:
+                        df[f] += 1
+                    if sid in cand_set:
+                        cand_feats[sid] = hit
+                idf = {f: math.log(1.0 + (n_docs - c + 0.5) / (c + 0.5)) for f, c in df.items()}
+                denom = sum(idf.values())
+                if denom > 1e-8:
+                    lex_map = {sid: sum(idf[f] for f in cand_feats.get(sid, ())) / denom for sid, _ in raw_cands}
+
         scored = []
         for sid, cos in raw_cands:
             lex = float(lex_map.get(sid, 0.0))
@@ -658,10 +809,9 @@ class SRGEpisodicMemoryBank(nn.Module):
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         top_scored = scored[: max(1, k_req)]
 
-        null_val = float(self.null_logit.detach().float().item())
         logits_list = []
         for eff_cos, _cos, _lex, sid in top_scored:
-            beta_s = max(1e-4, min(1.0, float(self.slot_betas[sid].detach().float().item())))
+            beta_s = max(1e-4, min(1.0, float(betas_snap[sid].item())))
             logits_list.append(eff_cos * _EPISODIC_LOGIT_SCALE + math.log(beta_s))
         weights = F.softmax(torch.tensor(logits_list + [null_val], dtype=torch.float32), dim=-1)[:-1].tolist()
 
@@ -675,7 +825,7 @@ class SRGEpisodicMemoryBank(nn.Module):
                         "cosine": float(cos),
                         "lexical": float(lex),
                         "hybrid_score": float(eff_cos),
-                        "token_ids": list(self.slot_spans[sid]),
+                        "token_ids": list(spans_snap[sid]),
                     }
                 )
         results.sort(key=lambda item: (float(item["weight"]), float(item["cosine"])), reverse=True)
