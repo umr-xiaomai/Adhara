@@ -128,6 +128,10 @@ def unwrap_fsdp_model(network, model, device):
             fresh.load_routing_overrides(routing_overrides)
             fresh.to(device)
             fresh.train(was_training)
+            # P1-R6-04C: Permanently retire the superseded memory instance BEFORE releasing
+            # freeze_writes so paused threads waiting on old._mem_lock can never silently write
+            # to the discarded object after ownership moves to fresh!
+            ep_mem.retire_forever()
             model.__dict__.clear()
             model.__dict__.update(fresh.__dict__)
             return model
@@ -268,7 +272,7 @@ def sync_and_flush_routing_stats(model, *, advance_pair_ttl: bool = True) -> int
             oja_step,
             cached_keys,
             int(raw["k_eff"]),
-            exact_quota_split=bool(getattr(model, "_quota_matched_unit_routing", False)),
+            exact_quota_split=model._uses_exact_unit_quota_split(),
         )
 
     unbound = 0
@@ -381,54 +385,86 @@ def save_training(config, model, optimizer, scaler, rng, stream, step, losses, e
         optim_state = optimizer.state_dict()
         opt_names = _optimizer_names(model, optimizer)
 
-    # P1-R6-04B: Check episodic_memory mutation conflict across ALL ranks via all_reduce(MAX)
-    # BEFORE writing or calling dist.barrier() so every rank aborts symmetrically without deadlock!
-    ep_snap = model.episodic_memory.export_atomic_snapshot() if model.episodic_memory is not None else None
+    # P1-R6-04B / P1-R7-03: Check snapshot errors AND episodic_memory mutation conflicts across ALL
+    # ranks via collective reduction BEFORE disk write / barrier so no rank ever deadlocks!
+    ep_snap = None
+    snap_exc: Exception | None = None
+    snap_err_msg: str | None = None
+    if model.episodic_memory is not None:
+        try:
+            ep_snap = model.episodic_memory.export_atomic_snapshot()
+        except Exception as exc:
+            snap_exc = exc
+            snap_err_msg = f"rank {rank}: {type(exc).__name__}: {exc}"
     local_conflict = int(
         fsdp_mode
         and ep_snap is not None
         and ep_ver_before is not None
         and ep_snap["mutation_version"] != ep_ver_before
     )
-    if fsdp_mode and world > 1:
-        c_t = torch.tensor([local_conflict], device=device, dtype=torch.int32)
-        dist.all_reduce(c_t, op=dist.ReduceOp.MAX)
-        local_conflict = int(c_t.item())
+    local_snap_err = int(snap_exc is not None)
+    if world > 1:
+        status_t = torch.tensor([local_conflict, local_snap_err], device=device, dtype=torch.int32)
+        dist.all_reduce(status_t, op=dist.ReduceOp.MAX)
+        global_conflict = int(status_t[0].item())
+        global_snap_err = int(status_t[1].item())
+        if global_snap_err != 0:
+            err_list: list[str | None] = [None] * world
+            dist.all_gather_object(err_list, snap_err_msg)
+            if snap_exc is not None:
+                raise snap_exc
+            first_msg = next((m for m in err_list if m), "unknown snapshot error")
+            raise RuntimeError(f"episodic_memory snapshot failed in save_training ({first_msg})")
+        local_conflict = global_conflict
+    elif snap_exc is not None:
+        raise snap_exc
     if local_conflict != 0:
         raise RuntimeError("concurrent episodic_memory mutation detected during FSDP save_training gather")
 
+    write_exc: Exception | None = None
+    write_err: list[str | None] = [None]
     if rank == 0:
-        path = Path(config.checkpoint_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        ep_spans = None
-        ep_meta = None
-        if ep_snap is not None:
-            if not fsdp_mode:
-                for k_ep, v_ep in ep_snap["state_dict"].items():
-                    state_dict[f"episodic_memory.{k_ep}"] = v_ep
-            ep_spans = ep_snap["spans"]
-            ep_meta = ep_snap["meta"]
-        payload = dict(format="srg_training_v1", config=model.config.to_dict(), settings=_settings(config),
-                       world_size=world,
-                       global_batch_sequences=world * int(config.batch_size) * int(config.grad_accum),
-                       num_pages=model.unit_pool.num_pages, state_dict=state_dict,
-                       num_children=len(model.unit_pool.bifurcation_children),
-                       optimizer_names=opt_names,
-                       fsdp=fsdp_mode,
-                       int8_frozen_pages=[p.is_int8_frozen for p in model.unit_pool.pages],
-                       routing_overrides=model.export_routing_overrides(),
-                       writer=model.online_write_trained, optimizer=optim_state,
-                       scaler=scaler.state_dict(), step=step, ranks=ranks, losses=losses, events=events)
-        if ep_spans is not None:
-            payload["episodic_spans"] = ep_spans
-            payload["episodic_meta"] = ep_meta
-        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
-            target = Path(folder) / "state.pt"
-            with target.open("wb") as output:
-                torch.save(payload, output)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(target, path)
+        try:
+            path = Path(config.checkpoint_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            ep_spans = None
+            ep_meta = None
+            if ep_snap is not None:
+                if not fsdp_mode:
+                    for k_ep, v_ep in ep_snap["state_dict"].items():
+                        state_dict[f"episodic_memory.{k_ep}"] = v_ep
+                ep_spans = ep_snap["spans"]
+                ep_meta = ep_snap["meta"]
+            payload = dict(format="srg_training_v1", config=model.config.to_dict(), settings=_settings(config),
+                           world_size=world,
+                           global_batch_sequences=world * int(config.batch_size) * int(config.grad_accum),
+                           num_pages=model.unit_pool.num_pages, state_dict=state_dict,
+                           num_children=len(model.unit_pool.bifurcation_children),
+                           optimizer_names=opt_names,
+                           fsdp=fsdp_mode,
+                           int8_frozen_pages=[p.is_int8_frozen for p in model.unit_pool.pages],
+                           routing_overrides=model.export_routing_overrides(),
+                           writer=model.online_write_trained, optimizer=optim_state,
+                           scaler=scaler.state_dict(), step=step, ranks=ranks, losses=losses, events=events)
+            if ep_spans is not None:
+                payload["episodic_spans"] = ep_spans
+                payload["episodic_meta"] = ep_meta
+            with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+                target = Path(folder) / "state.pt"
+                with target.open("wb") as output:
+                    torch.save(payload, output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(target, path)
+        except Exception as exc:
+            write_exc = exc
+            write_err[0] = f"{type(exc).__name__}: {exc}"
+    if world > 1:
+        dist.broadcast_object_list(write_err, src=0)
+    if write_err[0] is not None:
+        if write_exc is not None:
+            raise write_exc
+        raise RuntimeError(f"save_training failed on rank 0: {write_err[0]}")
     if world > 1:
         dist.barrier()
 

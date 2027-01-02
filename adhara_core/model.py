@@ -866,6 +866,7 @@ class AdharaSRG(nn.Module):
         need_cache: bool = True,
         key_cache: list[torch.Tensor] | None = None,
         valid_trace: list[torch.Tensor] | None = None,
+        usage_trace: list[torch.Tensor] | None = None,
         x_anchor: torch.Tensor | None = None,
         step_idx: int = 0,
         pos_offset: int = 0,
@@ -931,6 +932,7 @@ class AdharaSRG(nn.Module):
             if (fix_unit_ids or unif_unit_g)
             else (None, None)
         )
+        sel_valid_out: list[torch.Tensor] = []
         dx_pool, dr_pool, next_unit_damp, unit_ids, unit_gates = self.unit_pool.forward_step(
             x_for_pool,
             routing_state,
@@ -944,13 +946,20 @@ class AdharaSRG(nn.Module):
             exact_quota_split=quota_unit,
             fixed_members=fixed_members, member_trace=execution,
             key_cache=key_cache,
+            valid_mask_out=sel_valid_out,
             active_token_mask=active_token_mask,
             precomputed_keys=precomputed_keys,
             precomputed_keys_lowp=precomputed_keys_lowp,
             packed_weights=packed_weights,
         )
+        # P1-R7-02: Strictly separate raw selection_valid_mask (for exact gradient-checkpointing
+        # recompute parity) from effective_usage_mask (valid_sel & gate > 0, for stats & trace).
+        sel_valid = sel_valid_out[0] if sel_valid_out else torch.ones_like(unit_ids, dtype=torch.bool)
+        eff_usage = sel_valid & (unit_gates.detach() > 0.0)
         if valid_trace is not None:
-            valid_trace.append((unit_gates.detach() > 0))
+            valid_trace.append(sel_valid)
+        if usage_trace is not None:
+            usage_trace.append(eff_usage)
 
         # Scale steady residual core consistently with active routing depth for clean step extrapolation
         depth_ratio = math.sqrt(float(self.config.n_steps) / max(1.0, float(n_steps_active)))
@@ -1157,6 +1166,14 @@ class AdharaSRG(nn.Module):
         gates = torch.full((bsz, seq_len, idx.shape[-1]), 1.0 / float(idx.shape[-1]), device=device, dtype=torch.float32)
         return idx, gates
 
+    def _uses_exact_unit_quota_split(self) -> bool:
+        """Whether active routing mode enforces an exact dual-pool quota split (P1-R6-02)."""
+        return bool(
+            getattr(self, "_quota_matched_unit_routing", False)
+            or getattr(self, "_fixed_unit_routing", False)
+            or getattr(self, "_fixed_unit_ids_only", False)
+        )
+
     @torch.no_grad()
     def _flush_pending_ckpt_stats(self) -> None:
         raw = self._extract_pending_raw_stats()
@@ -1171,7 +1188,7 @@ class AdharaSRG(nn.Module):
             raw["oja_step"],
             raw["all_keys"],
             int(raw["k_eff"]),
-            exact_quota_split=bool(getattr(self, "_quota_matched_unit_routing", False)),
+            exact_quota_split=self._uses_exact_unit_quota_split(),
         )
 
     def forward(
@@ -1355,6 +1372,7 @@ class AdharaSRG(nn.Module):
 
         trace_ops: list[torch.Tensor] = []
         trace_units: list[torch.Tensor] = []
+        trace_unit_usage: list[torch.Tensor] = []
         trace_members, trace_probes = [], []
         trace_routes: list[torch.Tensor] = []
         steps_executed = 0
@@ -1434,6 +1452,7 @@ class AdharaSRG(nn.Module):
                             [] if (is_initial_pass and do_stats and self._pending_ckpt_keys is None) else None
                         )
                         v_tr: list[torch.Tensor] = []
+                        u_tr: list[torch.Tensor] = []
                         if self.step_attn_res is not None:
                             xc = self.step_attn_res.aggregate_step(hb, part, cur_ib, step)
                         xc_next, rc_next, od, ud, _, op_ids, unit_ids, dispatch, members, _ = self._run_step(
@@ -1456,6 +1475,7 @@ class AdharaSRG(nn.Module):
                             need_cache=False,
                             key_cache=step_keys,
                             valid_trace=v_tr,
+                            usage_trace=u_tr,
                             x_anchor=(anc_in if self.input_inj_proj is not None else None),
                             step_idx=step,
                             pos_offset=past_len,
@@ -1475,10 +1495,11 @@ class AdharaSRG(nn.Module):
                         if step_keys:
                             self._pending_ckpt_keys = step_keys[0]
                         if is_initial_pass:
-                            u_val = v_tr[0] if v_tr else torch.ones_like(unit_ids, dtype=torch.bool)
-                            _routes.append((op_ids.detach(), unit_ids.detach(), members.detach(), u_val))
+                            sel_val = v_tr[0] if v_tr else torch.ones_like(unit_ids, dtype=torch.bool)
+                            eff_val = u_tr[0] if u_tr else sel_val
+                            _routes.append((op_ids.detach(), unit_ids.detach(), members.detach(), sel_val))
                             if do_stats:
-                                self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach(), u_val))
+                                self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach(), eff_val))
                         rc, accum = advance(rc_next, accum, step)
                         if is_initial_pass and train_halt and (step + 1) >= min_halt_step and (step + 1) < n_steps:
                             with torch.no_grad():
@@ -1537,11 +1558,12 @@ class AdharaSRG(nn.Module):
                         _sr=step_route,
                         _s: int = s,
                     ) -> tuple[torch.Tensor, ...]:
-                        f_op, f_unit, f_member, f_valid = _sr[0] if _sr else (None, None, None, None)
+                        f_op, f_unit, f_member, f_valid = _sr[0][:4] if _sr else (None, None, None, None)
                         step_keys: list[torch.Tensor] | None = (
                             [] if (not _sr and do_stats and self._pending_ckpt_keys is None) else None
                         )
                         v_tr: list[torch.Tensor] = []
+                        u_tr: list[torch.Tensor] = []
                         res = self._run_step(
                             x_in,
                             r_in,
@@ -1562,6 +1584,7 @@ class AdharaSRG(nn.Module):
                             need_cache=False,
                             key_cache=step_keys,
                             valid_trace=v_tr,
+                            usage_trace=u_tr,
                             x_anchor=(anc_in if self.input_inj_proj is not None else None),
                             step_idx=_s,
                             pos_offset=past_len,
@@ -1569,15 +1592,16 @@ class AdharaSRG(nn.Module):
                         if step_keys:
                             self._pending_ckpt_keys = step_keys[0]
                         if not _sr:
-                            u_val = v_tr[0] if v_tr else torch.ones_like(res[6], dtype=torch.bool)
-                            _sr.append((res[5].detach(), res[6].detach(), res[8].detach(), u_val))
+                            sel_val = v_tr[0] if v_tr else torch.ones_like(res[6], dtype=torch.bool)
+                            eff_val = u_tr[0] if u_tr else sel_val
+                            _sr.append((res[5].detach(), res[6].detach(), res[8].detach(), sel_val, eff_val))
                         return res
 
                     anc_arg = x_anchor if x_anchor is not None else x.new_zeros(())
                     x_next, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch, members, probes = grad_checkpoint(
                         _one_step, x_step_in, routing_state, op_damping, unit_damping, anc_arg, use_reentrant=False
                     )
-                    step_unit_valid = step_route[0][3] if step_route else None
+                    step_unit_usage = step_route[0][4] if step_route else None
                     if self.step_attn_res is not None:
                         delta_x = x_next - x_step_in
                         ar_partial = delta_x if ar_in_block == 0 else (ar_partial + delta_x)
@@ -1592,7 +1616,7 @@ class AdharaSRG(nn.Module):
                     step_keys: list[torch.Tensor] | None = (
                         [] if (do_stats and self._pending_ckpt_keys is None and pre_keys is None) else None
                     )
-                    v_tr_plain: list[torch.Tensor] = []
+                    u_tr_plain: list[torch.Tensor] = []
                     x_next, r_next, next_od, next_ud, new_sc, op_ids, unit_ids, dispatch, members, probes = self._run_step(
                         x_step_in,
                         routing_state,
@@ -1608,7 +1632,7 @@ class AdharaSRG(nn.Module):
                         has_doc_boundary=has_doc_boundary,
                         need_cache=use_cache,
                         key_cache=step_keys,
-                        valid_trace=v_tr_plain,
+                        usage_trace=u_tr_plain,
                         x_anchor=x_anchor,
                         step_idx=s,
                         pos_offset=past_len,
@@ -1617,7 +1641,7 @@ class AdharaSRG(nn.Module):
                         precomputed_keys_lowp=pre_keys_lowp,
                         packed_weights=packed_w,
                     )
-                    step_unit_valid = v_tr_plain[0] if v_tr_plain else None
+                    step_unit_usage = u_tr_plain[0] if u_tr_plain else None
                     if do_stats and self._pending_ckpt_keys is None:
                         if pre_keys is not None:
                             self._pending_ckpt_keys = pre_keys.detach()
@@ -1642,7 +1666,7 @@ class AdharaSRG(nn.Module):
                     else:
                         x, routing_state, op_damping, unit_damping = x_next, r_next, next_od, next_ud
                 if do_stats:
-                    u_val = step_unit_valid if step_unit_valid is not None else torch.ones_like(unit_ids, dtype=torch.bool)
+                    u_val = step_unit_usage if step_unit_usage is not None else torch.ones_like(unit_ids, dtype=torch.bool)
                     self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach(), u_val))
                 if record_trace and return_hidden:
                     trace_routes.append(dispatch.detach().cpu())
@@ -1680,6 +1704,9 @@ class AdharaSRG(nn.Module):
                 if record_trace:
                     trace_ops.append(op_ids.detach().cpu())
                     trace_units.append(unit_ids.detach().cpu())
+                    trace_unit_usage.append(
+                        (step_unit_usage if step_unit_usage is not None else torch.ones_like(unit_ids, dtype=torch.bool)).detach().cpu()
+                    )
                     trace_members.append(members.detach().cpu())
                     if probes is not None:
                         trace_probes.append(probes.cpu())
@@ -1908,7 +1935,7 @@ class AdharaSRG(nn.Module):
                 out["emissions"] = torch.stack(emissions, dim=2)
                 out["depth_weights"] = weights
         if record_trace:
-            out["trace"] = self._summarize_trace(trace_ops, trace_units)
+            out["trace"] = self._summarize_trace(trace_ops, trace_units, trace_unit_usage=trace_unit_usage)
             out["trace"]["member_tensor"] = torch.stack(trace_members)
             if trace_probes:
                 out["trace"]["local_probes"] = torch.stack(trace_probes)
@@ -2015,23 +2042,34 @@ class AdharaSRG(nn.Module):
     def _summarize_trace(
         trace_ops: list[torch.Tensor],
         trace_units: list[torch.Tensor],
+        *,
+        trace_unit_usage: list[torch.Tensor] | None = None,
     ) -> dict[str, Any]:
-        """Compute reproducible routing topology metrics from recorded step traces."""
+        """Compute reproducible routing topology metrics from recorded step traces (excluding zero-gate padded IDs)."""
         n_steps = len(trace_units)
         if n_steps == 0:
             return {"steps": 0, "revisit_rate": 0.0, "seq_op_paths": [], "unit_paths": []}
         unit_stack = torch.stack(trace_units, dim=0)
         op_stack = torch.stack(trace_ops, dim=0)
+        usage_stack = (
+            torch.stack(trace_unit_usage, dim=0)
+            if (trace_unit_usage is not None and len(trace_unit_usage) == n_steps)
+            else torch.ones_like(unit_stack, dtype=torch.bool)
+        )
         bsz, seq_len = unit_stack.shape[1], unit_stack.shape[2]
 
         revisits = 0
         total_events = 0
+        active_unit_ids: set[int] = set()
         for b in range(bsz):
             for t in range(seq_len):
                 seen_before: set[int] = set()
                 prev_step: set[int] = set()
                 for s in range(n_steps):
-                    cur = set(int(v) for v in unit_stack[s, b, t].tolist())
+                    row_ids = unit_stack[s, b, t].tolist()
+                    row_ok = usage_stack[s, b, t].tolist()
+                    cur = {int(v) for v, ok in zip(row_ids, row_ok) if ok}
+                    active_unit_ids.update(cur)
                     for uid in cur:
                         total_events += 1
                         if uid in seen_before and uid not in prev_step:
@@ -2040,16 +2078,20 @@ class AdharaSRG(nn.Module):
                     prev_step = cur
 
         sample_ops = [op_stack[s, 0, -1].tolist() for s in range(n_steps)]
-        sample_units = [unit_stack[s, 0, -1].tolist() for s in range(n_steps)]
+        sample_units = [
+            [int(v) for v, ok in zip(unit_stack[s, 0, -1].tolist(), usage_stack[s, 0, -1].tolist()) if ok]
+            for s in range(n_steps)
+        ]
         return {
             "steps": n_steps,
             "revisit_rate": revisits / float(max(1, total_events)),
             "unique_seq_ops_used": len(set(op_stack.reshape(-1).tolist())),
-            "unique_units_used": len(set(unit_stack.reshape(-1).tolist())),
+            "unique_units_used": len(active_unit_ids),
             "sample_last_token_seq_op_path": sample_ops,
             "sample_last_token_unit_path": sample_units,
             "seq_op_tensor": op_stack,
             "unit_tensor": unit_stack,
+            "unit_usage_mask_tensor": usage_stack,
         }
 
     def observe_user_turn(

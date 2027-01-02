@@ -973,13 +973,21 @@ class WorldStateBus:
             except ValueError:
                 return False
 
-    def _is_packet_dangerous(self, packet: WorldStatePacket) -> tuple[bool, str | None]:
-        margin = float(packet.horizon_margin_mm)
-        if packet.abstention_triggered:
-            return True, packet.abstention_reason or "horizon_safety_hold"
+    def _classify_danger_scalars(
+        self, margin: float, abstention_triggered: bool, abstention_reason: str | None
+    ) -> tuple[bool, str | None]:
+        if abstention_triggered:
+            return True, abstention_reason or "horizon_safety_hold"
         if (not math.isfinite(margin)) or margin <= self.safety_margin_mm:
-            return True, packet.abstention_reason or f"margin_le_{self.safety_margin_mm:.1f}mm"
+            return True, abstention_reason or f"margin_le_{self.safety_margin_mm:.1f}mm"
         return False, None
+
+    def _is_packet_dangerous(self, packet: WorldStatePacket) -> tuple[bool, str | None]:
+        return self._classify_danger_scalars(
+            float(packet.horizon_margin_mm),
+            bool(packet.abstention_triggered),
+            packet.abstention_reason,
+        )
 
     def publish(
         self,
@@ -988,13 +996,15 @@ class WorldStateBus:
         *,
         observation_safety_version: int | None = None,
     ) -> int:
-        # P0-R3-01: Acquire bus._lock IMMEDIATELY on entry so scalar danger classification AND
-        # starting safety_version capture belong to ONE atomic transaction (ZERO pre-lock window!).
+        # P0-R3-01 / P1-R6-01: Acquire bus._lock IMMEDIATELY on entry and read each scalar ONCE so
+        # danger classification, backfilled fields, and safety_version belong to ONE atomic transaction.
         listeners_to_notify: list[Callable[[int, str], None]] = []
         with self._lock:
-            is_danger, danger_reason = self._is_packet_dangerous(packet)
             pkt_ts = int(packet.frame_ts_ms)
             entry_margin = float(packet.horizon_margin_mm)
+            entry_abst = bool(packet.abstention_triggered)
+            entry_reason = packet.abstention_reason
+            is_danger, danger_reason = self._classify_danger_scalars(entry_margin, entry_abst, entry_reason)
             if is_danger:
                 self._safety_latched = True
                 self._safety_latch_reason = danger_reason or "horizon_safety_hold"
@@ -1799,11 +1809,18 @@ class Adhara31WorldBrain:
         user_tok_id = self._next_user_token_id(user_text)
 
         # Register non-blocking generation cancellation on sink so danger latches immediately
-        # purge stale session buffers & queued software playback items (physical boundary: once
-        # bytes cross into external soundcard/driver buffers, tail is bounded by hardware latency).
+        # purge stale session buffers, queued software playback items, and in-flight outputs,
+        # automatically unsubscribing any prior (bus, sink) binding so listener lists never leak!
         sink_cancel = getattr(self.duplex_session.tts_sink, "cancel_generation", None)
+        prev_binding = getattr(self, "_attached_bus_listener", None)
+        if prev_binding is not None:
+            prev_bus, prev_cb = prev_binding
+            if prev_bus is not bus or prev_cb != sink_cancel:
+                prev_bus.unregister_abort_listener(prev_cb)
+                self._attached_bus_listener = None
         if callable(sink_cancel):
             bus.register_abort_listener(sink_cancel)
+            self._attached_bus_listener = (bus, sink_cancel)
 
         # Atomic versioned safety gate + non-blocking commit guard + pre-flush emit guard (P0-R6-01).
         def _bus_tripped() -> bool:

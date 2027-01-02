@@ -1761,6 +1761,286 @@ def test_codex_r6_final_p0_p1_zero_blockers():
     assert srg_a.training is True, "DuplexSession failed to restore model.training on exception!"
 
 
+def test_codex_r7_zero_p0_p1_convergence(tmp_path):
+    """Gate 27 (Codex Round 7 §10 Final Closure — ALL 8 minimal counterexamples verbatim):
+    - P0-R7-01: Direct force_safety_yield() / reset() / barge-in cancels queued AND in-flight software TTS outputs,
+      and VersionedTTSOutput preserves full (phrase, safety_version, session_id, session_output_epoch) at device handoff.
+    - P1-R7-04: Session B barge-in/yield on shared sink preserves Session A's pending text & queued audio;
+      stale v0 consumer does NOT clear valid v2 items from the shared queue!
+    - P1-R7-01: K=2 locked-twin-only pool (2L+2W, K=2, Kw=0) has ZERO 50% winner gate cliff at progress 0.50->0.51
+      (A: 1.0 -> 0.9804, B: 0.0 -> 0.0196) while preserving K=1 single-loser continuity (0.0 -> 0.02)!
+    - P1-R7-02 + P1-R6-02: Fixed-ID + active twin + gradient checkpointing produces exact forward/recompute gradients,
+      and fixed-ID routing uses exact_quota_split=True in stats flush.
+    - P1-R6-04C: After FSDP unwrap ownership swap, retired old episodic_memory rejects paused writes forever,
+      and nested freeze_writes() is reentrant.
+    - P1-R6-04A: Failing load_spans / load_metadata leaves original data and mutation_version intact.
+    - P1-R6-05: NaN write_gate.bias + force_write_scale=1.0 + write_threshold=0.0 is rejected (never clamped to 0.0).
+    - P1-R7-03: save_training propagates rank-0 mkdir/disk failure symmetrically across ranks (no barrier hang).
+    """
+    import copy
+    import random
+    from adhara_core import training_state
+    from adhara_core.duplex import DuplexAction, SentenceChunkedTextSink, VersionedTTSOutput
+    from adhara_core.trainer import ExpansionTrainConfig
+    from adhara_core.world_brain import WorldStateBus, WorldStatePacket
+
+    # 1. P0-R7-01: Exact Codex §2.2 & §2.3 counterexamples (queued + in-flight + reset + full metadata handoff)
+    srg_a = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=701)
+    srg_b = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=702)
+    tok = ByteBPETokenizer(regex_version="v2")
+    srg_a.enable_duplex(tick_ms=80, world_state_dim=32)
+    srg_b.enable_duplex(tick_ms=80, world_state_dim=32)
+    brain_a = Adhara31WorldBrain(
+        srg_model=srg_a, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=701),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(), world_state_dim=32,
+    )
+    brain_b = Adhara31WorldBrain(
+        srg_model=srg_b, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=702),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(), world_state_dim=32,
+    )
+
+    delivered: list[str] = []
+    delivered_items: list[VersionedTTSOutput] = []
+    cancelled_inflight: list[tuple[VersionedTTSOutput, str]] = []
+
+    class _TrackedDeviceSink(SentenceChunkedTextSink):
+        def on_flush_output(self, item: VersionedTTSOutput) -> bool:
+            if not self.is_output_valid(item):
+                return False
+            delivered_items.append(item)
+            self.on_flush(item.phrase)
+            return True
+
+        def on_cancel_in_flight(self, item: VersionedTTSOutput, reason: str) -> None:
+            cancelled_inflight.append((item, reason))
+
+    sink = _TrackedDeviceSink(deferred_dispatch=True)
+    sink.on_flush = delivered.append  # type: ignore[method-assign]
+    sess_a = brain_a.duplex_session
+    sess_a.tts_sink = sink
+
+    # 1a. Queued item cancelled by direct force_safety_yield()
+    assert sink.on_flush_versioned("OLD", safety_version=0, session_id=sess_a.session_id) is True
+    assert delivered == []
+    res_y = sess_a.force_safety_yield()
+    assert res_y.abort_tts is True
+    assert sink.drain_to_device() == []
+    assert delivered == [], f"Queued OLD survived direct force_safety_yield: {delivered}"
+
+    # 1b. Queued item cancelled by sess.reset()
+    assert sink.on_flush_versioned("STALE_RESET", safety_version=0, session_id=sess_a.session_id) is True
+    sess_a.reset()
+    assert sink.drain_to_device() == []
+    assert delivered == []
+
+    # 1c. In-flight item dequeued BEFORE danger -> danger cancels in-flight -> handoff refuses delivery!
+    assert sink.on_flush_versioned("INFLIGHT", safety_version=0, session_id=sess_a.session_id) is True
+    ok_pop, item_inf = sink.consume_versioned_output()
+    assert ok_pop and item_inf is not None
+    assert item_inf.phrase == "INFLIGHT" and item_inf.session_id == sess_a.session_id and item_inf.safety_version == 0
+    sink.cancel_generation(1, reason="mid_flight_danger")
+    assert len(cancelled_inflight) == 1 and cancelled_inflight[0][0].item_id == item_inf.item_id
+    assert sink.is_output_valid(item_inf) is False
+    assert sink.deliver_in_flight(item_inf) is False
+    assert delivered == []
+
+    # 1d. Valid item delivers full 3D metadata via on_flush_output
+    assert sink.on_flush_versioned("GOOD", safety_version=1, session_id=sess_a.session_id) is True
+    assert sink.drain_to_device() == ["GOOD"]
+    assert len(delivered_items) == 1
+    assert delivered_items[0].safety_version == 1 and delivered_items[0].session_id == sess_a.session_id
+
+    # 2. P1-R7-04: Shared sink — Session B barge-in/yield preserves Session A's pending buffer & queue,
+    #    and stale v0 consumer NEVER wipes newer v2 items from the shared queue!
+    shared = _TrackedDeviceSink(min_flush_chars=4, max_chunk_chars=48, deferred_dispatch=True)
+    sess_a.tts_sink = shared
+    sess_b = brain_b.duplex_session
+    sess_b.tts_sink = shared
+    bus = WorldStateBus(state_dim=32, safety_margin_mm=1.0)
+    bus.publish(WorldStatePacket(frame_ts_ms=10, visual_frontend="sim", horizon_margin_mm=10.0))
+
+    tok_a = tok.encode("A", allow_special=False)[0]
+    orig_a = srg_a.forward_duplex
+    def _mock_speak_a(*args, **kwargs):
+        out = orig_a(*args, **kwargs)
+        out["control_logits"] = torch.tensor([[[-10.0, 10.0, -10.0, -10.0]]], dtype=out["control_logits"].dtype)
+        out["logits"] = torch.full_like(out["logits"], -10.0)
+        out["logits"][:, :, tok_a] = 10.0
+        return out
+    srg_a.forward_duplex = _mock_speak_a  # type: ignore[method-assign]
+    r_a = brain_a.step_duplex_from_bus(bus, steps_override=1)
+    srg_a.forward_duplex = orig_a  # type: ignore[method-assign]
+    assert r_a.duplex.action == DuplexAction.SPEAK
+    assert shared.pending_text(session_id=sess_a.session_id) == "A"
+    assert shared.on_flush_versioned("A_QUEUED", safety_version=bus.safety_version, session_id=sess_a.session_id) is True
+
+    # Session B yields via barge-in AND direct force_safety_yield()
+    sess_b.speaking = True
+    sess_b.step(tok_a, force_interrupt=True, steps_override=1)
+    sess_b.force_safety_yield()
+    assert shared.pending_text(session_id=sess_a.session_id) == "A", "Session B yield wiped Session A pending buffer!"
+
+    # Stale v0 consumer must NOT wipe newer v2 items from shared queue
+    bus.publish(WorldStatePacket(frame_ts_ms=20, visual_frontend="sim", horizon_margin_mm=0.2, abstention_triggered=True))
+    bus.publish(WorldStatePacket(frame_ts_ms=30, visual_frontend="sim", horizon_margin_mm=12.0))
+    assert bus.acknowledge_safe_clear(expected_version=bus.safety_version) is True
+    v2 = bus.safety_version
+    assert v2 == 2
+    assert shared.on_flush_versioned("FRESH_V2", safety_version=v2, session_id=sess_a.session_id) is True
+    # Stale consumer bound to v0 wakes up and checks queue -> must return False WITHOUT clearing FRESH_V2!
+    ok_stale, item_stale = shared.consume_versioned_output(is_valid=lambda: bus.is_version_valid(0))
+    assert ok_stale is False and item_stale is None
+    assert shared.drain_to_device(is_valid=lambda item: bus.is_version_valid(item.safety_version)) == ["FRESH_V2"]
+
+    # 3. P1-R7-01: K=2 twin-only locked pool (2L+2W, K=2, Kw=0, exact_quota_split=True) at p=0.50 -> 0.51
+    cfg_t = SRGConfig.from_preset(
+        "tiny", vocab_size=320, d_model=16, d_routing=4, d_kv_latent=8, unit_rank=4,
+        prelude_steps=0, n_steps=2, coda_steps=0, page_size=4, init_pages=1, max_pages=1,
+        writable_slots=2, top_k_units=2, top_k_writable=0,
+    )
+    mt = AdharaSRG(cfg_t)
+    p0 = mt.unit_pool.pages[0]
+    with torch.no_grad():
+        p0.active_mask.fill_(True)
+        p0.balance_bias.zero_()
+        p0.k_in.zero_()
+        p0.k_in[0] = torch.tensor([0.0, 1.0, 0.0, 0.0])  # locked twin A (wins by ID tie-break)
+        p0.k_in[1] = torch.tensor([0.0, 1.0, 0.0, 0.0])  # locked twin B (loses)
+        p0.k_in[2] = torch.tensor([0.0, 0.0, 1.0, 0.0])  # writable
+        p0.k_in[3] = torch.tensor([0.0, 0.0, 0.0, 1.0])  # writable
+        p0.paired_global_id.copy_(torch.tensor([1, 0, -1, -1], dtype=torch.long))
+        p0.pair_max_ttl.copy_(torch.tensor([100, 100, 0, 0], dtype=torch.int32))
+        x_in = torch.randn(1, 1, 16)
+        r_in = torch.tensor([[[1.0, 0.0, 0.0, 0.0]]])  # raw_cos_A == raw_cos_B == 0.0
+        damp = torch.zeros(1, 1, 4)
+
+        p0.pair_ttl.copy_(torch.tensor([50, 50, 0, 0], dtype=torch.int32))
+        _, _, _, idx50, g50 = mt.unit_pool.forward_step(x_in, r_in, damp, exact_quota_split=True, update_stats=False)
+        p0.pair_ttl.copy_(torch.tensor([49, 49, 0, 0], dtype=torch.int32))
+        _, _, _, idx51, g51 = mt.unit_pool.forward_step(x_in, r_in, damp, exact_quota_split=True, update_stats=False)
+        g50_map = {int(i): float(g) for i, g in zip(idx50[0, 0].tolist(), g50[0, 0].tolist())}
+        g51_map = {int(i): float(g) for i, g in zip(idx51[0, 0].tolist(), g51[0, 0].tolist())}
+        assert abs(g50_map[0] - 1.0) < 1e-4 and abs(g50_map.get(1, 0.0)) < 1e-6
+        assert abs(g51_map[0] - 0.98039) < 1e-3, f"Winner cliff regression at p=0.51: g_A={g51_map[0]}"
+        assert abs(g51_map[1] - 0.01961) < 1e-3, f"Loser ramp mismatch at p=0.51: g_B={g51_map[1]}"
+
+    # 4. P1-R7-02 + P1-R6-02: Fixed-ID + active twin (p=0.25) + gradient_checkpointing exact gradient parity!
+    torch.manual_seed(704)
+    m_nockpt = AdharaSRG(cfg_t)
+    p_nc = m_nockpt.unit_pool.pages[0]
+    with torch.no_grad():
+        p_nc.active_mask.fill_(True)
+        p_nc.k_in[1].copy_(p_nc.k_in[0])
+        p_nc.paired_global_id.copy_(torch.tensor([1, 0, -1, -1], dtype=torch.long))
+        p_nc.pair_max_ttl.copy_(torch.tensor([100, 100, 0, 0], dtype=torch.int32))
+        p_nc.pair_ttl.copy_(torch.tensor([75, 75, 0, 0], dtype=torch.int32))  # progress = 0.25 (loser gate == 0!)
+    m_ckpt = copy.deepcopy(m_nockpt)
+    for m_arm, ck in ((m_nockpt, False), (m_ckpt, True)):
+        m_arm._fixed_unit_routing = True
+        m_arm.gradient_checkpointing = ck
+        m_arm._defer_stats_to_step = True
+        m_arm.train()
+    inp = torch.randint(8, 200, (1, 6))
+    tgt = torch.randint(8, 200, (1, 6))
+    o_nc = m_nockpt(inp, targets=tgt)
+    o_nc["loss"].backward()
+    o_ck = m_ckpt(inp, targets=tgt)
+    o_ck["loss"].backward()
+    assert abs(float(o_nc["loss"].item()) - float(o_ck["loss"].item())) < 1e-6
+    max_gdiff = max(
+        float((p1.grad - p2.grad).abs().max().item())
+        for (_, p1), (_, p2) in zip(m_nockpt.named_parameters(), m_ckpt.named_parameters())
+        if p1.grad is not None and p2.grad is not None
+    )
+    assert max_gdiff < 1e-5, f"Fixed-ID + active twin + grad_ckpt gradient divergence: {max_gdiff}"
+    assert m_nockpt._uses_exact_unit_quota_split() is True
+
+    # 5. P1-R6-04C + P1-R6-04A + P1-R6-05: Retired owner rejects writes, nested freeze is reentrant,
+    #    transactional load_spans/load_metadata, and NaN + force_write_scale=1.0 + write_threshold=0.0 rejected!
+    mt.enable_episodic_memory()
+    mem = mt.episodic_memory
+    assert mem is not None
+    h_ok = torch.randn(1, 3, mt.d_model)
+    mem.load_spans({0: [10, 11]})
+    mem.load_metadata({"entity_slot_map": {"E1": 0}})
+    v_before = mem.mutation_version
+    with pytest.raises(ValueError):
+        mem.load_spans({0: ["bad"]})  # type: ignore[list-item]
+    assert mem.slot_spans == {0: [10, 11]} and mem.mutation_version == v_before
+    with pytest.raises(ValueError):
+        mem.load_metadata({"entity_slot_map": {"E2": "bad"}})
+    assert mem.entity_slot_map == {"E1": 0} and mem.mutation_version == v_before
+
+    # P1-R6-05 exact Codex counterexample: threshold=0.0 + NaN write_gate + force_write_scale=1.0
+    mem.write_threshold = 0.0
+    with torch.no_grad():
+        mem.write_gate.bias.fill_(float("nan"))
+    res_nan_scaled = mem.commit_turn(h_ok, [12, 13], allow_write=True, force_write_scale=1.0)
+    assert res_nan_scaled["wrote"] is False and res_nan_scaled["reason"] == "nonfinite_gate"
+
+    # Nested freeze_writes() stays frozen until outermost exit; retire_forever() stays permanently retired!
+    with mem.freeze_writes():
+        with mem.freeze_writes():
+            pass
+        assert mem._write_frozen is True
+        with pytest.raises(RuntimeError, match="frozen"):
+            mem.clear_writable()
+    assert mem._write_frozen is False
+    mem.retire_forever()
+    with pytest.raises(RuntimeError, match="retired"):
+        mem.add_entity_visual_view("E1", torch.eye(8)[0])
+
+    # 6. P1-R7-03: save_training propagates rank-0 mkdir error cleanly across simulated ranks (no barrier hang)
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("file", encoding="utf-8")
+    tcfg_bad = ExpansionTrainConfig(
+        steps=1, batch_size=1, seq_len=8, grad_accum=1, checkpoint_path=str(blocking_file / "sub" / "ckpt.pt")
+    )
+    opt_bad = torch.optim.AdamW(m_nockpt.parameters(), lr=1e-3)
+    scaler_bad = torch.amp.GradScaler("cpu", enabled=False)
+    stream_bad = torch.randint(8, 100, (128,), dtype=torch.long)
+    probe_bad = (torch.zeros((1, 8), dtype=torch.long), torch.zeros((1, 8), dtype=torch.long))
+
+    broadcast_calls: list[list] = []
+    barrier_calls: list[int] = []
+    orig_layout = training_state.layout
+    orig_gather = training_state.dist.all_gather_object
+    orig_allreduce = training_state.dist.all_reduce
+    orig_bcast = training_state.dist.broadcast_object_list
+    orig_barrier = training_state.dist.barrier
+    try:
+        # Simulate rank 0 hitting mkdir FileExistsError under world_size=2 -> broadcasts error & skips barrier!
+        training_state.layout = lambda: (0, 2)  # type: ignore[assignment]
+        training_state.dist.all_gather_object = lambda out, obj: out.__setitem__(0, obj) or out.__setitem__(1, obj)  # type: ignore[assignment]
+        training_state.dist.all_reduce = lambda t, op=None: None  # type: ignore[assignment]
+        training_state.dist.broadcast_object_list = lambda lst, src=0: broadcast_calls.append(list(lst))  # type: ignore[assignment]
+        training_state.dist.barrier = lambda: barrier_calls.append(1)  # type: ignore[assignment]
+        with pytest.raises(OSError):
+            training_state.save_training(
+                tcfg_bad, m_nockpt, opt_bad, scaler_bad, random.Random(0), stream_bad, 1, [1.0], [], probe_bad
+            )
+        assert len(broadcast_calls) == 1 and broadcast_calls[0][0] is not None
+        assert barrier_calls == [], "save_training reached dist.barrier() despite rank-0 disk failure!"
+
+        # Simulate rank 1 receiving rank-0 failure via broadcast_object_list -> raises RuntimeError, skips barrier!
+        err_msg = broadcast_calls[0][0]
+        training_state.layout = lambda: (1, 2)  # type: ignore[assignment]
+        training_state.dist.broadcast_object_list = lambda lst, src=0: lst.__setitem__(0, err_msg)  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="save_training failed on rank 0"):
+            training_state.save_training(
+                tcfg_bad, m_nockpt, opt_bad, scaler_bad, random.Random(0), stream_bad, 1, [1.0], [], probe_bad
+            )
+        assert barrier_calls == [], "rank 1 reached dist.barrier() despite rank-0 failure broadcast!"
+    finally:
+        training_state.layout = orig_layout
+        training_state.dist.all_gather_object = orig_gather
+        training_state.dist.all_reduce = orig_allreduce
+        training_state.dist.broadcast_object_list = orig_bcast
+        training_state.dist.barrier = orig_barrier
+
+
 
 
 

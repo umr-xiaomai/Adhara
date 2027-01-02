@@ -1185,6 +1185,7 @@ class PagedUnitPool(nn.Module):
         fixed_members: torch.Tensor | None = None,
         member_trace: list | None = None,
         key_cache: list[torch.Tensor] | None = None,
+        valid_mask_out: list[torch.Tensor] | None = None,
         active_token_mask: torch.Tensor | None = None,
         precomputed_keys: torch.Tensor | None = None,
         precomputed_keys_lowp: torch.Tensor | None = None,
@@ -1352,31 +1353,61 @@ class PagedUnitPool(nn.Module):
                     top_rank, top_idx = torch.topk(scores, k=k_eff, dim=-1)
                     valid_sel = torch.isfinite(top_rank)
 
-        # Decoupled local sigmoid gates (invariant to total page count), preserving pre-ramp
-        # gate mass in the denominator so single-loser / low-K rows ramp smoothly from 0 -> 1
-        # without a 0.50 -> 0.51 normalization jump (P1-R6-03A), plus exact 0.0 mask on invalid slots.
+        # Decoupled local sigmoid gates (invariant to total page count) with dual-regime SSE
+        # normalization:
+        # - Rows with any non-loser unit normalize by scaled_sum so a newly unlocked twin loser
+        #   enters smoothly at ~0 without stealing 50% mass from the winner at progress=0.50->0.51 (P1-R7-01).
+        # - Loser-only rows (e.g. K=1 fixed loser) preserve pre_sum as reference denominator so the
+        #   lone loser ramps continuously 0 -> 1 without jumping to 1.0 at progress=0.51 (P1-R6-03A).
         if fixed_gates is not None:
-            pre_ramp = torch.where(valid_sel, fixed_gates.to(device=device, dtype=torch.float32), torch.zeros_like(fixed_gates, dtype=torch.float32))
+            pre_ramp = torch.where(
+                valid_sel,
+                fixed_gates.to(device=device, dtype=torch.float32),
+                torch.zeros_like(fixed_gates, dtype=torch.float32),
+            )
             scaled = pre_ramp
+            top_loses: torch.Tensor | None = None
             if active_pair is not None and loses_pair is not None and pair_progress is not None:
-                top_loses = torch.gather(loses_pair, dim=-1, index=top_idx)
+                top_loses = valid_sel & torch.gather(loses_pair, dim=-1, index=top_idx)
                 if bool(top_loses.any()):
                     top_prog = pair_progress.index_select(0, top_idx.reshape(-1)).view_as(top_idx)
                     loser_scale = ((top_prog - 0.5) * 2.0).clamp(0.0, 1.0)
                     scaled = torch.where(top_loses, pre_ramp * loser_scale, pre_ramp)
-            denom = pre_ramp.sum(dim=-1, keepdim=True)
+                else:
+                    top_loses = None
+            if top_loses is not None:
+                normal_sum = torch.where(top_loses, torch.zeros_like(pre_ramp), pre_ramp).sum(dim=-1, keepdim=True)
+                scaled_sum = scaled.sum(dim=-1, keepdim=True)
+                pre_sum = pre_ramp.sum(dim=-1, keepdim=True)
+                denom = torch.where(normal_sum > 0.0, scaled_sum, pre_sum)
+            else:
+                denom = pre_ramp.sum(dim=-1, keepdim=True)
             norm_gates = torch.where(denom > 0.0, scaled / denom.clamp(min=1e-6), torch.zeros_like(scaled))
         else:
             top_raw = torch.gather(raw_cos, dim=-1, index=top_idx)
             pre_ramp = torch.where(valid_sel, torch.sigmoid(top_raw / self.routing_temp), torch.zeros_like(top_raw))
             scaled = pre_ramp
+            top_loses = None
             if active_pair is not None and loses_pair is not None and pair_progress is not None:
-                top_loses = torch.gather(loses_pair, dim=-1, index=top_idx)
+                top_loses = valid_sel & torch.gather(loses_pair, dim=-1, index=top_idx)
                 if bool(top_loses.any()):
                     top_prog = pair_progress.index_select(0, top_idx.reshape(-1)).view_as(top_idx)
                     loser_scale = ((top_prog - 0.5) * 2.0).clamp(0.0, 1.0)
                     scaled = torch.where(top_loses, pre_ramp * loser_scale, pre_ramp)
-            norm_gates = scaled / (pre_ramp.sum(dim=-1, keepdim=True) + 1e-6)
+                else:
+                    top_loses = None
+            if top_loses is not None:
+                normal_sum = torch.where(top_loses, torch.zeros_like(pre_ramp), pre_ramp).sum(dim=-1, keepdim=True)
+                scaled_sum = scaled.sum(dim=-1, keepdim=True)
+                pre_sum = pre_ramp.sum(dim=-1, keepdim=True)
+                denom = torch.where(normal_sum > 0.0, scaled_sum, pre_sum)
+                norm_gates = torch.where(denom > 0.0, scaled / (denom + 1e-6), torch.zeros_like(scaled))
+            else:
+                norm_gates = scaled / (pre_ramp.sum(dim=-1, keepdim=True) + 1e-6)
+
+        if valid_mask_out is not None:
+            valid_mask_out.append(valid_sel.detach())
+        eff_usage_mask = (valid_sel & (norm_gates.detach() > 0.0)).detach()
 
         next_damping = self.revisit_decay * eff_damping
         next_damping = next_damping.scatter_add(dim=-1, index=top_idx, src=norm_gates.detach())
@@ -1401,7 +1432,7 @@ class PagedUnitPool(nn.Module):
             if update_stats:
                 self._update_balance_and_variance_axes(
                     routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active,
-                    valid_mask=valid_sel.detach(), exact_quota_split=exact_quota_split,
+                    valid_mask=eff_usage_mask, exact_quota_split=exact_quota_split,
                 )
             return dx.view(bsz, seq_len, -1), dr.view(bsz, seq_len, -1), next_damping, top_idx, norm_gates
         if self.config.fast_dispatch and slot_overrides is None:
@@ -1433,7 +1464,7 @@ class PagedUnitPool(nn.Module):
             if update_stats:
                 self._update_balance_and_variance_axes(
                     routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active,
-                    valid_mask=valid_sel.detach(), exact_quota_split=exact_quota_split,
+                    valid_mask=eff_usage_mask, exact_quota_split=exact_quota_split,
                 )
             return (dx.view(bsz, seq_len, -1), dr.view(bsz, seq_len, -1), next_damping, top_idx, norm_gates)
 
@@ -1548,7 +1579,7 @@ class PagedUnitPool(nn.Module):
         if update_stats:
             self._update_balance_and_variance_axes(
                 routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active,
-                valid_mask=valid_sel.detach(), exact_quota_split=exact_quota_split,
+                valid_mask=eff_usage_mask, exact_quota_split=exact_quota_split,
             )
 
         return (

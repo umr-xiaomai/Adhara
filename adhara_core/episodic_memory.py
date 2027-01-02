@@ -96,7 +96,12 @@ class SRGEpisodicMemoryBank(nn.Module):
         # Reentrant lock serializing concurrent chat vs vision-entity memory slot allocations
         self._mem_lock = threading.RLock()
         self._mutation_version: int = 0
-        self._write_frozen: bool = False
+        self._freeze_depth: int = 0
+        self._retired: bool = False
+
+    @property
+    def _write_frozen(self) -> bool:
+        return self._retired or self._freeze_depth > 0
 
     @property
     def mutation_version(self) -> int:
@@ -104,19 +109,29 @@ class SRGEpisodicMemoryBank(nn.Module):
             return int(self._mutation_version)
 
     def _assert_writable(self) -> None:
-        if self._write_frozen:
+        if self._retired:
+            raise RuntimeError(
+                "episodic_memory instance was permanently retired after FSDP ownership swap; "
+                "re-acquire model.episodic_memory"
+            )
+        if self._freeze_depth > 0:
             raise RuntimeError("episodic_memory writes are frozen during FSDP ownership swap")
+
+    def retire_forever(self) -> None:
+        """Permanently retire this instance upon successful FSDP ownership transfer (P1-R6-04C)."""
+        with self._mem_lock:
+            self._retired = True
 
     @contextmanager
     def freeze_writes(self) -> Iterator[None]:
-        """Temporarily reject concurrent online memory mutations during FSDP unwrap ownership swap (P1-R6-04C)."""
+        """Reentrant write-freeze guard; nested scopes stay frozen until outermost exit and retired instances stay retired."""
         with self._mem_lock:
-            self._write_frozen = True
+            self._freeze_depth += 1
         try:
             yield
         finally:
             with self._mem_lock:
-                self._write_frozen = False
+                self._freeze_depth = max(0, self._freeze_depth - 1)
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
@@ -126,6 +141,10 @@ class SRGEpisodicMemoryBank(nn.Module):
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._mem_lock = threading.RLock()
+        if "_freeze_depth" not in self.__dict__:
+            self._freeze_depth = 0
+        if "_retired" not in self.__dict__:
+            self._retired = False
 
     def _load_from_state_dict(
         self,
@@ -170,14 +189,18 @@ class SRGEpisodicMemoryBank(nn.Module):
             return {int(k): [int(t) for t in v] for k, v in self.slot_spans.items()}
 
     def load_spans(self, spans: dict[int, list[int]] | None) -> None:
+        # P1-R6-04A: Validate & materialize all entries into a fresh dict BEFORE mutating state.
+        new_spans: dict[int, list[int]] = {}
+        if spans is not None:
+            if not isinstance(spans, dict):
+                raise TypeError(f"spans must be a dict or None, got {type(spans).__name__}")
+            for k, v in spans.items():
+                sid = int(k)
+                if 0 <= sid < self.n_slots:
+                    new_spans[sid] = [int(t) for t in list(v)[: self.max_span_tokens]]
         with self._mem_lock:
             self._assert_writable()
-            self.slot_spans = {}
-            if spans:
-                for k, v in spans.items():
-                    sid = int(k)
-                    if 0 <= sid < self.n_slots:
-                        self.slot_spans[sid] = [int(t) for t in v[: self.max_span_tokens]]
+            self.slot_spans = new_spans
             self._mutation_version += 1
 
     def export_metadata(self) -> dict[str, Any]:
@@ -206,24 +229,31 @@ class SRGEpisodicMemoryBank(nn.Module):
             }
 
     def load_metadata(self, meta: dict[str, Any] | None) -> None:
-        """Restore dual-track entity index and visual prototypes (backward-compatible)."""
+        """Restore dual-track entity index and visual prototypes transactionally (backward-compatible)."""
+        # P1-R6-04A: Build and validate temporary dicts completely BEFORE swapping under lock.
+        new_entity_map: dict[str, int] = {}
+        new_protos: dict[int, torch.Tensor] = {}
+        if meta is not None:
+            if not isinstance(meta, dict):
+                raise TypeError(f"meta must be a dict or None, got {type(meta).__name__}")
+            for eid, sid in (meta.get("entity_slot_map") or {}).items():
+                sid_i = int(sid)
+                if 0 <= sid_i < self.n_slots:
+                    new_entity_map[str(eid)] = sid_i
+            for sid, vec in (meta.get("visual_prototypes") or {}).items():
+                sid_i = int(sid)
+                if 0 <= sid_i < self.n_slots and isinstance(vec, torch.Tensor) and vec.numel() > 0:
+                    t = vec.detach().cpu().float()
+                    if not torch.isfinite(t).all():
+                        raise ValueError(f"non-finite visual prototype for slot {sid_i}")
+                    if t.ndim == 2:
+                        new_protos[sid_i] = F.normalize(t, dim=-1, eps=1e-12)
+                    else:
+                        new_protos[sid_i] = F.normalize(t.reshape(-1), dim=-1, eps=1e-12)
         with self._mem_lock:
             self._assert_writable()
-            self.entity_slot_map = {}
-            self.visual_prototypes = {}
-            if meta:
-                for eid, sid in (meta.get("entity_slot_map") or {}).items():
-                    sid_i = int(sid)
-                    if 0 <= sid_i < self.n_slots:
-                        self.entity_slot_map[str(eid)] = sid_i
-                for sid, vec in (meta.get("visual_prototypes") or {}).items():
-                    sid_i = int(sid)
-                    if 0 <= sid_i < self.n_slots and isinstance(vec, torch.Tensor) and vec.numel() > 0:
-                        t = vec.detach().cpu().float()
-                        if t.ndim == 2:
-                            self.visual_prototypes[sid_i] = F.normalize(t, dim=-1, eps=1e-12)
-                        else:
-                            self.visual_prototypes[sid_i] = F.normalize(t.reshape(-1), dim=-1, eps=1e-12)
+            self.entity_slot_map = new_entity_map
+            self.visual_prototypes = new_protos
             self._mutation_version += 1
 
     def _prune_slot_bindings(self, sid: int, *, keep_entity_id: str | None = None) -> list[str]:
@@ -726,12 +756,8 @@ class SRGEpisodicMemoryBank(nn.Module):
             raise ValueError("non-finite neural key generated in commit_turn")
         w_beta = float(prop["write_beta"][0].item())
         u_beta = float(prop["update_beta"][0].item())
-        if force_write_scale is not None:
-            f_scale = float(force_write_scale)
-            if not math.isfinite(f_scale) or f_scale < 0.0:
-                raise ValueError(f"force_write_scale must be finite and nonnegative, got {force_write_scale!r}")
-            w_beta = min(1.0, max(0.0, w_beta * f_scale))
-        # P1-R6-05: Explicitly reject non-finite write/update gates so NaN never bypasses `< write_threshold`!
+        # P1-R6-05: Validate raw gate finiteness BEFORE force_write_scale / max(0.0, ...) clamping,
+        # because max(0.0, float("nan")) == 0.0 in Python and would bypass write_threshold == 0.0!
         if (not math.isfinite(w_beta)) or (not math.isfinite(u_beta)):
             return {
                 "wrote": False,
@@ -741,6 +767,11 @@ class SRGEpisodicMemoryBank(nn.Module):
                 "write_beta": w_beta,
                 "update_beta": u_beta,
             }
+        if force_write_scale is not None:
+            f_scale = float(force_write_scale)
+            if not math.isfinite(f_scale) or f_scale < 0.0:
+                raise ValueError(f"force_write_scale must be finite and nonnegative, got {force_write_scale!r}")
+            w_beta = min(1.0, max(0.0, w_beta * f_scale))
 
         if w_beta < self.write_threshold:
             return {
