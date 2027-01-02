@@ -236,9 +236,21 @@ class WorldStateFrameBridge(nn.Module):
 # ============================================================================
 
 
+_SINK_ID_LOCK = threading.Lock()
+_NEXT_SINK_ID = 1
+
+
+def _alloc_sink_id() -> int:
+    global _NEXT_SINK_ID
+    with _SINK_ID_LOCK:
+        sid = _NEXT_SINK_ID
+        _NEXT_SINK_ID += 1
+        return sid
+
+
 @dataclass(frozen=True)
 class VersionedTTSOutput:
-    """Immutable software TTS delivery unit carrying all cancellation dimensions."""
+    """Immutable software TTS delivery unit carrying all cancellation and ownership dimensions."""
 
     phrase: str
     safety_version: int
@@ -246,6 +258,7 @@ class VersionedTTSOutput:
     session_output_epoch: int
     item_id: int = 0
     safety_domain: int = 0
+    sink_id: int = 0
 
 
 class TTSStreamSink:
@@ -271,6 +284,20 @@ class TTSStreamSink:
     _software_queue_maxlen: int = 256
     _cancelled_ids_maxlen: int = 1024
     _completed_ids_maxlen: int = 1024
+
+    def _get_sink_id(self) -> int:
+        sid = getattr(self, "_sink_id", None)
+        if sid is None:
+            sid = _alloc_sink_id()
+            self._sink_id = sid
+        return int(sid)
+
+    def _get_item_validators(self) -> dict[int, Callable[[], bool]]:
+        vals = getattr(self, "_item_source_validators", None)
+        if vals is None:
+            vals = {}
+            self._item_source_validators = vals
+        return vals
 
     def _get_sink_lock(self) -> threading.RLock:
         lock = getattr(self, "_sink_lock", None)
@@ -337,6 +364,7 @@ class TTSStreamSink:
     def _record_cancelled_id_locked(self, item_id: int) -> None:
         if item_id <= 0:
             return
+        self._get_item_validators().pop(item_id, None)
         cset, corder = self._get_cancelled_ids()
         if item_id not in cset:
             cset.add(item_id)
@@ -349,6 +377,7 @@ class TTSStreamSink:
     def _record_completed_id_locked(self, item_id: int) -> None:
         if item_id <= 0:
             return
+        self._get_item_validators().pop(item_id, None)
         dset, dorder = self._get_completed_ids()
         if item_id not in dset:
             dset.add(item_id)
@@ -390,6 +419,8 @@ class TTSStreamSink:
         return global_min
 
     def _is_output_valid_locked(self, item: VersionedTTSOutput) -> bool:
+        if item.sink_id > 0 and int(item.sink_id) != self._get_sink_id():
+            return False
         min_v = self._effective_min_version_locked(item.safety_domain)
         if int(item.safety_version) < min_v:
             return False
@@ -402,6 +433,14 @@ class TTSStreamSink:
         dset, _ = self._get_completed_ids()
         if item.item_id > 0 and item.item_id in dset:
             return False
+        # Direct live source-bus validation (defense-in-depth independent of async listeners; P0-R9-01).
+        src_val = self._get_item_validators().get(item.item_id)
+        if src_val is not None:
+            try:
+                if not bool(src_val()):
+                    return False
+            except Exception:
+                return False
         return True
 
     def is_output_valid(self, item: VersionedTTSOutput) -> bool:
@@ -539,6 +578,7 @@ class TTSStreamSink:
                     cancelled_inflight.append(item)
             for sid in all_sids:
                 epochs[sid] = int(epochs.get(sid, 0)) + 1
+            self._get_item_validators().clear()
         if cancelled_inflight:
             self._notify_cancelled_in_flight(cancelled_inflight, reason)
 
@@ -551,6 +591,7 @@ class TTSStreamSink:
         session_output_epoch: int | None = None,
         safety_domain: int = 0,
         is_valid: Callable[..., bool] | None = None,
+        source_validator: Callable[[], bool] | None = None,
     ) -> VersionedTTSOutput | None:
         with self._get_sink_lock():
             dom = int(safety_domain)
@@ -568,6 +609,17 @@ class TTSStreamSink:
             if len(q) >= cap:
                 # Reject cleanly when queue is full rather than silently dropping the oldest live item.
                 return None
+            eff_src_val = (
+                source_validator
+                if source_validator is not None
+                else getattr(_SINK_EMIT_TLS, "source_validator", None)
+            )
+            if eff_src_val is not None:
+                try:
+                    if not bool(eff_src_val()):
+                        return None
+                except Exception:
+                    return None
             item = VersionedTTSOutput(
                 phrase=str(phrase),
                 safety_version=ver,
@@ -575,9 +627,12 @@ class TTSStreamSink:
                 session_output_epoch=ep,
                 item_id=self._next_output_item_id_locked(),
                 safety_domain=dom,
+                sink_id=self._get_sink_id(),
             )
             if not self._eval_valid_guard(is_valid, item):
                 return None
+            if eff_src_val is not None:
+                self._get_item_validators()[item.item_id] = eff_src_val
             q.append(item)
             return item
 
@@ -671,12 +726,32 @@ class TTSStreamSink:
                 return True, cand
             return False, None
 
-    def complete_in_flight(self, item_id: int) -> None:
-        iid = int(item_id)
+    def complete_in_flight(self, item_or_id: int | VersionedTTSOutput) -> bool:
+        """Complete an in-flight/delivering item, validating true sink/object ownership when passed a VersionedTTSOutput (P1-R9-01)."""
         with self._get_sink_lock():
+            if isinstance(item_or_id, VersionedTTSOutput):
+                item = item_or_id
+                if item.sink_id > 0 and int(item.sink_id) != self._get_sink_id():
+                    return False
+                iid = int(item.item_id)
+                inflight = self._get_in_flight()
+                delivering = self._get_delivering()
+                matched = False
+                if inflight.get(iid) is item:
+                    inflight.pop(iid, None)
+                    matched = True
+                if delivering.get(iid) is item:
+                    delivering.pop(iid, None)
+                    matched = True
+                if not matched:
+                    return False
+                self._record_completed_id_locked(iid)
+                return True
+            iid = int(item_or_id)
             self._get_in_flight().pop(iid, None)
             self._get_delivering().pop(iid, None)
             self._record_completed_id_locked(iid)
+            return True
 
     def on_token(self, text_delta: str) -> list[str]:
         return []
@@ -697,25 +772,28 @@ class TTSStreamSink:
         *,
         is_valid: Callable[..., bool] | None = None,
     ) -> bool:
-        """Atomically claim exclusive single-delivery ownership (IN_FLIGHT -> DELIVERING -> COMPLETED; P1-R8-03)."""
+        """Atomically claim exclusive single-delivery ownership of THIS sink's exact item object (P1-R8-03 / P1-R9-01)."""
         with self._get_sink_lock():
+            if item.sink_id > 0 and int(item.sink_id) != self._get_sink_id():
+                return False
             inflight = self._get_in_flight()
-            if item.item_id not in inflight:
+            owned = inflight.get(item.item_id)
+            if owned is not item:
                 return False
-            if not self._is_output_valid_locked(item):
-                inflight.pop(item.item_id, None)
-                self._record_cancelled_id_locked(item.item_id)
+            if not self._is_output_valid_locked(owned):
+                inflight.pop(owned.item_id, None)
+                self._record_cancelled_id_locked(owned.item_id)
                 return False
-            if not self._eval_valid_guard(is_valid, item):
-                inflight.pop(item.item_id, None)
-                self._record_cancelled_id_locked(item.item_id)
+            if not self._eval_valid_guard(is_valid, owned):
+                inflight.pop(owned.item_id, None)
+                self._record_cancelled_id_locked(owned.item_id)
                 return False
-            inflight.pop(item.item_id)
-            self._get_delivering()[item.item_id] = item
+            inflight.pop(owned.item_id)
+            self._get_delivering()[owned.item_id] = owned
         try:
-            return bool(self.on_flush_output(item))
+            return bool(self.on_flush_output(owned))
         finally:
-            self.complete_in_flight(item.item_id)
+            self.complete_in_flight(owned)
 
     def is_generation_active(self, safety_version: int | None, *, safety_domain: int = 0) -> bool:
         """Thread-safe check whether ``safety_version`` has not been superseded by ``cancel_generation``."""
@@ -812,12 +890,14 @@ class SentenceChunkedTextSink(TTSStreamSink):
         self.max_chunk_chars = max(self.min_flush_chars, int(max_chunk_chars))
         self.max_history = max(16, int(max_history))
         self.deferred_dispatch = bool(deferred_dispatch)
+        self._sink_id: int = _alloc_sink_id()
         self._sink_lock = threading.RLock()
         self._software_queue: deque[VersionedTTSOutput] = deque()
         self._session_epochs: dict[int, int] = {}
         self._min_valid_version_by_domain: dict[int, int] = {}
         self._in_flight_outputs: dict[int, VersionedTTSOutput] = {}
         self._delivering_outputs: dict[int, VersionedTTSOutput] = {}
+        self._item_source_validators: dict[int, Callable[[], bool]] = {}
         self._cancelled_item_ids: set[int] = set()
         self._cancelled_item_order: deque[int] = deque()
         self._completed_item_ids: set[int] = set()
@@ -825,11 +905,14 @@ class SentenceChunkedTextSink(TTSStreamSink):
         self._bound_session_ids: set[int] = set()
         self._next_output_id: int = 1
         # Session-isolated buffers keyed by session_id -> (safety_domain, safety_version, session_output_epoch, chunks),
-        # preventing cross-session/cross-domain/cross-epoch stale text flushing (P0-R8-01A/B).
+        # preventing cross-session/cross-domain/cross-epoch stale text flushing (P0-R8-01A/B, P0-R9-01).
         self._session_bufs: dict[int, tuple[int, int | None, int, list[str]]] = {}
+        self._session_buf_validators: dict[int, Callable[[], bool] | None] = {}
         self.flushed_phrases: list[str] = []
         self._phrase_entry_ids: list[int] = []
         self._evicted_phrase_ring: deque[tuple[int, str]] = deque(maxlen=64)
+        self._revoked_hist_ids: set[int] = set()
+        self._revoked_hist_order: deque[int] = deque()
         self._next_hist_id: int = 1
         self.abort_events: list[str] = []
         self._min_valid_version: int = 0
@@ -859,7 +942,9 @@ class SentenceChunkedTextSink(TTSStreamSink):
 
     def clear_session_buffer(self, session_id: int) -> None:
         with self._get_sink_lock():
-            self._session_bufs.pop(int(session_id), None)
+            sid = int(session_id)
+            self._session_bufs.pop(sid, None)
+            self._session_buf_validators.pop(sid, None)
 
     def cancel_generation(
         self, min_valid_version: int, reason: str = "horizon_safety_hold", *, safety_domain: int = 0
@@ -874,18 +959,21 @@ class SentenceChunkedTextSink(TTSStreamSink):
                 eff_min = self._effective_min_version_locked(buf_dom if buf_dom > 0 else dom)
                 if buf_ver is None or int(buf_ver) < eff_min:
                     del self._session_bufs[sid]
+                    self._session_buf_validators.pop(sid, None)
 
     def cancel_session_output(self, session_id: int, reason: str = "user_barge_in") -> int:
         sid = int(session_id)
         new_ep = super().cancel_session_output(sid, reason)
         with self._get_sink_lock():
             self._session_bufs.pop(sid, None)
+            self._session_buf_validators.pop(sid, None)
         return new_ep
 
     def cancel_all_outputs(self, reason: str = "sink_reset") -> None:
         super().cancel_all_outputs(reason)
         with self._get_sink_lock():
             self._session_bufs.clear()
+            self._session_buf_validators.clear()
 
     def _record_phrase(self, phrase: str) -> None:
         with self._get_sink_lock():
@@ -905,16 +993,33 @@ class SentenceChunkedTextSink(TTSStreamSink):
             return
         rec_id, did_evict = rec_token
         with self._get_sink_lock():
+            # Mark rec_id permanently revoked and strip it from the evicted ring so a rolled-back
+            # entry that was already pushed out of active history can never resurrect (P2-R9-01).
+            if rec_id not in self._revoked_hist_ids:
+                self._revoked_hist_ids.add(rec_id)
+                self._revoked_hist_order.append(rec_id)
+                cap_rev = max(256, self.max_history * 2)
+                while len(self._revoked_hist_order) > cap_rev:
+                    self._revoked_hist_ids.discard(self._revoked_hist_order.popleft())
+            if self._evicted_phrase_ring:
+                self._evicted_phrase_ring = deque(
+                    (ev for ev in self._evicted_phrase_ring if ev[0] != rec_id),
+                    maxlen=self._evicted_phrase_ring.maxlen,
+                )
             if len(self._phrase_entry_ids) != len(self.flushed_phrases):
                 return
             for idx in range(len(self._phrase_entry_ids) - 1, -1, -1):
                 if self._phrase_entry_ids[idx] == rec_id:
                     self._phrase_entry_ids.pop(idx)
                     self.flushed_phrases.pop(idx)
-                    if did_evict and self._evicted_phrase_ring and len(self.flushed_phrases) < self.max_history:
-                        restored_id, restored_phrase = self._evicted_phrase_ring.pop()
-                        self._phrase_entry_ids.insert(0, restored_id)
-                        self.flushed_phrases.insert(0, restored_phrase)
+                    if did_evict and len(self.flushed_phrases) < self.max_history:
+                        while self._evicted_phrase_ring:
+                            restored_id, restored_phrase = self._evicted_phrase_ring.pop()
+                            if restored_id in self._revoked_hist_ids:
+                                continue
+                            self._phrase_entry_ids.insert(0, restored_id)
+                            self.flushed_phrases.insert(0, restored_phrase)
+                            break
                     break
 
     def _record_abort(self, reason: str) -> None:
@@ -940,8 +1045,19 @@ class SentenceChunkedTextSink(TTSStreamSink):
             buf_dom, buf_ver, buf_ep, chunks = entry
             cur_ep = int(self._session_epochs.get(sid, 0))
             eff_min = self._effective_min_version_locked(buf_dom)
-            if (buf_ver is not None and int(buf_ver) < eff_min) or buf_ep < cur_ep:
+            buf_src_val = self._session_buf_validators.get(sid)
+            src_bad = False
+            if buf_src_val is not None:
+                try:
+                    src_bad = not bool(buf_src_val())
+                except Exception:
+                    src_bad = True
+            if (buf_ver is not None and int(buf_ver) < eff_min) or buf_ep < cur_ep or src_bad:
                 del self._session_bufs[sid]
+                self._session_buf_validators.pop(sid, None)
+                return ""
+            tls_dom_raw = getattr(_SINK_EMIT_TLS, "safety_domain", None)
+            if tls_dom_raw is not None and buf_dom != int(tls_dom_raw):
                 return ""
             return "".join(chunks)
 
@@ -1025,6 +1141,7 @@ class SentenceChunkedTextSink(TTSStreamSink):
             chunks = entry[3] if entry is not None else []
             chunks.append(text_delta)
             self._session_bufs[sid] = (dom, ver, eff_ep, chunks)
+            self._session_buf_validators[sid] = getattr(_SINK_EMIT_TLS, "source_validator", None)
             cur = "".join(chunks)
             should_flush = (
                 len(cur) >= self.max_chunk_chars
@@ -1034,12 +1151,14 @@ class SentenceChunkedTextSink(TTSStreamSink):
                 phrase_to_emit = cur.strip()
                 emit_epoch = eff_ep
                 self._session_bufs.pop(sid, None)
+                self._session_buf_validators.pop(sid, None)
         if phrase_to_emit and self._deliver_phrase(phrase_to_emit, epoch=emit_epoch, safety_domain=dom):
             return [phrase_to_emit]
         return []
 
     def flush_remaining(self) -> list[str]:
         _, ver, sid, tls_ep, dom = self._current_emit_ctx()
+        tls_dom_raw = getattr(_SINK_EMIT_TLS, "safety_domain", None)
         with self._get_sink_lock():
             cur_ep = int(self._session_epochs.get(sid, 0))
             if tls_ep is not None and tls_ep < cur_ep:
@@ -1048,9 +1167,16 @@ class SentenceChunkedTextSink(TTSStreamSink):
             if entry is None:
                 return []
             buf_dom, buf_ver, buf_ep, chunks = entry
+            buf_src_val = self._session_buf_validators.get(sid)
             if tls_ep is not None and buf_ep != tls_ep:
                 return []
+            # P0-R9-01A: Explicitly reject cross-domain buffered text (e.g., X/v0 buffered -> Y/v0 LISTEN)!
+            if tls_dom_raw is not None and buf_dom != int(tls_dom_raw):
+                del self._session_bufs[sid]
+                self._session_buf_validators.pop(sid, None)
+                return []
             del self._session_bufs[sid]
+            self._session_buf_validators.pop(sid, None)
             eff_min = self._effective_min_version_locked(buf_dom if buf_dom > 0 else dom)
             if buf_ep < cur_ep:
                 return []
@@ -1058,6 +1184,12 @@ class SentenceChunkedTextSink(TTSStreamSink):
                 return []
             if ver is not None and buf_ver is not None and int(buf_ver) != int(ver):
                 return []
+            if buf_src_val is not None:
+                try:
+                    if not bool(buf_src_val()):
+                        return []
+                except Exception:
+                    return []
             phrase = "".join(chunks).strip()
         if not phrase:
             return []
@@ -1254,7 +1386,14 @@ class DuplexSession:
         self.silence_write_patience = max(1, int(silence_write_patience))
         self.max_user_turn_tokens = max(16, int(max_user_turn_tokens))
         self.max_cache_tokens = max(0, int(max_cache_tokens))
+        self._sink_binding_epoch: int = 0
+        self._lifecycle_epoch: int = 0
         self.reset()
+
+    def snapshot_sink_binding(self) -> tuple[TTSStreamSink, int]:
+        """Atomically read current sink identity and binding epoch under ``_state_lock`` (P0-R9-01B)."""
+        with self._state_lock:
+            return self.tts_sink, int(self._sink_binding_epoch)
 
     @property
     def tts_sink(self) -> TTSStreamSink:
@@ -1266,7 +1405,8 @@ class DuplexSession:
         with self._state_lock:
             old = getattr(self, "_tts_sink", None)
             if old is not None and old is not sink:
-                # P0-R8-01B: Cancel orphaned queued/in-flight/buffered outputs for this session on old sink BEFORE unbinding!
+                # P0-R8-01B / P0-R9-01B: Cancel orphaned queued/in-flight/buffered outputs on old sink
+                # and advance _sink_binding_epoch BEFORE unbinding!
                 cancel_old = getattr(old, "cancel_session_output", None)
                 if callable(cancel_old):
                     cancel_old(self.session_id, "sink_rebound")
@@ -1275,6 +1415,7 @@ class DuplexSession:
                 unbind = getattr(old, "_unbind_session", None)
                 if callable(unbind):
                     unbind(self.session_id)
+                self._sink_binding_epoch = int(getattr(self, "_sink_binding_epoch", 0)) + 1
             self._tts_sink = sink
             bind = getattr(sink, "_bind_session", None)
             if callable(bind):
@@ -1301,6 +1442,7 @@ class DuplexSession:
 
     def reset(self) -> None:
         with self._state_lock:
+            self._lifecycle_epoch = int(getattr(self, "_lifecycle_epoch", 0)) + 1
             self.kv_cache: dict[str, Any] | None = None
             self.assistant_prev_id: int = DUPLEX_SILENCE_ID
             self.assistant_prev_audio: list[int] | None = None
@@ -1312,6 +1454,7 @@ class DuplexSession:
             self._decoded_prefix: str = ""
             self._utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
             self._last_bus_safety_version: int | None = None
+            self._last_bus_key: tuple[int, int] | None = None
             self._abort_sink_session("session_reset", record_abort=False)
 
     def abort_stale_buffers(self, *, reason: str = "inter_tick_safety_version_change") -> None:
@@ -1422,6 +1565,10 @@ class DuplexSession:
         safety_emit_guard: Callable[[], bool] | None = None,
         safety_version: int | None = None,
         safety_domain: int = 0,
+        expected_sink: TTSStreamSink | None = None,
+        expected_binding_epoch: int | None = None,
+        expected_bus_id: int | None = None,
+        source_validator: Callable[[], bool] | None = None,
     ) -> DuplexTickResult:
         """Advance the full-duplex stream by one O(1) tick."""
         t0 = time.perf_counter()
@@ -1445,6 +1592,10 @@ class DuplexSession:
                 safety_emit_guard=safety_emit_guard,
                 safety_version=safety_version,
                 safety_domain=int(safety_domain),
+                expected_sink=expected_sink,
+                expected_binding_epoch=expected_binding_epoch,
+                expected_bus_id=expected_bus_id,
+                source_validator=source_validator,
                 t0=t0,
             )
         finally:
@@ -1470,15 +1621,56 @@ class DuplexSession:
         safety_emit_guard: Callable[[], bool] | None,
         safety_version: int | None,
         safety_domain: int,
+        expected_sink: TTSStreamSink | None,
+        expected_binding_epoch: int | None,
+        expected_bus_id: int | None,
+        source_validator: Callable[[], bool] | None,
         t0: float,
     ) -> DuplexTickResult:
         device = self.model.tok_emb.weight.device
 
-        # P0-R8-01A: Capture producer_sink + producer_epoch AT ENTRY (before neural forward!)
-        # so an emergency YIELD / reset / sink rebind during forward_duplex() permanently
-        # invalidates this producer and prevents it from adopting the post-YIELD epoch!
+        # P0-R8-01A / P0-R9-01B / P1-R9-02: Capture (producer_sink, binding_epoch, lifecycle_epoch,
+        # producer_epoch) AT ENTRY under _state_lock. If sink or bus binding changed after bus
+        # subscription registration and before entry, fail closed immediately.
         with self._state_lock:
+            cur_bind_ep = int(getattr(self, "_sink_binding_epoch", 0))
+            cur_bus_key = getattr(self, "_last_bus_key", None)
+            bus_mismatch = (
+                expected_bus_id is not None
+                and cur_bus_key is not None
+                and int(cur_bus_key[0]) != int(expected_bus_id)
+            )
+            if (
+                (expected_sink is not None and self.tts_sink is not expected_sink)
+                or (expected_binding_epoch is not None and cur_bind_ep != int(expected_binding_epoch))
+                or bus_mismatch
+            ):
+                tick_ms = (time.perf_counter() - t0) * 1000.0
+                probs = {
+                    name: (1.0 if idx == int(DuplexAction.YIELD) else 0.0)
+                    for idx, name in enumerate(ACTION_NAMES)
+                }
+                return DuplexTickResult(
+                    tick_index=-1,
+                    action=DuplexAction.YIELD,
+                    action_name=ACTION_NAMES[int(DuplexAction.YIELD)],
+                    action_probs=probs,
+                    emitted_token_id=DUPLEX_SILENCE_ID,
+                    emitted_text="",
+                    tts_flushed=[],
+                    abort_tts=True,
+                    steps_executed=0,
+                    tick_ms=round(tick_ms, 3),
+                    wrote_slots=0,
+                    max_beta=0.0,
+                    emitted_audio_codes=None,
+                    safety_version=safety_version,
+                    session_output_epoch=0,
+                    safety_domain=safety_domain,
+                )
             producer_sink = self.tts_sink
+            producer_binding_epoch = cur_bind_ep
+            producer_lifecycle_epoch = int(getattr(self, "_lifecycle_epoch", 0))
             ep_fn_entry = getattr(producer_sink, "session_output_epoch", None)
             producer_epoch = int(ep_fn_entry(self.session_id)) if callable(ep_fn_entry) else 0
             entry_assistant_prev_id = int(self.assistant_prev_id)
@@ -1490,6 +1682,14 @@ class DuplexSession:
         def _is_producer_stale() -> bool:
             if self.tts_sink is not producer_sink:
                 return True
+            if int(getattr(self, "_sink_binding_epoch", 0)) != producer_binding_epoch:
+                return True
+            if int(getattr(self, "_lifecycle_epoch", 0)) != producer_lifecycle_epoch:
+                return True
+            if expected_bus_id is not None:
+                bk = getattr(self, "_last_bus_key", None)
+                if bk is not None and int(bk[0]) != int(expected_bus_id):
+                    return True
             ep_fn = getattr(producer_sink, "session_output_epoch", None)
             if callable(ep_fn) and int(ep_fn(self.session_id)) != producer_epoch:
                 return True
@@ -1542,15 +1742,20 @@ class DuplexSession:
         ctrl_probs_t = F.softmax(ctrl_logits, dim=-1)
         ctrl_probs = {name: round(float(ctrl_probs_t[idx].item()), 4) for idx, name in enumerate(ACTION_NAMES)}
 
-        # P0-R8-01A: If a concurrent YIELD / reset / sink rebind advanced session_output_epoch while
-        # forward_duplex() ran, silently self-discard WITHOUT restoring speaking/kv_cache/audio state
-        # and WITHOUT cancelling the newer epoch!
+        # P0-R8-01A / P1-R9-02: If a concurrent YIELD / reset / sink rebind invalidated this
+        # producer while forward_duplex() ran, silently self-discard WITHOUT restoring speaking /
+        # kv_cache / audio state, WITHOUT cancelling the newer epoch, and WITHOUT mutating
+        # tick_index after reset()!
         with self._state_lock:
             if _is_producer_stale():
-                self.tick_index += 1
+                if int(getattr(self, "_lifecycle_epoch", 0)) == producer_lifecycle_epoch:
+                    self.tick_index += 1
+                    ret_tick = self.tick_index - 1
+                else:
+                    ret_tick = -1
                 tick_ms = (time.perf_counter() - t0) * 1000.0
                 return DuplexTickResult(
-                    tick_index=self.tick_index - 1,
+                    tick_index=ret_tick,
                     action=DuplexAction.YIELD,
                     action_name=ACTION_NAMES[int(DuplexAction.YIELD)],
                     action_probs=ctrl_probs,
@@ -1638,11 +1843,13 @@ class DuplexSession:
             prev_sid = getattr(_SINK_EMIT_TLS, "session_id", None)
             prev_ep = getattr(_SINK_EMIT_TLS, "session_output_epoch", None)
             prev_dom = getattr(_SINK_EMIT_TLS, "safety_domain", None)
+            prev_src_val = getattr(_SINK_EMIT_TLS, "source_validator", None)
             _SINK_EMIT_TLS.guard = _combined_emit_guard
             _SINK_EMIT_TLS.safety_version = safety_version
             _SINK_EMIT_TLS.session_id = self.session_id
             _SINK_EMIT_TLS.session_output_epoch = producer_epoch
             _SINK_EMIT_TLS.safety_domain = safety_domain
+            _SINK_EMIT_TLS.source_validator = source_validator
             try:
                 if _is_producer_stale():
                     return False, None
@@ -1666,6 +1873,7 @@ class DuplexSession:
                 _SINK_EMIT_TLS.session_id = prev_sid
                 _SINK_EMIT_TLS.session_output_epoch = prev_ep
                 _SINK_EMIT_TLS.safety_domain = prev_dom
+                _SINK_EMIT_TLS.source_validator = prev_src_val
 
         if action == DuplexAction.YIELD:
             _force_yield_abort("horizon_safety_hold" if safety_tripped else "user_barge_in")
@@ -1767,29 +1975,46 @@ class DuplexSession:
                     _force_yield_abort("horizon_safety_hold")
 
         # Strict user-only online episodic write on end-of-user-utterance silence boundary,
-        # always clearing and bounding _user_turn_ids so long-running sessions never leak RAM.
+        # guarded by _lifecycle_epoch so a delayed pre-reset tick can NEVER pollute a post-reset
+        # session's _user_turn_ids, _consec_user_silence, episodic memory, or tick_index (P1-R9-02).
+        # Normal barge-in / YIELD within the same lifecycle epoch preserves legitimate user input.
         wrote_slots = 0
         max_beta = 0.0
-        if int(user_token_id) != DUPLEX_SILENCE_ID:
-            self._user_turn_ids.append(int(user_token_id))
-            if len(self._user_turn_ids) > self.max_user_turn_tokens:
-                del self._user_turn_ids[: -self.max_user_turn_tokens]
-            self._consec_user_silence = 0
-        else:
-            self._consec_user_silence += 1
-            if self._user_turn_ids and self._consec_user_silence == self.silence_write_patience:
-                if allow_write:
-                    user_only = torch.tensor([[BOS_ID, *self._user_turn_ids]], device=device, dtype=torch.long)
-                    obs = self.model.observe_user_turn(user_only, allow_write=True, differentiable=False, commit=True)
-                    wrote_slots = int(obs.get("committed", 0))
-                    max_beta = float(obs.get("max_beta", 0.0))
-                self._user_turn_ids.clear()
+        user_only_to_commit: torch.Tensor | None = None
+        with self._state_lock:
+            if int(getattr(self, "_lifecycle_epoch", 0)) != producer_lifecycle_epoch:
+                ret_tick = -1
+            else:
+                if int(user_token_id) != DUPLEX_SILENCE_ID:
+                    self._user_turn_ids.append(int(user_token_id))
+                    if len(self._user_turn_ids) > self.max_user_turn_tokens:
+                        del self._user_turn_ids[: -self.max_user_turn_tokens]
+                    self._consec_user_silence = 0
+                else:
+                    self._consec_user_silence += 1
+                    if self._user_turn_ids and self._consec_user_silence == self.silence_write_patience:
+                        if allow_write:
+                            user_only_to_commit = torch.tensor(
+                                [[BOS_ID, *self._user_turn_ids]], device=device, dtype=torch.long
+                            )
+                        self._user_turn_ids.clear()
+                self.tick_index += 1
+                ret_tick = self.tick_index - 1
 
-        self.tick_index += 1
+        if user_only_to_commit is not None:
+            with self._state_lock:
+                same_lifecycle = int(getattr(self, "_lifecycle_epoch", 0)) == producer_lifecycle_epoch
+            if same_lifecycle:
+                obs = self.model.observe_user_turn(
+                    user_only_to_commit, allow_write=True, differentiable=False, commit=True
+                )
+                wrote_slots = int(obs.get("committed", 0))
+                max_beta = float(obs.get("max_beta", 0.0))
+
         tick_ms = (time.perf_counter() - t0) * 1000.0
 
         return DuplexTickResult(
-            tick_index=self.tick_index - 1,
+            tick_index=ret_tick,
             action=action,
             action_name=ACTION_NAMES[int(action)],
             action_probs=ctrl_probs,

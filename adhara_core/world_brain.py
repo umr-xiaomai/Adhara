@@ -1350,6 +1350,7 @@ class Adhara31WorldBrain:
 
         self.tts_sink = SentenceChunkedTextSink()
         self.duplex_session = DuplexSession(self.srg, self.tokenizer, tts_sink=self.tts_sink)
+        self._bus_bind_lock = threading.RLock()
         self._pending_user_tokens: deque[int] = deque(maxlen=512)
         self._pending_overflow_tokens: deque[int] = deque()
         self._pending_raw_user_texts: deque[str] = deque()
@@ -1804,14 +1805,18 @@ class Adhara31WorldBrain:
                 visual_frontend=self.visual_frontend.name,
             )
         t0 = time.perf_counter()
-        # Cross-tick safety lifecycle check (P0-R3-02): if safety_version changed between Tick k-1
-        # and Tick k (even via danger -> fresh_safe -> acknowledge_safe_clear), purge any stale
-        # pre-danger TTS phrase buffer / incomplete UTF-8 / audio state and fire on_abort() BEFORE
-        # Tick k runs!
-        last_ver = self.duplex_session._last_bus_safety_version
-        if last_ver is not None and last_ver != pre_safety_ver:
-            self.duplex_session.abort_stale_buffers(reason="inter_tick_safety_version_change")
-        self.duplex_session._last_bus_safety_version = pre_safety_ver
+        # Cross-tick safety lifecycle check (P0-R3-02 / P0-R9-01A): compare BOTH bus_id and
+        # safety_version so switching from bus X/v0 to bus Y/v0 cancels all pre-switch buffered,
+        # queued, and in-flight outputs BEFORE old bus subscription teardown and Tick k execution.
+        cur_bus_key = (int(bus.bus_id), int(pre_safety_ver))
+        with self.duplex_session._state_lock:
+            last_bus_key = getattr(self.duplex_session, "_last_bus_key", None)
+            if last_bus_key is not None and last_bus_key != cur_bus_key:
+                self.duplex_session.abort_stale_buffers(
+                    reason="inter_tick_safety_domain_or_version_change"
+                )
+            self.duplex_session._last_bus_key = cur_bus_key
+            self.duplex_session._last_bus_safety_version = pre_safety_ver
 
         safe_hold = bool(
             bus_hold
@@ -1838,24 +1843,43 @@ class Adhara31WorldBrain:
             )
         user_tok_id = self._next_user_token_id(user_text)
 
-        # Register an independent domain-scoped subscription for this brain's current (bus, sink)
-        # so one brain rebinding its sink releases ONLY its own subscription handle (P0-R8-01B).
-        cur_sink = self.duplex_session.tts_sink
-        make_hook = getattr(cur_sink, "make_domain_cancel_hook", None)
-        sink_cancel = (
-            make_hook(bus.bus_id)
-            if callable(make_hook)
-            else getattr(cur_sink, "cancel_generation", None)
-        )
-        prev_binding = getattr(self, "_attached_bus_sub", None)
-        if prev_binding is not None:
-            prev_bus, prev_sub_id, prev_sink = prev_binding
-            if prev_bus is not bus or prev_sink is not cur_sink:
-                prev_bus.unregister_abort_subscription(prev_sub_id)
-                self._attached_bus_sub = None
-        if getattr(self, "_attached_bus_sub", None) is None and callable(sink_cancel):
-            new_sub_id = bus.register_abort_listener(sink_cancel)
-            self._attached_bus_sub = (bus, new_sub_id, cur_sink)
+        # Unified (bus_id, sink_identity, subscription_id, binding_epoch) transaction (P0-R8-01B / P0-R9-01):
+        # 1. Cancel any session outputs on old/current sink BEFORE unregistering an old bus subscription.
+        # 2. Pass (expected_sink, expected_binding_epoch) into DuplexSession.step() so a concurrent sink
+        #    rebind between subscription registration and producer entry fails closed instead of writing
+        #    into an unsubscribed sink.
+        bind_lock = getattr(self, "_bus_bind_lock", None)
+        if bind_lock is None:
+            bind_lock = threading.RLock()
+            self._bus_bind_lock = bind_lock
+        with bind_lock:
+            cur_sink, cur_bind_ep = self.duplex_session.snapshot_sink_binding()
+            make_hook = getattr(cur_sink, "make_domain_cancel_hook", None)
+            sink_cancel = (
+                make_hook(bus.bus_id)
+                if callable(make_hook)
+                else getattr(cur_sink, "cancel_generation", None)
+            )
+            prev_binding = getattr(self, "_attached_bus_sub", None)
+            if prev_binding is not None:
+                prev_bus, prev_sub_id, prev_sink, prev_bind_ep = prev_binding
+                if prev_bus is not bus or prev_sink is not cur_sink or prev_bind_ep != cur_bind_ep:
+                    cancel_prev = getattr(prev_sink, "cancel_session_output", None)
+                    if callable(cancel_prev):
+                        cancel_prev(self.duplex_session.session_id, "bus_or_sink_rebound")
+                    if prev_bus is not bus and cur_sink is not prev_sink:
+                        cancel_cur = getattr(cur_sink, "cancel_session_output", None)
+                        if callable(cancel_cur):
+                            cancel_cur(self.duplex_session.session_id, "bus_rebound")
+                    prev_bus.unregister_abort_subscription(prev_sub_id)
+                    self._attached_bus_sub = None
+            if getattr(self, "_attached_bus_sub", None) is None and callable(sink_cancel):
+                new_sub_id = bus.register_abort_listener(sink_cancel)
+                self._attached_bus_sub = (bus, new_sub_id, cur_sink, cur_bind_ep)
+                cur_sink_after, cur_bind_ep_after = self.duplex_session.snapshot_sink_binding()
+                if cur_sink_after is not cur_sink or cur_bind_ep_after != cur_bind_ep:
+                    bus.unregister_abort_subscription(new_sub_id)
+                    self._attached_bus_sub = None
 
         # Atomic versioned safety gate + non-blocking commit guard + pre-flush emit guard (P0-R6-01).
         def _bus_tripped() -> bool:
@@ -1878,12 +1902,18 @@ class Adhara31WorldBrain:
             safety_emit_guard=_bus_emit_valid,
             safety_version=pre_safety_ver,
             safety_domain=bus.bus_id,
+            expected_sink=cur_sink,
+            expected_binding_epoch=cur_bind_ep,
+            expected_bus_id=bus.bus_id,
+            source_validator=_bus_emit_valid,
         )
         tripped_mid_tick = bool(safe_hold or bus.is_safe_hold or bus.safety_version != pre_safety_ver)
         if tripped_mid_tick and duplex_res.action != DuplexAction.YIELD:
             # Post-step catch if danger arrived right after commit returned: immediately emit abort
-            # and clear returned outputs so safe_hold=True never pairs with abort_tts=False.
-            self.duplex_session.abort_stale_buffers(reason="post_commit_safety_hold")
+            # only if still bound to the same sink/epoch (rebind already cancelled old sink).
+            now_sink, now_bind_ep = self.duplex_session.snapshot_sink_binding()
+            if now_sink is cur_sink and now_bind_ep == cur_bind_ep:
+                self.duplex_session.abort_stale_buffers(reason="post_commit_safety_hold")
             duplex_res.action = DuplexAction.YIELD
             duplex_res.action_name = "YIELD"
             duplex_res.abort_tts = True

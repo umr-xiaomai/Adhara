@@ -2415,6 +2415,301 @@ def test_codex_r8_real_2proc_save_training_failure(tmp_path):
     assert (tmp_path / "mp_done.rank1").read_text(encoding="utf-8") == "OK"
 
 
+def test_codex_r9_final_zero_p0_gates():
+    """Gate 30 (Codex Round 9 Final Zero-P0 / Zero-Blocking-P1 Convergence):
+    - P0-R9-01A: Same session switching bus X/v0 -> bus Y/v0 cancels queued deferred outputs AND
+      rejects cross-domain unfinished sentence buffers in flush_remaining().
+    - P0-R9-01B: Sink rebind after bus subscription registration and before DuplexSession.step()
+      entry fails closed (no unsubscribed output onto sink B); next tick binds sink B cleanly.
+    - P1-R9-01: Cross-sink item_id=1 collision cannot steal deliver_in_flight() or complete_in_flight().
+    - P1-R9-02: Delayed pre-reset tick paused in on_token() cannot pollute post-reset
+      _user_turn_ids, _consec_user_silence, observe_user_turn, or tick_index; normal same-session
+      barge-in preserves user input.
+    - P2-R9-01: Evicted-then-revoked phrase history entry never resurrects on later rollback.
+    - P2-R9-02: Extreme finite FP32 [3e38, 3e38] prototype normalizes cleanly without L2 overflow.
+    """
+    import threading
+    from adhara_core.duplex import (
+        DuplexAction,
+        DuplexSession,
+        SentenceChunkedTextSink,
+        _SINK_EMIT_TLS,
+    )
+    from adhara_core.world_brain import (
+        Adhara31WorldBrain,
+        DeterministicPatchFrontend,
+        HorizonSafetyGuard,
+        WSVFiveHeadModule,
+        WorldStateBus,
+        WorldStatePacket,
+    )
+
+    torch.manual_seed(42)
+    tok = ByteBPETokenizer(regex_version="v2")
+    word_ids = [t for t in tok.encode("A", allow_special=False) if t > 3]
+    assert word_ids
+
+    def _make_brain(sink: SentenceChunkedTextSink, seed: int = 901):
+        m = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=seed)
+        m.eval()
+        m.enable_episodic_memory()
+        m.enable_duplex(tick_ms=80, world_state_dim=32)
+        b = Adhara31WorldBrain(
+            srg_model=m,
+            tokenizer=tok,
+            visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=seed),
+            wsv_heads=WSVFiveHeadModule(16),
+            horizon_guard=HorizonSafetyGuard(),
+            world_state_dim=32,
+        )
+        b.duplex_session.tts_sink = sink
+        return b, m
+
+    def _install_ctrl_forward(model: AdharaSRG, action_holder: list[int], token_id: int):
+        orig_fwd = model.forward_duplex
+
+        def _ctrl_fwd(*args, **kwargs):
+            out = orig_fwd(*args, **kwargs)
+            cl = torch.full_like(out["control_logits"], -20.0)
+            cl[..., action_holder[0]] = 20.0
+            out["control_logits"] = cl
+            tl = torch.full_like(out["logits"], -20.0)
+            tl[..., token_id] = 20.0
+            out["logits"] = tl
+            return out
+
+        model.forward_duplex = _ctrl_fwd  # type: ignore[method-assign]
+
+    # ------------------------------------------------------------------
+    # 1. P0-R9-01A (Queue): bus X/v0 SPEAK -> bus Y/v0 LISTEN -> danger on X & Y
+    # ------------------------------------------------------------------
+    sink_q = SentenceChunkedTextSink(min_flush_chars=1, max_chunk_chars=1, deferred_dispatch=True)
+    brain_a, model_a = _make_brain(sink_q, seed=901)
+    act_a = [int(DuplexAction.SPEAK)]
+    _install_ctrl_forward(model_a, act_a, word_ids[0])
+
+    bus_x = WorldStateBus(state_dim=32)
+    bus_y = WorldStateBus(state_dim=32)
+    safe_x = WorldStatePacket(frame_ts_ms=10, visual_frontend="sim", horizon_margin_mm=50.0, abstention_triggered=False)
+    safe_y = WorldStatePacket(frame_ts_ms=10, visual_frontend="sim", horizon_margin_mm=50.0, abstention_triggered=False)
+    bus_x.publish(safe_x)
+    bus_y.publish(safe_y)
+    assert bus_x.safety_version == 0 and bus_y.safety_version == 0
+
+    r_x = brain_a.step_duplex_from_bus(bus_x, steps_override=1)
+    assert r_x.duplex.action == DuplexAction.SPEAK
+    assert len(sink_q._get_software_queue()) >= 1, "Expected deferred item queued from bus_x"
+
+    act_a[0] = int(DuplexAction.LISTEN)
+    brain_a.step_duplex_from_bus(bus_y, steps_override=1)
+
+    danger_x = WorldStatePacket(frame_ts_ms=20, visual_frontend="sim", horizon_margin_mm=0.2, abstention_triggered=True, abstention_reason="dx")
+    danger_y = WorldStatePacket(frame_ts_ms=20, visual_frontend="sim", horizon_margin_mm=0.2, abstention_triggered=True, abstention_reason="dy")
+    bus_x.publish(danger_x)
+    bus_y.publish(danger_y)
+
+    assert sink_q.drain_to_device() == [], "P0-R9-01A: bus X queued item leaked after switching to bus Y/v0!"
+
+    # ------------------------------------------------------------------
+    # 2. P0-R9-01A (Unfinished sentence buffer + direct cross-domain flush_remaining)
+    # ------------------------------------------------------------------
+    sink_buf = SentenceChunkedTextSink(min_flush_chars=16, max_chunk_chars=32, deferred_dispatch=True)
+    brain_buf, model_buf = _make_brain(sink_buf, seed=902)
+    act_buf = [int(DuplexAction.SPEAK)]
+    _install_ctrl_forward(model_buf, act_buf, word_ids[0])
+
+    bus_x2 = WorldStateBus(state_dim=32)
+    bus_y2 = WorldStateBus(state_dim=32)
+    bus_x2.publish(safe_x)
+    bus_y2.publish(safe_y)
+
+    brain_buf.step_duplex_from_bus(bus_x2, steps_override=1)
+    assert sink_buf.pending_text(session_id=brain_buf.duplex_session.session_id) != ""
+    act_buf[0] = int(DuplexAction.LISTEN)
+    r_y2 = brain_buf.step_duplex_from_bus(bus_y2, steps_override=1)
+    assert r_y2.duplex.tts_flushed == [] and sink_buf.drain_to_device() == []
+
+    # Direct flush_remaining cross-domain check: buffer under domain X, flush under domain Y -> rejected!
+    direct_sink = SentenceChunkedTextSink(min_flush_chars=16, max_chunk_chars=32, deferred_dispatch=False)
+    _SINK_EMIT_TLS.session_id = 99
+    _SINK_EMIT_TLS.safety_version = 0
+    _SINK_EMIT_TLS.safety_domain = bus_x2.bus_id
+    try:
+        direct_sink.on_token("ab")
+        assert direct_sink.pending_text(session_id=99) == "ab"
+        _SINK_EMIT_TLS.safety_domain = bus_y2.bus_id
+        assert direct_sink.flush_remaining() == [], "Cross-domain flush_remaining must reject foreign buffer!"
+    finally:
+        _SINK_EMIT_TLS.session_id = None
+        _SINK_EMIT_TLS.safety_version = None
+        _SINK_EMIT_TLS.safety_domain = None
+
+    # ------------------------------------------------------------------
+    # 3. P0-R9-01B: Post-subscription, pre-entry sink rebind A -> B fails closed
+    # ------------------------------------------------------------------
+    sink_a = SentenceChunkedTextSink(min_flush_chars=1, max_chunk_chars=1, deferred_dispatch=True)
+    sink_b = SentenceChunkedTextSink(min_flush_chars=1, max_chunk_chars=1, deferred_dispatch=True)
+    brain_rb, model_rb = _make_brain(sink_a, seed=903)
+    act_rb = [int(DuplexAction.SPEAK)]
+    _install_ctrl_forward(model_rb, act_rb, word_ids[0])
+
+    bus_rb = WorldStateBus(state_dim=32)
+    bus_rb.publish(safe_x)
+
+    orig_reg = bus_rb.register_abort_listener
+    rebind_done = [False]
+
+    def _rebind_after_reg(cb):
+        sub_id = orig_reg(cb)
+        if not rebind_done[0]:
+            rebind_done[0] = True
+            # Simulates concurrent rebind thread swapping session.tts_sink = B at T2
+            # AFTER A was subscribed to bus_rb and BEFORE DuplexSession._step_impl() runs!
+            brain_rb.duplex_session.tts_sink = sink_b
+        return sub_id
+
+    bus_rb.register_abort_listener = _rebind_after_reg  # type: ignore[method-assign]
+    r_rb1 = brain_rb.step_duplex_from_bus(bus_rb, steps_override=1)
+    assert r_rb1.duplex.action == DuplexAction.YIELD and r_rb1.duplex.steps_executed == 0
+    assert sink_b.drain_to_device() == [], "P0-R9-01B: unsubscribed sink_b received output after T2 rebind!"
+
+    # Also test T2 happening STRICTLY AFTER bind_lock releases (right before DuplexSession.step entry)!
+    sink_c = SentenceChunkedTextSink(min_flush_chars=1, max_chunk_chars=1, deferred_dispatch=True)
+    orig_step = brain_rb.duplex_session.step
+    late_rebind = [False]
+
+    def _rebind_at_step_entry(*args, **kwargs):
+        if not late_rebind[0]:
+            late_rebind[0] = True
+            brain_rb.duplex_session.tts_sink = sink_c
+        return orig_step(*args, **kwargs)
+
+    brain_rb.duplex_session.step = _rebind_at_step_entry  # type: ignore[method-assign]
+    r_rb_late = brain_rb.step_duplex_from_bus(bus_rb, steps_override=1)
+    brain_rb.duplex_session.step = orig_step  # type: ignore[method-assign]
+    assert r_rb_late.duplex.action == DuplexAction.YIELD and r_rb_late.duplex.steps_executed == 0
+    assert sink_c.drain_to_device() == [], "P0-R9-01B: unsubscribed sink_c received output after post-lock T2 rebind!"
+
+    # Next tick binds sink_c cleanly; subsequent danger cancels sink_c's queued output!
+    r_rb2 = brain_rb.step_duplex_from_bus(bus_rb, steps_override=1)
+    assert r_rb2.duplex.action == DuplexAction.SPEAK
+    assert len(sink_c._get_software_queue()) >= 1
+    bus_rb.publish(danger_x)
+    assert sink_c.drain_to_device() == [], "Subscribed sink_c must cancel queued output upon bus danger!"
+
+    # ------------------------------------------------------------------
+    # 4. P1-R9-01: Cross-sink item_id=1 collision cannot steal delivery or completion
+    # ------------------------------------------------------------------
+    sa = SentenceChunkedTextSink(deferred_dispatch=True)
+    sb = SentenceChunkedTextSink(deferred_dispatch=True)
+    assert sa.on_flush_versioned("OLD", safety_version=0, session_id=7) is True
+    assert sb.on_flush_versioned("NEW", safety_version=0, session_id=7) is True
+    ok_a, old_item = sa.consume_versioned_output()
+    ok_b, new_item = sb.consume_versioned_output()
+    assert ok_a and ok_b and old_item is not None and new_item is not None
+    assert old_item.item_id == new_item.item_id == 1
+    sa.cancel_session_output(7)
+
+    assert sb.is_output_valid(old_item) is False
+    assert sb.deliver_in_flight(old_item) is False, "Foreign cancelled item stole delivery on sink B!"
+    assert sb.complete_in_flight(old_item) is False, "Foreign item completed sink B's in-flight slot!"
+    assert sb.deliver_in_flight(new_item) is True, "Sink B's own NEW item must still deliver once!"
+    assert sb.deliver_in_flight(new_item) is False, "Double delivery on sink B must be rejected!"
+
+    # ------------------------------------------------------------------
+    # 5. P1-R9-02: Delayed pre-reset tick paused in on_token() cannot pollute post-reset session
+    # ------------------------------------------------------------------
+    entered_on_token = threading.Event()
+    release_on_token = threading.Event()
+
+    class _PausingSink(SentenceChunkedTextSink):
+        def on_token(self, text_delta: str) -> list[str]:
+            entered_on_token.set()
+            release_on_token.wait(timeout=5.0)
+            return super().on_token(text_delta)
+
+    pause_sink = _PausingSink(min_flush_chars=1, max_chunk_chars=1)
+    model_rst = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=904)
+    model_rst.eval()
+    model_rst.enable_episodic_memory()
+    model_rst.enable_duplex(tick_ms=80, world_state_dim=32)
+    obs_calls = [0]
+    orig_obs = model_rst.observe_user_turn
+
+    def _spy_obs(*args, **kwargs):
+        obs_calls[0] += 1
+        return orig_obs(*args, **kwargs)
+
+    model_rst.observe_user_turn = _spy_obs  # type: ignore[assignment]
+    act_rst = [int(DuplexAction.SPEAK)]
+    _install_ctrl_forward(model_rst, act_rst, word_ids[0])
+    sess_rst = DuplexSession(model_rst, tok, tts_sink=pause_sink, silence_write_patience=1)
+
+    res_holder: list = []
+
+    def _old_tick():
+        res_holder.append(
+            sess_rst.step(
+                user_token_id=17,
+                steps_override=1,
+                allow_write=True,
+            )
+        )
+
+    th = threading.Thread(target=_old_tick)
+    th.start()
+    assert entered_on_token.wait(timeout=5.0), "Old tick did not reach on_token"
+    sess_rst.reset()
+    release_on_token.set()
+    th.join(timeout=5.0)
+    assert not th.is_alive()
+    assert sess_rst._user_turn_ids == [], f"P1-R9-02: old tick polluted post-reset _user_turn_ids={sess_rst._user_turn_ids}"
+    assert sess_rst._consec_user_silence == 0
+    assert sess_rst.tick_index == 0, f"P1-R9-02: old tick polluted post-reset tick_index={sess_rst.tick_index}"
+    assert obs_calls[0] == 0
+
+    # Normal same-session barge-in (NO reset) must still preserve legitimate user input U=17!
+    sess_barge = DuplexSession(model_rst, tok, tts_sink=SentenceChunkedTextSink(), silence_write_patience=2)
+    sess_barge.speaking = True
+    r_barge = sess_barge.step(user_token_id=17, force_interrupt=True, steps_override=1)
+    assert r_barge.action == DuplexAction.YIELD
+    assert sess_barge._user_turn_ids == [17], "Normal same-session barge-in must preserve user speech token!"
+
+    # ------------------------------------------------------------------
+    # 6. P2-R9-01: Evicted-then-revoked history entry never resurrects on later rollback
+    # ------------------------------------------------------------------
+    h_sink = SentenceChunkedTextSink(max_history=16)
+    for i in range(1, 17):
+        h_sink._record_phrase(f"H{i}")
+    h_sink._record_phrase("A")
+    tok_a = getattr(_SINK_EMIT_TLS, "last_phrase_rec")
+    for i in range(1, 16):
+        h_sink._record_phrase(f"C{i}")
+    h_sink._record_phrase("B")
+    tok_b = getattr(_SINK_EMIT_TLS, "last_phrase_rec")
+    # A was evicted to ring when B was recorded; rolling back A then B must NOT resurrect A!
+    h_sink._rollback_recorded_phrase(tok_a)
+    h_sink._rollback_recorded_phrase(tok_b)
+    assert "A" not in h_sink.flushed_phrases, f"P2-R9-01: revoked A resurrected: {h_sink.flushed_phrases}"
+    assert h_sink.flushed_phrases == ["H16"] + [f"C{i}" for i in range(1, 16)]
+
+    # ------------------------------------------------------------------
+    # 7. P2-R9-02: Extreme finite FP32 [3e38, 3e38] prototype normalized cleanly without L2 overflow
+    # ------------------------------------------------------------------
+    em = model_rst.episodic_memory
+    assert em is not None
+    huge_vec = torch.tensor([3e38, 3e38], dtype=torch.float32)
+    em.register_visual_prototype(0, huge_vec, append=False)
+    p0 = em.visual_prototypes[0]
+    assert torch.isfinite(p0).all() and abs(float(p0.norm().item()) - 1.0) < 1e-5
+    em.load_metadata({"entity_slot_map": {"obj": 1}, "visual_prototypes": {1: huge_vec}})
+    p1 = em.visual_prototypes[1]
+    assert torch.isfinite(p1).all() and abs(float(p1.norm().item()) - 1.0) < 1e-5
+    with pytest.raises(ValueError):
+        em.register_visual_prototype(2, torch.tensor([0.0, 0.0], dtype=torch.float32))
+
+
+
 
 
 

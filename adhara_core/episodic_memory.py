@@ -243,14 +243,8 @@ class SRGEpisodicMemoryBank(nn.Module):
             for sid, vec in (meta.get("visual_prototypes") or {}).items():
                 sid_i = int(sid)
                 if 0 <= sid_i < self.n_slots and isinstance(vec, torch.Tensor) and vec.numel() > 0:
-                    t = vec.detach().cpu().float()
-                    if not torch.isfinite(t).all():
-                        raise ValueError(f"non-finite visual prototype for slot {sid_i}")
-                    views_2d = t if t.ndim == 2 else t.reshape(1, -1)
-                    if float(views_2d.norm(dim=-1).min().item()) <= 1e-8:
-                        raise ValueError(f"zero-norm visual prototype for slot {sid_i}")
-                    normed = F.normalize(views_2d, dim=-1, eps=1e-12)
-                    new_protos[sid_i] = normed if t.ndim == 2 else normed[0]
+                    normed = self._validate_and_norm_proto(vec)
+                    new_protos[sid_i] = normed if vec.ndim == 2 else normed[0]
         with self._mem_lock:
             self._assert_writable()
             self.entity_slot_map = new_entity_map
@@ -279,9 +273,22 @@ class SRGEpisodicMemoryBank(nn.Module):
         if not torch.isfinite(raw).all():
             raise ValueError("visual prototype feature must contain only finite values")
         new_views = raw if raw.ndim == 2 else raw.reshape(1, -1)
-        if float(new_views.norm(dim=-1).min().item()) <= 1e-8:
-            raise ValueError("visual prototype feature must have non-zero norm")
-        return F.normalize(new_views, dim=-1, eps=1e-12)
+        # Overflow-safe scaled L2 normalization in float64 (P2-R9-02): handles extreme finite FP32
+        # vectors such as [3e38, 3e38] cleanly without L2 norm overflowing to inf -> 0.
+        views64 = new_views.to(dtype=torch.float64)
+        row_max = views64.abs().amax(dim=-1, keepdim=True)
+        if float(row_max.min().item()) <= 0.0:
+            raise ValueError("visual prototype feature has zero-norm (must have non-zero norm)")
+        scaled = views64 / row_max
+        scaled_norms = scaled.norm(dim=-1, keepdim=True)
+        if (not torch.isfinite(scaled_norms).all()) or float(scaled_norms.min().item()) <= 1e-8:
+            raise ValueError("visual prototype feature must have finite non-zero norm")
+        if bool(((row_max <= 1.0) & ((row_max * scaled_norms) <= 1e-8)).any().item()):
+            raise ValueError("visual prototype feature has zero-norm (must have non-zero norm)")
+        normed = (scaled / scaled_norms).to(dtype=torch.float32)
+        if (not torch.isfinite(normed).all()) or float(normed.norm(dim=-1).min().item()) <= 0.5:
+            raise ValueError("visual prototype normalization produced degenerate unit vector")
+        return normed
 
     @torch.no_grad()
     def register_visual_prototype(
