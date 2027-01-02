@@ -1171,6 +1171,7 @@ class AdharaSRG(nn.Module):
             raw["oja_step"],
             raw["all_keys"],
             int(raw["k_eff"]),
+            exact_quota_split=bool(getattr(self, "_quota_matched_unit_routing", False)),
         )
 
     def forward(

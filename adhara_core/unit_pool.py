@@ -1352,31 +1352,31 @@ class PagedUnitPool(nn.Module):
                     top_rank, top_idx = torch.topk(scores, k=k_eff, dim=-1)
                     valid_sel = torch.isfinite(top_rank)
 
-        # Decoupled local sigmoid gates (invariant to total page count), with C^0 continuous
-        # losing-twin gate ramp across the unlock phase (progress 0.5 -> 1.0) applied uniformly
-        # across BOTH dynamic and fixed gates, plus exact 0.0 mask on invalid / -inf slots (P1-R3-01/02).
+        # Decoupled local sigmoid gates (invariant to total page count), preserving pre-ramp
+        # gate mass in the denominator so single-loser / low-K rows ramp smoothly from 0 -> 1
+        # without a 0.50 -> 0.51 normalization jump (P1-R6-03A), plus exact 0.0 mask on invalid slots.
         if fixed_gates is not None:
-            raw_fixed = fixed_gates.to(device=device, dtype=torch.float32)
+            pre_ramp = torch.where(valid_sel, fixed_gates.to(device=device, dtype=torch.float32), torch.zeros_like(fixed_gates, dtype=torch.float32))
+            scaled = pre_ramp
             if active_pair is not None and loses_pair is not None and pair_progress is not None:
                 top_loses = torch.gather(loses_pair, dim=-1, index=top_idx)
                 if bool(top_loses.any()):
                     top_prog = pair_progress.index_select(0, top_idx.reshape(-1)).view_as(top_idx)
                     loser_scale = ((top_prog - 0.5) * 2.0).clamp(0.0, 1.0)
-                    raw_fixed = torch.where(top_loses, raw_fixed * loser_scale, raw_fixed)
-            raw_fixed = torch.where(valid_sel, raw_fixed, torch.zeros_like(raw_fixed))
-            denom = raw_fixed.sum(dim=-1, keepdim=True)
-            norm_gates = torch.where(denom > 0.0, raw_fixed / denom.clamp(min=1e-6), torch.zeros_like(raw_fixed))
+                    scaled = torch.where(top_loses, pre_ramp * loser_scale, pre_ramp)
+            denom = pre_ramp.sum(dim=-1, keepdim=True)
+            norm_gates = torch.where(denom > 0.0, scaled / denom.clamp(min=1e-6), torch.zeros_like(scaled))
         else:
             top_raw = torch.gather(raw_cos, dim=-1, index=top_idx)
-            raw_gates = torch.sigmoid(top_raw / self.routing_temp)
+            pre_ramp = torch.where(valid_sel, torch.sigmoid(top_raw / self.routing_temp), torch.zeros_like(top_raw))
+            scaled = pre_ramp
             if active_pair is not None and loses_pair is not None and pair_progress is not None:
                 top_loses = torch.gather(loses_pair, dim=-1, index=top_idx)
                 if bool(top_loses.any()):
                     top_prog = pair_progress.index_select(0, top_idx.reshape(-1)).view_as(top_idx)
                     loser_scale = ((top_prog - 0.5) * 2.0).clamp(0.0, 1.0)
-                    raw_gates = torch.where(top_loses, raw_gates * loser_scale, raw_gates)
-            raw_gates = torch.where(valid_sel, raw_gates, torch.zeros_like(raw_gates))
-            norm_gates = raw_gates / (raw_gates.sum(dim=-1, keepdim=True) + 1e-6)
+                    scaled = torch.where(top_loses, pre_ramp * loser_scale, pre_ramp)
+            norm_gates = scaled / (pre_ramp.sum(dim=-1, keepdim=True) + 1e-6)
 
         next_damping = self.revisit_decay * eff_damping
         next_damping = next_damping.scatter_add(dim=-1, index=top_idx, src=norm_gates.detach())
@@ -1400,7 +1400,8 @@ class PagedUnitPool(nn.Module):
                 self, x_flat, members.reshape_as(top_idx_flat), gates_flat, ablate_transitions, slot_overrides, seq_len)
             if update_stats:
                 self._update_balance_and_variance_axes(
-                    routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active, valid_mask=valid_sel.detach()
+                    routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active,
+                    valid_mask=valid_sel.detach(), exact_quota_split=exact_quota_split,
                 )
             return dx.view(bsz, seq_len, -1), dr.view(bsz, seq_len, -1), next_damping, top_idx, norm_gates
         if self.config.fast_dispatch and slot_overrides is None:
@@ -1431,7 +1432,8 @@ class PagedUnitPool(nn.Module):
                 )
             if update_stats:
                 self._update_balance_and_variance_axes(
-                    routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active, valid_mask=valid_sel.detach()
+                    routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active,
+                    valid_mask=valid_sel.detach(), exact_quota_split=exact_quota_split,
                 )
             return (dx.view(bsz, seq_len, -1), dr.view(bsz, seq_len, -1), next_damping, top_idx, norm_gates)
 
@@ -1545,7 +1547,8 @@ class PagedUnitPool(nn.Module):
 
         if update_stats:
             self._update_balance_and_variance_axes(
-                routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active, valid_mask=valid_sel.detach()
+                routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active,
+                valid_mask=valid_sel.detach(), exact_quota_split=exact_quota_split,
             )
 
         return (
@@ -1631,6 +1634,8 @@ class PagedUnitPool(nn.Module):
         oja_step: torch.Tensor,
         all_keys: torch.Tensor,
         k_eff: int,
+        *,
+        exact_quota_split: bool = False,
     ) -> None:
         """Apply one exact EMA, split-quota sign balance update, and Oja axis normalization."""
         total_slots = all_keys.shape[0]
@@ -1644,9 +1649,10 @@ class PagedUnitPool(nn.Module):
         n_writable_act = int((active & writable).sum().item())
         n_locked_act = int((active & (~writable)).sum().item())
         k_l, k_w = self.solve_dual_pool_quota(n_locked_act, n_writable_act, int(k_eff), self.top_k_writable)
-        if k_w > 0 and k_l > 0:
-            t_w = float(k_w) / float(max(1, n_writable_act))
-            t_l = float(k_l) / float(max(1, n_locked_act))
+        if exact_quota_split or (k_w > 0 and k_l > 0):
+            # P1-R6-02: Preserve exact per-pool targets even when one pool has 0 quota (e.g. Kw=0 -> t_w=0.0).
+            t_w = float(k_w) / float(max(1, n_writable_act)) if n_writable_act > 0 else 0.0
+            t_l = float(k_l) / float(max(1, n_locked_act)) if n_locked_act > 0 else 0.0
             target_rates = torch.where(
                 writable,
                 torch.full((total_slots,), t_w, device=counts.device, dtype=torch.float32),
@@ -1713,6 +1719,7 @@ class PagedUnitPool(nn.Module):
         all_keys: torch.Tensor,
         n_active: int,
         valid_mask: torch.Tensor | None = None,
+        exact_quota_split: bool = False,
     ) -> None:
         """Vectorized lock-gated load-balance bias and 1-step Oja orthogonal variance axis update."""
         del n_active
@@ -1724,6 +1731,7 @@ class PagedUnitPool(nn.Module):
             raw["oja_step"],
             all_keys,
             raw["k_eff"],
+            exact_quota_split=exact_quota_split,
         )
 
     @torch.no_grad()

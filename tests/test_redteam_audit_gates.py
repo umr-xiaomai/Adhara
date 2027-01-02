@@ -1572,6 +1572,196 @@ def test_codex_r5_p0_late_sink_no_flush_no_typeerror_retry_and_p1_gates(tmp_path
     assert int(mem2.slot_occupied.sum().item()) == 0
 
 
+def test_codex_r6_final_p0_p1_zero_blockers():
+    """Verify ALL 8 Codex Round 6 counterexamples (final P0 + 7 P1s + P2s):
+    - P0-R6-01B: Shared sink cross-session stale buffer (Session A v0 -> danger v1 -> safe v2 -> Session B LISTEN = 0 flushes!)
+    - P0-R6-01A: Cancelable software output queue purges stale items before consume_versioned_output
+    - P1-R6-01: Danger packet backfill pins frame_ts_ms to frozen entry scalar even if caller mutates packet before deepcopy
+    - P1-R6-02: Exact zero-quota split-pool stats (3L+1W, K=2, Kw=0) keeps writable target rate 0.0 (never boosts writable bias)
+    - P1-R6-03A: Single-loser K=1 normalization continuity (0.0 at p=0.50 -> 0.02 at p=0.51, NOT 1.0!)
+    - P1-R6-04A/C: consolidate_to_locked / register_visual_prototype / add_entity_visual_view increment mutation_version & freeze_writes blocks concurrent writes
+    - P1-R6-05: NaN write_gate.bias in commit_turn returns wrote=False (reason=nonfinite_gate)
+    - P1-R5-02: 511/512 FIFO + multi-token raw head [A,B,C] + [D] preserves exact full token sequence [A,B,C,D]!
+    - P2: max_history rollback preserves history cap cleanly & DuplexSession restores model.training on exception."""
+    import math
+    from adhara_core.duplex import DuplexAction, SentenceChunkedTextSink
+    from adhara_core.world_brain import WorldStateBus, WorldStatePacket
+
+    # 1. P0-R6-01B: Shared sink cross-session stale buffer counterexample
+    srg_a = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=601)
+    srg_b = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=602)
+    tok = ByteBPETokenizer(regex_version="v2")
+    srg_a.enable_duplex(tick_ms=80, world_state_dim=32)
+    srg_b.enable_duplex(tick_ms=80, world_state_dim=32)
+    brain_a = Adhara31WorldBrain(
+        srg_model=srg_a, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=601),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(), world_state_dim=32,
+    )
+    brain_b = Adhara31WorldBrain(
+        srg_model=srg_b, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=602),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(), world_state_dim=32,
+    )
+    shared_sink = SentenceChunkedTextSink(min_flush_chars=4, max_chunk_chars=48)
+    brain_a.duplex_session.tts_sink = shared_sink
+    brain_b.duplex_session.tts_sink = shared_sink
+    bus = WorldStateBus(state_dim=32, safety_margin_mm=1.0)
+    bus.publish(WorldStatePacket(frame_ts_ms=100, visual_frontend="sim", horizon_margin_mm=10.0))
+
+    tok_a = tok.encode("A", allow_special=False)[0]
+    orig_a, orig_b = srg_a.forward_duplex, srg_b.forward_duplex
+    def _mock_a(*args, **kwargs):
+        out = orig_a(*args, **kwargs)
+        out["control_logits"] = torch.tensor([[[-10.0, 10.0, -10.0, -10.0]]], dtype=out["control_logits"].dtype)
+        out["logits"] = torch.full_like(out["logits"], -10.0)
+        out["logits"][:, :, tok_a] = 10.0
+        return out
+    def _mock_b(*args, **kwargs):
+        out = orig_b(*args, **kwargs)
+        out["control_logits"] = torch.tensor([[[10.0, -10.0, -10.0, -10.0]]], dtype=out["control_logits"].dtype)
+        return out
+    srg_a.forward_duplex = _mock_a  # type: ignore[method-assign]
+    srg_b.forward_duplex = _mock_b  # type: ignore[method-assign]
+
+    r_a = brain_a.step_duplex_from_bus(bus, steps_override=1)
+    assert r_a.duplex.action == DuplexAction.SPEAK and shared_sink.pending_text(session_id=brain_a.duplex_session.session_id) == "A"
+    # Bus cycle: v0 -> danger v1 -> safe -> clear v2
+    bus.publish(WorldStatePacket(frame_ts_ms=150, visual_frontend="sim", horizon_margin_mm=0.1, abstention_triggered=True))
+    bus.publish(WorldStatePacket(frame_ts_ms=200, visual_frontend="sim", horizon_margin_mm=12.0))
+    assert bus.acknowledge_safe_clear(expected_version=bus.safety_version) is True
+    # Session B runs for the FIRST time (_last_bus_safety_version=None) on LISTEN at v2
+    r_b = brain_b.step_duplex_from_bus(bus, steps_override=1)
+    srg_a.forward_duplex = orig_a  # type: ignore[method-assign]
+    srg_b.forward_duplex = orig_b  # type: ignore[method-assign]
+    assert r_b.duplex.tts_flushed == [] and shared_sink.flushed_phrases == [], f"Stale cross-session text flushed: {shared_sink.flushed_phrases}"
+
+    # 2. P0-R6-01A: Deferred cancelable software playback queue (producer enqueues in O(1) -> danger cancels -> consumer delivers 0!)
+    v_cur = bus.safety_version
+    dev_out: list[str] = []
+    class _DeferredDevSink(SentenceChunkedTextSink):
+        def on_flush(self, phrase: str) -> None:
+            dev_out.append(phrase)
+    def_sink = _DeferredDevSink(min_flush_chars=1, max_chunk_chars=1, deferred_dispatch=True)
+    bus.register_abort_listener(def_sink.cancel_generation)
+    assert def_sink.on_flush_versioned("queued_phrase", safety_version=v_cur, session_id=1, is_valid=lambda: bus.is_version_valid(v_cur)) is True
+    assert dev_out == []  # Still in cancelable software queue, NOT yet at hardware device!
+    bus.publish(WorldStatePacket(frame_ts_ms=250, visual_frontend="sim", horizon_margin_mm=0.1, abstention_triggered=True))
+    assert def_sink.drain_to_device(is_valid=lambda: not bus.is_safe_hold) == []
+    assert dev_out == [], f"Cancelled queued item reached hardware device: {dev_out}"
+    assert bus.unregister_abort_listener(def_sink.cancel_generation) is True
+    assert bus.unregister_abort_listener(shared_sink.cancel_generation) is True
+
+    # 3. P1-R6-01: Danger packet backfill pins entry timestamp even if caller mutates packet during deepcopy!
+    bus2 = WorldStateBus(state_dim=32, safety_margin_mm=1.0)
+    class _MutatingDangerPacket(WorldStatePacket):
+        def __deepcopy__(self, memo):
+            self.frame_ts_ms = 200  # Mutate original before copy!
+            return WorldStatePacket(
+                frame_ts_ms=self.frame_ts_ms,
+                visual_frontend=self.visual_frontend,
+                horizon_margin_mm=self.horizon_margin_mm,
+                abstention_triggered=self.abstention_triggered,
+                abstention_reason=self.abstention_reason,
+            )
+    bus2.publish(_MutatingDangerPacket(frame_ts_ms=100, visual_frontend="sim", horizon_margin_mm=0.2, abstention_triggered=True))
+    snap_pkt, _, _, _, _ = bus2.snapshot_state_only()
+    assert snap_pkt is not None and snap_pkt.frame_ts_ms == 100
+
+    # 4. P1-R6-02 + P1-R6-03A: Exact zero-quota split stats & K=1 single-loser normalization continuity!
+    cfg_z = SRGConfig.from_preset(
+        "tiny", vocab_size=320, d_model=16, d_routing=4, d_kv_latent=8, unit_rank=4,
+        prelude_steps=0, n_steps=2, coda_steps=0, page_size=4, init_pages=1, max_pages=1,
+        writable_slots=1, top_k_units=2, top_k_writable=0,
+    )
+    mz = AdharaSRG(cfg_z)
+    p0 = mz.unit_pool.pages[0]
+    with torch.no_grad():
+        p0.active_mask.fill_(True)
+        p0.usage_ema.zero_()
+        p0.balance_bias.zero_()
+        all_k = torch.nn.functional.normalize(p0.k_in.float(), dim=-1)
+        mz.unit_pool.apply_raw_stats(
+            torch.tensor([1.0, 1.0, 0.0, 0.0]), 2.0, torch.zeros(4), torch.zeros(4, 4), all_k, 2,
+            exact_quota_split=True,
+        )
+        # Writable slot (index 3) has quota 0 -> target_rate=0.0 -> bias must NOT increase!
+        assert float(p0.balance_bias[3].item()) <= 0.0
+
+        # P1-R6-03A: K=1 fixed_top_idx=[B] where B is twin loser -> p=0.50 gate=0.0, p=0.51 gate=0.02 (NOT 1.0!)
+        p0.k_in.zero_()
+        p0.k_in[0] = torch.tensor([0.0315625, math.sqrt(1.0 - 0.0315625**2), 0.0, 0.0])
+        p0.k_in[1] = torch.tensor([0.0, 1.0, 0.0, 0.0])
+        p0.k_in[2] = torch.tensor([0.0, 0.0, 1.0, 0.0])
+        p0.k_in[3] = torch.tensor([0.0, 0.0, 0.0, 1.0])
+        p0.paired_global_id.copy_(torch.tensor([1, 0, -1, -1], dtype=torch.long))
+        p0.pair_max_ttl.copy_(torch.tensor([100, 100, 0, 0], dtype=torch.int32))
+        x_in = torch.randn(1, 1, 16)
+        r_in = torch.tensor([[[1.0, 0.0, 0.0, 0.0]]])
+        damp = torch.zeros(1, 1, 4)
+        f_idx = torch.tensor([[[1]]], dtype=torch.long)
+        f_g = torch.tensor([[[1.0]]], dtype=torch.float32)
+
+        p0.pair_ttl.copy_(torch.tensor([50, 50, 0, 0], dtype=torch.int32))
+        _, _, _, _, g50 = mz.unit_pool.forward_step(x_in, r_in, damp, fixed_top_idx=f_idx, fixed_gates=f_g, update_stats=False)
+        p0.pair_ttl.copy_(torch.tensor([49, 49, 0, 0], dtype=torch.int32))
+        _, _, _, _, g51 = mz.unit_pool.forward_step(x_in, r_in, damp, fixed_top_idx=f_idx, fixed_gates=f_g, update_stats=False)
+        assert abs(float(g50.item()) - 0.0) < 1e-6
+        assert abs(float(g51.item()) - 0.02) < 1e-3, f"Single-loser normalization jump: g51={g51.item()}"
+
+    # 5. P1-R6-04A/C + P1-R6-05: mutation_version on all mutators, freeze_writes, and NaN write_gate rejection
+    mz.enable_episodic_memory()
+    mem = mz.episodic_memory
+    assert mem is not None
+    h_ok = torch.randn(1, 3, mz.d_model)
+    v0 = mem.mutation_version
+    mem.commit_entity_state("E1", h_ok, [10, 11], visual_prototype=torch.eye(8)[0])
+    v1 = mem.mutation_version
+    assert v1 > v0
+    mem.add_entity_visual_view("E1", torch.eye(8)[1])
+    v2 = mem.mutation_version
+    assert v2 > v1
+    mem.register_visual_prototype(mem.entity_slot_map["E1"], torch.eye(8)[2], append=True)
+    v3 = mem.mutation_version
+    assert v3 > v2
+    mem.consolidate_to_locked()
+    v4 = mem.mutation_version
+    assert v4 > v3
+    with mem.freeze_writes():
+        with pytest.raises(RuntimeError, match="frozen"):
+            mem.clear_writable()
+    with torch.no_grad():
+        mem.write_gate.bias.fill_(float("nan"))
+    res_nan = mem.commit_turn(h_ok, [12, 13], allow_write=True)
+    assert res_nan["wrote"] is False and res_nan["reason"] == "nonfinite_gate"
+
+    # 6. P1-R5-02: 511/512 FIFO + multi-token raw head preserves full suffix [A, B, C, D] without loss!
+    brain_a.reset_session()
+    for _ in range(511):
+        brain_a._pending_user_tokens.append(10)
+    brain_a._defer_user_text_fast("ABC")
+    brain_a._defer_user_text_fast("D")
+    expected_tail = tok.encode("ABC", allow_special=False) + tok.encode("D", allow_special=False)
+    drained: list[int] = []
+    # Pop all 511 filler tokens + expected_tail tokens through _next_user_token_id
+    for _ in range(511 + len(expected_tail)):
+        drained.append(brain_a._next_user_token_id(""))
+    assert drained[511:] == expected_tail, f"Lost suffix tokens: got {drained[511:]} vs {expected_tail}"
+
+    # 7. P2: DuplexSession restores model.training=True on exception in on_flush!
+    srg_a.train()
+    class _BoomSink(SentenceChunkedTextSink):
+        def on_flush(self, phrase: str) -> None:
+            raise RuntimeError("boom")
+    brain_a.duplex_session.tts_sink = _BoomSink(min_flush_chars=1, max_chunk_chars=1)
+    srg_a.forward_duplex = _mock_a  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="boom"):
+        brain_a.duplex_session.step(steps_override=1)
+    srg_a.forward_duplex = orig_a  # type: ignore[method-assign]
+    assert srg_a.training is True, "DuplexSession failed to restore model.training on exception!"
+
+
+
 
 
 

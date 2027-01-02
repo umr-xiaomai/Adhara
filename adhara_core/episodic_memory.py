@@ -12,11 +12,12 @@ into native Adhara-SRG without polluting language-model pretraining:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 import random
 import threading
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 import torch
 import torch.nn as nn
@@ -95,11 +96,27 @@ class SRGEpisodicMemoryBank(nn.Module):
         # Reentrant lock serializing concurrent chat vs vision-entity memory slot allocations
         self._mem_lock = threading.RLock()
         self._mutation_version: int = 0
+        self._write_frozen: bool = False
 
     @property
     def mutation_version(self) -> int:
         with self._mem_lock:
             return int(self._mutation_version)
+
+    def _assert_writable(self) -> None:
+        if self._write_frozen:
+            raise RuntimeError("episodic_memory writes are frozen during FSDP ownership swap")
+
+    @contextmanager
+    def freeze_writes(self) -> Iterator[None]:
+        """Temporarily reject concurrent online memory mutations during FSDP unwrap ownership swap (P1-R6-04C)."""
+        with self._mem_lock:
+            self._write_frozen = True
+        try:
+            yield
+        finally:
+            with self._mem_lock:
+                self._write_frozen = False
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
@@ -133,6 +150,7 @@ class SRGEpisodicMemoryBank(nn.Module):
 
     def clear_writable(self) -> None:
         with self._mem_lock:
+            self._assert_writable()
             with torch.no_grad():
                 self.slot_occupied[self.writable_mask] = False
                 self.slot_betas[self.writable_mask] = 1.0
@@ -153,6 +171,7 @@ class SRGEpisodicMemoryBank(nn.Module):
 
     def load_spans(self, spans: dict[int, list[int]] | None) -> None:
         with self._mem_lock:
+            self._assert_writable()
             self.slot_spans = {}
             if spans:
                 for k, v in spans.items():
@@ -189,6 +208,7 @@ class SRGEpisodicMemoryBank(nn.Module):
     def load_metadata(self, meta: dict[str, Any] | None) -> None:
         """Restore dual-track entity index and visual prototypes (backward-compatible)."""
         with self._mem_lock:
+            self._assert_writable()
             self.entity_slot_map = {}
             self.visual_prototypes = {}
             if meta:
@@ -253,6 +273,7 @@ class SRGEpisodicMemoryBank(nn.Module):
         cap = max(1, int(max_views))
 
         with self._mem_lock:
+            self._assert_writable()
             if append and sid in self.visual_prototypes:
                 old_views = self._proto_views_2d(self.visual_prototypes[sid])
                 if old_views.shape[-1] != new_views.shape[-1]:
@@ -262,10 +283,12 @@ class SRGEpisodicMemoryBank(nn.Module):
                     )
                 combined = torch.cat([old_views, new_views], dim=0)[-cap:]
                 self.visual_prototypes[sid] = combined[0] if combined.shape[0] == 1 else combined
+                self._mutation_version += 1
                 return int(combined.shape[0])
 
             trimmed = new_views[-cap:]
             self.visual_prototypes[sid] = trimmed[0] if trimmed.shape[0] == 1 else trimmed
+            self._mutation_version += 1
             return int(trimmed.shape[0])
 
     @torch.no_grad()
@@ -281,6 +304,7 @@ class SRGEpisodicMemoryBank(nn.Module):
         new_views = self._validate_and_norm_proto(feature)
         cap = max(1, int(max_views))
         with self._mem_lock:
+            self._assert_writable()
             sid = self.entity_slot_map.get(eid)
             if sid is None:
                 raise KeyError(f"unknown track_id {eid!r}; call register_unknown_object first")
@@ -293,9 +317,11 @@ class SRGEpisodicMemoryBank(nn.Module):
                     )
                 combined = torch.cat([old_views, new_views], dim=0)[-cap:]
                 self.visual_prototypes[sid] = combined[0] if combined.shape[0] == 1 else combined
+                self._mutation_version += 1
                 return int(combined.shape[0])
             trimmed = new_views[-cap:]
             self.visual_prototypes[sid] = trimmed[0] if trimmed.shape[0] == 1 else trimmed
+            self._mutation_version += 1
             return int(trimmed.shape[0])
 
     @torch.no_grad()
@@ -352,6 +378,7 @@ class SRGEpisodicMemoryBank(nn.Module):
             raise ValueError("non-finite neural key generated in commit_entity_state")
 
         with self._mem_lock:
+            self._assert_writable()
             prev_sid = self.entity_slot_map.get(eid, -1)
             existing_prev_proto = self.visual_prototypes.get(prev_sid) if prev_sid >= 0 else None
             # Pre-validate append dimension compatibility BEFORE retiring/mutating any locked slot (P1-R3-06).
@@ -700,7 +727,20 @@ class SRGEpisodicMemoryBank(nn.Module):
         w_beta = float(prop["write_beta"][0].item())
         u_beta = float(prop["update_beta"][0].item())
         if force_write_scale is not None:
-            w_beta = min(1.0, max(0.0, w_beta * float(force_write_scale)))
+            f_scale = float(force_write_scale)
+            if not math.isfinite(f_scale) or f_scale < 0.0:
+                raise ValueError(f"force_write_scale must be finite and nonnegative, got {force_write_scale!r}")
+            w_beta = min(1.0, max(0.0, w_beta * f_scale))
+        # P1-R6-05: Explicitly reject non-finite write/update gates so NaN never bypasses `< write_threshold`!
+        if (not math.isfinite(w_beta)) or (not math.isfinite(u_beta)):
+            return {
+                "wrote": False,
+                "slot_id": -1,
+                "overwrote": False,
+                "reason": "nonfinite_gate",
+                "write_beta": w_beta,
+                "update_beta": u_beta,
+            }
 
         if w_beta < self.write_threshold:
             return {
@@ -715,6 +755,8 @@ class SRGEpisodicMemoryBank(nn.Module):
         ov_thr = self.overwrite_cos_update if is_update else self.overwrite_cos_new
 
         with self._mem_lock:
+            if commit:
+                self._assert_writable()
             w_occ = self.writable_mask & self.slot_occupied
             occ_ids = torch.nonzero(w_occ, as_tuple=False).squeeze(-1)
             # Strictly isolate chat turns from deterministic physical-entity slots so dialogue never
@@ -915,6 +957,7 @@ class SRGEpisodicMemoryBank(nn.Module):
     def consolidate_to_locked(self) -> dict[str, int]:
         """Losslessly migrate occupied writable slots into locked bank slots."""
         with self._mem_lock:
+            self._assert_writable()
             src_ids = torch.nonzero(self.writable_mask & self.slot_occupied, as_tuple=False).squeeze(-1).tolist()
             locked_free = torch.nonzero((~self.writable_mask) & (~self.slot_occupied), as_tuple=False).squeeze(-1).tolist()
             migrated = 0
@@ -933,6 +976,8 @@ class SRGEpisodicMemoryBank(nn.Module):
                 self.slot_occupied[src] = False
                 self.slot_betas[src] = 1.0
                 migrated += 1
+            if migrated > 0:
+                self._mutation_version += 1
             return {"migrated": migrated, "remaining_writable_occupied": len(src_ids) - migrated}
 
 

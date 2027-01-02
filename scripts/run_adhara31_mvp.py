@@ -565,6 +565,7 @@ def run_mvp2_jepa_wsv_heads(
             f"overlap_image_paths={len(overlap_paths)}, overlap_image_sha256={len(overlap_hashes)}"
         )
     input_split_audit = {
+        "file_sha256_applicable": bool(tr_paths or ev_paths),
         "train_unique_image_paths": len(tr_paths),
         "eval_unique_image_paths": len(ev_paths),
         "train_unique_image_sha256": len(tr_hashes),
@@ -572,8 +573,8 @@ def run_mvp2_jepa_wsv_heads(
         "overlap_pair_ids": 0,
         "overlap_image_paths": 0,
         "overlap_image_sha256": 0,
-        "train_images_manifest_sha256": hashlib.sha256("\n".join(sorted(tr_hashes)).encode("utf-8")).hexdigest(),
-        "eval_images_manifest_sha256": hashlib.sha256("\n".join(sorted(ev_hashes)).encode("utf-8")).hexdigest(),
+        "train_images_manifest_sha256": hashlib.sha256("\n".join(sorted(tr_hashes)).encode("utf-8")).hexdigest() if tr_hashes else None,
+        "eval_images_manifest_sha256": hashlib.sha256("\n".join(sorted(ev_hashes)).encode("utf-8")).hexdigest() if ev_hashes else None,
     }
 
     train_batches = [_extract_wsv_batch(p, brain.visual_frontend, brain.wsv_heads.label_maps) for p in train_pairs]
@@ -1371,7 +1372,7 @@ def _format_markdown(report: dict[str, Any]) -> str:
         "|---|---|---|",
         f"| **MVP-1 Footprint** | Full-stack Peak VRAM / System-0 Pair Latency / Horizon Rate | `{m1['vram']['peak_gib']:.3f} GiB` / `{m1['system0_pair_ms_median']} ms` / `{m1['horizon_max_hz']} Hz` |",
         f"| **MVP-2 WSV 5 Heads** | 5-Head Mean Macro-F1 (`{m2['train_pairs']} train / {m2['eval_pairs']} eval`) | `{m2['five_head_mean_macro_f1'] * 100:.2f}%` (Change `{m2['heads']['change']['macro_f1']*100:.1f}%`, Type `{m2['heads']['type']['macro_f1']*100:.1f}%`, Rel `{m2['heads']['relation']['macro_f1']*100:.1f}%`) |",
-        f"| **MVP-3 T6-Hard Occlusion** | Long-Occlusion Recall (`{m3['tracked_entities']}` identical-template entities) | Stateless `0.0%` vs **Adhara3.1 `{list(m3['horizons'].values())[-1]['adhara31_dual_track_recall']*100:.1f}%`** (`{m3['adhara31_cross_entity_overwrites']}` cross-entity overwrites; neural-only R@1: `{list(m3['horizons'].values())[-1]['neural_only_retrieve_recall_at_1']*100:.1f}%`, overwrites: `{m3['neural_only_actual_overwrites']}`) |",
+        f"| **MVP-3 T6-Hard Occlusion** | Long-Occlusion Recall (`{m3['tracked_entities']}` identical-template entities) | Stateless `0.0%` vs **Adhara3.1 `{list(m3['horizons'].values())[-1]['adhara31_dual_track_recall']*100:.1f}%`** (`{m3['adhara31_cross_entity_overwrites']}` cross-entity overwrites; neural-only R@1: `{list(m3['horizons'].values())[-1]['neural_only_retrieve_recall_at_1']*100:.1f}%`, cross-entity overwrites: `{m3['neural_only_cross_entity_overwrites']}`, total overwrites: `{m3['neural_only_actual_overwrites']}`) |",
         f"| **MVP-4 T10 1-Shot OOD** | 1-Shot Visual Prototype Recognition / Unseen Abstention | `{m4['oneshot_recognition_hits']}` (`{m4['oneshot_recognition_accuracy']*100:.1f}%`) / `{m4['unseen_distractor_abstentions']}` (`{m4['unseen_distractor_abstention_rate']*100:.1f}%`), reg `{m4['registration_latency_ms_mean']} ms` |",
         f"| **MVP-5 Duplex + SSE** | 1 mm Safety & Barge-in `YIELD` P95 / Live SSE `|ΔNLL|` | Safety `{m5['safety_1mm_yield_rate']}`, Barge-in `{m5['bargein_yield_rate']}`, P95 `{m5['yield_tick_ms_p95']} ms` / SSE `{m5['sse_growth']['pages_before']}→{m5['sse_growth']['pages_after']}`p `|ΔNLL|={m5['sse_growth']['delta_nll_abs']}` |",
         "",

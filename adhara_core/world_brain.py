@@ -964,6 +964,15 @@ class WorldStateBus:
             if listener not in self._abort_listeners:
                 self._abort_listeners.append(listener)
 
+    def unregister_abort_listener(self, listener: Callable[[int, str], None]) -> bool:
+        """Unregister a previously attached cancellation hook to bound listener list growth."""
+        with self._lock:
+            try:
+                self._abort_listeners.remove(listener)
+                return True
+            except ValueError:
+                return False
+
     def _is_packet_dangerous(self, packet: WorldStatePacket) -> tuple[bool, str | None]:
         margin = float(packet.horizon_margin_mm)
         if packet.abstention_triggered:
@@ -985,6 +994,7 @@ class WorldStateBus:
         with self._lock:
             is_danger, danger_reason = self._is_packet_dangerous(packet)
             pkt_ts = int(packet.frame_ts_ms)
+            entry_margin = float(packet.horizon_margin_mm)
             if is_danger:
                 self._safety_latched = True
                 self._safety_latch_reason = danger_reason or "horizon_safety_hold"
@@ -1028,9 +1038,13 @@ class WorldStateBus:
                     pass
             if should_update_pkt:
                 pkt_copy = copy.deepcopy(packet)
-                if not pkt_copy.abstention_triggered:
-                    pkt_copy.abstention_triggered = True
-                    pkt_copy.abstention_reason = danger_reason
+                # P1-R6-01: Pin backfilled danger packet scalars strictly to the entry-frozen
+                # transaction values so caller mutation before deepcopy can never desync
+                # stored frame_ts_ms / horizon_margin_mm from _danger_clear_ts_watermark!
+                pkt_copy.frame_ts_ms = pkt_ts
+                pkt_copy.horizon_margin_mm = entry_margin
+                pkt_copy.abstention_triggered = True
+                pkt_copy.abstention_reason = latch_reason_now
                 vec = pkt_copy.to_state_vector(self.state_dim).clone()
                 feats_cpu = (
                     {str(k): v.detach().cpu().float().clone() for k, v in roi_features.items()}
@@ -1297,6 +1311,7 @@ class Adhara31WorldBrain:
         self.tts_sink = SentenceChunkedTextSink()
         self.duplex_session = DuplexSession(self.srg, self.tokenizer, tts_sink=self.tts_sink)
         self._pending_user_tokens: deque[int] = deque(maxlen=512)
+        self._pending_overflow_tokens: deque[int] = deque()
         self._pending_raw_user_texts: deque[str] = deque()
         self._pending_raw_max_items: int = 256
         self._pending_raw_max_chars: int = 16384
@@ -1308,6 +1323,7 @@ class Adhara31WorldBrain:
         """Reset both duplex KV/audio state and pending user-token FIFO cleanly."""
         self.duplex_session.reset()
         self._pending_user_tokens.clear()
+        self._pending_overflow_tokens.clear()
         self._pending_raw_user_texts.clear()
         self._pending_raw_chars = 0
 
@@ -1330,10 +1346,12 @@ class Adhara31WorldBrain:
         self._pending_raw_chars += len(txt)
 
     def _enqueue_user_text(self, user_text: str) -> None:
-        """Drain deferred raw texts incrementally up to token FIFO capacity without dropping unread head tokens."""
+        """Drain deferred raw texts incrementally preserving every unconsumed token suffix (P1-R5-02)."""
         cap = self._pending_user_tokens.maxlen
         if user_text:
             self._defer_user_text_fast(user_text)
+        while self._pending_overflow_tokens and (cap is None or len(self._pending_user_tokens) < cap):
+            self._pending_user_tokens.append(self._pending_overflow_tokens.popleft())
         while self._pending_raw_user_texts and (cap is None or len(self._pending_user_tokens) < cap):
             raw = self._pending_raw_user_texts.popleft()
             self._pending_raw_chars = max(0, self._pending_raw_chars - len(raw))
@@ -1342,8 +1360,10 @@ class Adhara31WorldBrain:
     def _enqueue_single_text(self, user_text: str) -> None:
         cap = self._pending_user_tokens.maxlen
         encoded = self.tokenizer.encode(user_text, allow_special=False)
-        for tok_id in encoded:
+        for idx, tok_id in enumerate(encoded):
             if cap is not None and len(self._pending_user_tokens) >= cap:
+                # Preserve exact unconsumed suffix in order so zero tokens are lost when token FIFO is full!
+                self._pending_overflow_tokens.extend(int(t) for t in encoded[idx:])
                 break
             self._pending_user_tokens.append(int(tok_id))
 
@@ -1778,13 +1798,14 @@ class Adhara31WorldBrain:
             )
         user_tok_id = self._next_user_token_id(user_text)
 
-        # Register non-blocking generation cancellation on sink so danger latches invalidate queued audio.
+        # Register non-blocking generation cancellation on sink so danger latches immediately
+        # purge stale session buffers & queued software playback items (physical boundary: once
+        # bytes cross into external soundcard/driver buffers, tail is bounded by hardware latency).
         sink_cancel = getattr(self.duplex_session.tts_sink, "cancel_generation", None)
         if callable(sink_cancel):
             bus.register_abort_listener(sink_cancel)
 
-        # Atomic versioned safety gate + non-blocking commit guard + pre-flush emit guard so external
-        # TTS on_flush() NEVER fires after danger latches AND never blocks System-0a (P0-R4-01).
+        # Atomic versioned safety gate + non-blocking commit guard + pre-flush emit guard (P0-R6-01).
         def _bus_tripped() -> bool:
             return not bus.is_version_valid(pre_safety_ver)
 
