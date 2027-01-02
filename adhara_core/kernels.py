@@ -1018,8 +1018,9 @@ class _ChunkedLinearCEZLoss(torch.autograd.Function):
             w_sum = w_eff_all.sum()
             z_cnt = (w_eff_all > 0).float().sum()
 
-        ce_denom = w_sum.clamp_min(1.0)
-        z_denom = z_cnt.clamp_min(1.0)
+        # Preserve exact positive fractional weight denominators (only guard 0.0 against div-by-zero).
+        ce_denom = torch.where(w_sum > 0, w_sum, torch.ones_like(w_sum))
+        z_denom = torch.where(z_cnt > 0, z_cnt, torch.ones_like(z_cnt))
         ce_num = torch.zeros((), device=device, dtype=torch.float32)
         z_num = torch.zeros((), device=device, dtype=torch.float32)
         per_tok_ce = (

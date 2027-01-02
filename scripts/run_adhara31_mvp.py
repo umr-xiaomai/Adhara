@@ -519,17 +519,38 @@ def run_mvp2_jepa_wsv_heads(
     t0 = time.perf_counter()
     train_batches: list[dict[str, torch.Tensor]] = []
     eval_batches: list[dict[str, torch.Tensor]] = []
+    train_pair_ids: list[str] = []
+    eval_pair_ids: list[str] = []
     for p in pairs:
         b = _extract_wsv_batch(p, brain.visual_frontend, brain.wsv_heads.label_maps)
         if p["split"] == "train":
             train_batches.append(b)
+            train_pair_ids.append(str(p["pair_id"]))
         else:
             eval_batches.append(b)
+            eval_pair_ids.append(str(p["pair_id"]))
     if not eval_batches:
-        eval_batches = train_batches[-max(1, len(train_batches) // 4) :]
-        train_batches = train_batches[: max(1, len(train_batches) - len(eval_batches))]
+        if len(train_batches) < 2:
+            raise ValueError("WSV training/evaluation requires at least 2 disjoint scene pairs")
+        cut = max(1, len(train_batches) // 4)
+        eval_batches = train_batches[-cut:]
+        eval_pair_ids = train_pair_ids[-cut:]
+        train_batches = train_batches[:-cut]
+        train_pair_ids = train_pair_ids[:-cut]
+    if not train_batches or not eval_batches:
+        raise ValueError(f"WSV split must be non-empty on both sides (train={len(train_batches)}, eval={len(eval_batches)})")
 
     extract_sec = round(time.perf_counter() - t0, 2)
+
+    # Snapshot exact initial weights so full, geom_only, vision_only, and mask_only start bit-identically.
+    import copy
+
+    init_sd = {k: v.detach().cpu().clone() for k, v in brain.wsv_heads.state_dict().items()}
+    init_hasher = hashlib.sha256()
+    for k in sorted(init_sd):
+        init_hasher.update(k.encode("utf-8"))
+        init_hasher.update(init_sd[k].contiguous().numpy().tobytes())
+    init_weights_sha256 = init_hasher.hexdigest()
 
     def _train_and_eval_variant(
         head_module: WSVFiveHeadModule,
@@ -538,15 +559,21 @@ def run_mvp2_jepa_wsv_heads(
         *,
         zero_vision: bool = False,
         zero_geom: bool = False,
+        mask_only: bool = False,
     ) -> tuple[list[float], dict[str, dict[str, float]], float]:
         def _transform(b: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-            if not zero_vision and not zero_geom:
+            if not zero_vision and not zero_geom and not mask_only:
                 return b
             out_b = dict(b)
-            if zero_vision:
+            if zero_vision or mask_only:
                 out_b["slot_before"] = torch.zeros_like(b["slot_before"])
                 out_b["slot_after"] = torch.zeros_like(b["slot_after"])
             if zero_geom:
+                out_b["slot_geom"] = torch.zeros_like(b["slot_geom"])
+                out_b["pair_dist"] = torch.zeros_like(b["pair_dist"])
+                out_b["pair_bbox_geom"] = torch.zeros_like(b["pair_bbox_geom"])
+                out_b["slot_mask"] = torch.ones_like(b["slot_mask"])
+            if mask_only:
                 out_b["slot_geom"] = torch.zeros_like(b["slot_geom"])
                 out_b["pair_dist"] = torch.zeros_like(b["pair_dist"])
                 out_b["pair_bbox_geom"] = torch.zeros_like(b["pair_bbox_geom"])
@@ -625,10 +652,9 @@ def run_mvp2_jepa_wsv_heads(
         brain.wsv_heads, train_batches, eval_batches, zero_vision=False, zero_geom=False
     )
 
-    # Counterfactual ablations separating visual feature signal from bounding-box geometry/mask signal.
+    # Counterfactual ablations starting from the EXACT SAME initial weights (init_sd).
     def _clone_fresh_heads() -> WSVFiveHeadModule:
-        torch.manual_seed(seed)
-        return WSVFiveHeadModule(
+        m = WSVFiveHeadModule(
             brain.wsv_heads.feat_dim,
             type_labels=brain.wsv_heads.label_maps["type"],
             change_labels=brain.wsv_heads.label_maps["change"],
@@ -637,12 +663,17 @@ def run_mvp2_jepa_wsv_heads(
             hidden=int(brain.wsv_heads.hidden),
             dropout=0.1,
         ).to(device)
+        m.load_state_dict({k: v.to(device) for k, v in init_sd.items()}, strict=True)
+        return m
 
     _, geom_only_heads, geom_only_f1 = _train_and_eval_variant(
         _clone_fresh_heads(), train_batches, eval_batches, zero_vision=True, zero_geom=False
     )
     _, vision_only_heads, vision_only_f1 = _train_and_eval_variant(
         _clone_fresh_heads(), train_batches, eval_batches, zero_vision=False, zero_geom=True
+    )
+    _, mask_only_heads, mask_only_f1 = _train_and_eval_variant(
+        _clone_fresh_heads(), train_batches, eval_batches, mask_only=True
     )
 
     save_wsv_heads(
@@ -653,6 +684,9 @@ def run_mvp2_jepa_wsv_heads(
     return {
         "train_pairs": len(train_batches),
         "eval_pairs": len(eval_batches),
+        "train_pair_ids": train_pair_ids,
+        "eval_pair_ids": eval_pair_ids,
+        "init_weights_sha256": init_weights_sha256,
         "epochs": epochs,
         "feature_extract_sec": extract_sec,
         "initial_train_loss": loss_hist[0],
@@ -662,6 +696,7 @@ def run_mvp2_jepa_wsv_heads(
         "counterfactual_ablations": {
             "geom_only_zero_vision": {"five_head_mean_macro_f1": geom_only_f1, "heads": geom_only_heads},
             "vision_only_zero_geom": {"five_head_mean_macro_f1": vision_only_f1, "heads": vision_only_heads},
+            "mask_only_zero_vision_and_geom": {"five_head_mean_macro_f1": mask_only_f1, "heads": mask_only_heads},
         },
     }
 
@@ -1207,6 +1242,7 @@ def run_mvp(args: argparse.Namespace) -> dict[str, Any]:
         "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
         "dtype": str(torch_dtype).replace("torch.", ""),
         "wsv_source": wsv_source,
+        "allow_gt_change_mask": bool(getattr(args, "allow_gt_change_mask", False)),
         "seed": int(args.seed),
         "mvp1_footprint_and_determinism": m1,
         "mvp2_jepa_wsv_heads": m2,

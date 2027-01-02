@@ -253,6 +253,7 @@ class MultiTokenPredictor(nn.Module):
         pos_coords: torch.Tensor,
         doc_ids: torch.Tensor | None,
         target_weights: torch.Tensor | None = None,
+        stage_loss_scales: Sequence[float] | None = None,
         use_ckpt: bool = False,
         vocab_size: int,
     ) -> torch.Tensor | None:
@@ -264,7 +265,7 @@ class MultiTokenPredictor(nn.Module):
         cur_valid_row: torch.Tensor | None = None
         stage_losses: list[torch.Tensor] = []
 
-        for stage in self.mtp_stages:
+        for stage_idx, stage in enumerate(self.mtp_stages):
             if cur_h.shape[1] <= 1:
                 break
             h_prev = cur_h[:, :-1, :]
@@ -354,6 +355,8 @@ class MultiTokenPredictor(nn.Module):
                     target_weights=next_weights,
                     ignore_index=-100,
                 )
+                if stage_loss_scales is not None and stage_idx < len(stage_loss_scales):
+                    ce_k = ce_k * float(stage_loss_scales[stage_idx])
                 stage_losses.append(ce_k)
             else:
                 # Keep every MTPStage attached to the autograd graph with exact 0 loss so FSDP
@@ -1044,6 +1047,8 @@ class AdharaSRG(nn.Module):
         return_logits: bool = True,
         target_weights: torch.Tensor | None = None,
         halt_loss_weight: float = 0.0,
+        loss_scale: float = 1.0,
+        mtp_stage_scales: Sequence[float] | None = None,
     ) -> dict[str, Any]:
         """Forward pass through the layerless Self-Routing Graph."""
         if (
@@ -1681,11 +1686,19 @@ class AdharaSRG(nn.Module):
                 pos_coords=pos_coords,
                 doc_ids=doc_ids,
                 target_weights=target_weights,
+                stage_loss_scales=mtp_stage_scales,
                 use_ckpt=use_ckpt,
                 vocab_size=self.vocab_size,
             )
             if mtp_loss is not None:
-                loss = mtp_loss * float(self.config.mtp_loss_weight) if loss is None else (loss + float(self.config.mtp_loss_weight) * mtp_loss)
+                if loss is None:
+                    loss = mtp_loss * float(self.config.mtp_loss_weight)
+                else:
+                    loss = loss * float(loss_scale) + float(self.config.mtp_loss_weight) * mtp_loss
+            elif loss is not None and float(loss_scale) != 1.0:
+                loss = loss * float(loss_scale)
+        elif loss is not None and float(loss_scale) != 1.0:
+            loss = loss * float(loss_scale)
 
         out: dict[str, Any] = {
             "logits": logits,

@@ -463,6 +463,7 @@ class DuplexSession:
         audio_codec: DuplexModalityCodec | None = None,
         silence_write_patience: int = 2,
         max_user_turn_tokens: int = 512,
+        max_cache_tokens: int = 2048,
     ) -> None:
         if model.duplex is None:
             raise ValueError("AdharaSRG must have duplex enabled (call model.enable_duplex() or set duplex_enabled=True)")
@@ -472,6 +473,7 @@ class DuplexSession:
         self.audio_codec = audio_codec
         self.silence_write_patience = max(1, int(silence_write_patience))
         self.max_user_turn_tokens = max(16, int(max_user_turn_tokens))
+        self.max_cache_tokens = max(0, int(max_cache_tokens))
         self.reset()
 
     def reset(self) -> None:
@@ -488,18 +490,39 @@ class DuplexSession:
             self.tts_sink._buf.clear()
 
     def _decode_incremental_delta(self, tok_id: int) -> str:
-        """Decode UTF-8 multi-byte token streams incrementally without corrupting split characters."""
+        """Decode UTF-8 multi-byte token streams in O(1) bounded memory without corrupting split characters."""
         self._pending_out_tokens.append(int(tok_id))
         full_text = self.tokenizer.decode(self._pending_out_tokens, skip_special=True)
-        # Wait if trailing replacement char indicates an incomplete UTF-8 byte sequence.
-        if full_text.endswith("\ufffd"):
+        # Wait if trailing replacement char indicates an incomplete UTF-8 byte sequence (cap to 8 tokens).
+        if full_text.endswith("\ufffd") and len(self._pending_out_tokens) < 8:
             return ""
         if full_text.startswith(self._decoded_prefix):
             delta = full_text[len(self._decoded_prefix) :]
         else:
             delta = full_text
-        self._decoded_prefix = full_text
+        # Flush completed UTF-8 boundary immediately so continuous SPEAK stays strictly O(1) RAM/CPU.
+        self._pending_out_tokens.clear()
+        self._decoded_prefix = ""
         return delta
+
+    @staticmethod
+    def _trim_cache_entry(entry: dict[str, Any] | None, max_len: int) -> None:
+        if not entry or max_len <= 0:
+            return
+        for k in ("shared_latent_kv", "pos_coords", "doc_ids"):
+            t = entry.get(k)
+            if isinstance(t, torch.Tensor) and t.ndim >= 2 and t.shape[1] > max_len:
+                entry[k] = t[:, -max_len:].contiguous()
+
+    def _bound_kv_cache(self) -> None:
+        if self.kv_cache is None or self.max_cache_tokens <= 0:
+            return
+        cap = self.max_cache_tokens
+        for key in ("prelude", "steps", "coda"):
+            entries = self.kv_cache.get(key)
+            if isinstance(entries, list):
+                for entry in entries:
+                    self._trim_cache_entry(entry, cap)
 
     def _reset_decoder_buffer(self) -> None:
         self._pending_out_tokens.clear()
@@ -600,6 +623,7 @@ class DuplexSession:
             update_stats=False,
         )
         self.kv_cache = out["kv_cache"]
+        self._bound_kv_cache()
 
         ctrl_logits = out["control_logits"][0, -1].float()
         ctrl_probs_t = F.softmax(ctrl_logits, dim=-1)

@@ -192,7 +192,14 @@ class BaselineDenseTransformer(nn.Module):
         for layer in self.layers:
             x = layer(x, pos, mask)
         logits = F.linear(self.final_norm(x), self.tok_emb.weight.to(x.dtype))
-        loss = F.cross_entropy(logits.reshape(-1, self.vocab_size).float(), targets.reshape(-1), ignore_index=-100) if targets is not None else None
+        if targets is None:
+            loss = None
+        else:
+            flat_t = targets.reshape(-1)
+            if bool((flat_t != -100).any().item()):
+                loss = F.cross_entropy(logits.reshape(-1, self.vocab_size).float(), flat_t, ignore_index=-100)
+            else:
+                loss = logits.sum() * 0.0
         return {"logits": logits, "loss": loss, "ce_loss": loss}
 
     def parameter_count(self) -> int:
@@ -238,7 +245,14 @@ class BaselineLayeredMoE(nn.Module):
         for layer in self.layers:
             x = layer(x, pos, mask)
         logits = F.linear(self.final_norm(x), self.tok_emb.weight.to(x.dtype))
-        loss = F.cross_entropy(logits.reshape(-1, self.vocab_size).float(), targets.reshape(-1), ignore_index=-100) if targets is not None else None
+        if targets is None:
+            loss = None
+        else:
+            flat_t = targets.reshape(-1)
+            if bool((flat_t != -100).any().item()):
+                loss = F.cross_entropy(logits.reshape(-1, self.vocab_size).float(), flat_t, ignore_index=-100)
+            else:
+                loss = logits.sum() * 0.0
         return {"logits": logits, "loss": loss, "ce_loss": loss}
 
     def parameter_count(self) -> int:

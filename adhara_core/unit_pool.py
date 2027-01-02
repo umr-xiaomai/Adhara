@@ -692,15 +692,18 @@ class PagedUnitPool(nn.Module):
         valid = torch.nonzero((all_pairs >= 0) & (all_pairs < total), as_tuple=False).flatten()
         if valid.numel() == 0:
             return 0
-        keys_ok = all_keys is not None and all_keys.ndim == 2 and all_keys.shape == (total, self.d_routing)
-        if not keys_ok:
-            if all(p.k_in.ndim == 2 and p.k_in.shape == (self.page_size, self.d_routing) for p in self.pages):
-                all_keys = torch.cat(
-                    [F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0
-                )
-                keys_ok = True
-            else:
-                all_keys = None
+        keys_ok = all(
+            p.k_in.ndim == 2 and p.k_in.shape == (self.page_size, self.d_routing) for p in self.pages
+        )
+        if keys_ok:
+            # Always prefer fresh post-optimizer-step keys when unsharded so divergence is detected immediately.
+            all_keys = torch.cat(
+                [F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0
+            )
+        elif all_keys is not None and all_keys.ndim == 2 and all_keys.shape == (total, self.d_routing):
+            keys_ok = True
+        else:
+            all_keys = None
         all_ttl = torch.cat([p.pair_ttl for p in self.pages], dim=0)
         all_max_ttl = torch.cat([p.pair_max_ttl for p in self.pages], dim=0)
 

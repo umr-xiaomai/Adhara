@@ -375,9 +375,12 @@ def evaluate_ce(
                 out = model(x_d, targets=y_d)
                 ce = out["ce_loss"]
         n_tok = int((y_d != -100).sum().item())
-        total_loss += float(ce.detach().float().item()) * n_tok
-        total_tokens += n_tok
-    mean_ce = total_loss / float(max(1, total_tokens))
+        if n_tok > 0:
+            total_loss += float(ce.detach().float().item()) * n_tok
+            total_tokens += n_tok
+    if total_tokens == 0:
+        return 0.0, 1.0
+    mean_ce = total_loss / float(total_tokens)
     return mean_ce, math.exp(min(20.0, mean_ce))
 
 

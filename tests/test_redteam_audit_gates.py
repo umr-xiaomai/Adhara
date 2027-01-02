@@ -603,3 +603,93 @@ def test_codex_r1_p0a_p0b_p0c_p0d_and_p1_regressions(tmp_path: Path):
     hits = brain.query_memory_text("test", top_k=2)
     assert all("score" in h and "weight" in h for h in hits)
 
+
+def test_codex_r1_p1_04_07_13_and_p2_01_regressions():
+    """Verify exact per-stage MTP microbatch parity, fractional weights, fresh post-step unbind, and bounded duplex RAM."""
+    from adhara_core import BaselineDenseTransformer, BaselineLayeredMoE
+    from adhara_core.kernels import chunked_linear_ce_zloss
+    from adhara_core.trainer import _mtp_stage_valid_weights
+
+    # P1-04A: Fractional target_weights (< 1.0) split-microbatch matches full-batch CE exactly
+    torch.manual_seed(104)
+    h = torch.randn(4, 64)
+    w = torch.randn(128, 64)
+    t = torch.tensor([10, 20, 30, 40])
+    tw = torch.tensor([0.2, 0.0, 1.0, 1.0])
+    ce_full, _, _ = chunked_linear_ce_zloss(h, w, t, target_weights=tw, ignore_index=-100)
+    ce_a, _, _ = chunked_linear_ce_zloss(h[:2], w, t[:2], target_weights=tw[:2], ignore_index=-100)
+    ce_b, _, _ = chunked_linear_ce_zloss(h[2:], w, t[2:], target_weights=tw[2:], ignore_index=-100)
+    ce_split = (0.2 * ce_a + 2.0 * ce_b) / 2.2
+    assert abs(float(ce_full.item()) - float(ce_split.item())) <= 1e-5
+
+    # P1-04B: Multi-stage MTP microbatch gradients match single-batch gradients across varying <BOS> density
+    m_full = _make_clean_srg(prelude=1, n_steps=2, coda=1, mtp_steps=2, seed=105)
+    m_acc = copy.deepcopy(m_full)
+    m_full.train()
+    m_acc.train()
+    x_a = torch.tensor([[BOS_ID, 20, 21, 22, 23, 24, 25, 26]])
+    x_b = torch.tensor([[BOS_ID, 30, BOS_ID, 31, BOS_ID, 32, 33, 34]])
+    y_a = torch.tensor([[20, 21, 22, 23, 24, 25, 26, 27]])
+    y_b = torch.tensor([[30, -100, 31, -100, 32, 33, 34, 35]])
+    x_cat, y_cat = torch.cat([x_a, x_b], dim=0), torch.cat([y_a, y_b], dim=0)
+
+    m_full(x_cat, targets=y_cat, update_stats=False, return_logits=False)["loss"].backward()
+
+    ce_denoms = [float((y_a != -100).sum().item()), float((y_b != -100).sum().item())]
+    mtp_denoms = [_mtp_stage_valid_weights(m_acc, x_a, y_a), _mtp_stage_valid_weights(m_acc, x_b, y_b)]
+    tot_ce = sum(ce_denoms)
+    tot_mtp = [mtp_denoms[0][k] + mtp_denoms[1][k] for k in range(2)]
+    for xm, ym, cd, md in ((x_a, y_a, ce_denoms[0], mtp_denoms[0]), (x_b, y_b, ce_denoms[1], mtp_denoms[1])):
+        m_acc(
+            xm, targets=ym, update_stats=False, return_logits=False,
+            loss_scale=cd / tot_ce,
+            mtp_stage_scales=[md[k] / tot_mtp[k] for k in range(2)],
+        )["loss"].backward()
+    emb_diff = float((m_full.tok_emb.weight.grad - m_acc.tok_emb.weight.grad).abs().max().item())
+    mtp_diff = float(
+        (m_full.mtp_head.mtp_stages[0].fuse_proj.weight.grad - m_acc.mtp_head.mtp_stages[0].fuse_proj.weight.grad)
+        .abs()
+        .max()
+        .item()
+    )
+    assert emb_diff <= 1e-5 and mtp_diff <= 1e-5, f"MTP microbatch grad mismatch: emb={emb_diff}, mtp={mtp_diff}"
+
+    # P1-07: flush_diverged_pairs prefers fresh post-step keys over stale pre-step cached keys
+    m_p = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=107)
+    p0, c0 = m_p.unit_pool.grow_page(n_split=2, epsilon=0.02)["pairs"][0]
+    stale_keys = torch.cat([torch.nn.functional.normalize(pg.k_in.float(), dim=-1) for pg in m_p.unit_pool.pages], dim=0)
+    pp, pl = divmod(p0, m_p.config.page_size)
+    cp, cl = divmod(c0, m_p.config.page_size)
+    with torch.no_grad():
+        m_p.unit_pool.pages[cp].k_in.data[cl].copy_(-m_p.unit_pool.pages[pp].k_in.data[pl])
+    assert m_p.unit_pool.flush_diverged_pairs(all_keys=stale_keys) >= 1
+
+    # P1-13: Head-preserving FIFO, bounded KV cache length, and O(1) continuous SPEAK decoder buffer
+    srg = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=113)
+    tok = ByteBPETokenizer(regex_version="v2")
+    srg.enable_duplex(tick_ms=80, world_state_dim=32)
+    brain = Adhara31WorldBrain(
+        srg_model=srg, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=113),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(), world_state_dim=32,
+    )
+    first_expected = tok.encode("A", allow_special=False)[0]
+    assert brain._next_user_token_id("A" + "b" * 600) == first_expected
+
+    sess = DuplexSession(srg, tok, max_cache_tokens=6)
+    for _ in range(12):
+        sess.step(0, action_override=DuplexAction.SPEAK, steps_override=1)
+    assert sess.kv_cache is not None
+    assert sess.kv_cache["steps"][0]["shared_latent_kv"].shape[1] <= 6
+    assert len(sess._pending_out_tokens) <= 8
+
+    # P2-01: All-ignored targets produce finite 0.0 loss in Dense and MoE baselines
+    for cls in (BaselineDenseTransformer, BaselineLayeredMoE):
+        bm = cls(vocab_size=128, d_model=32, n_layers=1, n_heads=2) if cls is BaselineDenseTransformer else cls(
+            vocab_size=128, d_model=32, n_layers=1, n_heads=2, experts_per_layer=4, expert_rank=8, top_k=2
+        )
+        xd = torch.randint(8, 120, (1, 8))
+        out_ign = bm(xd, targets=torch.full_like(xd, -100))
+        assert torch.isfinite(out_ign["loss"]) and float(out_ign["loss"].item()) == 0.0
+
+

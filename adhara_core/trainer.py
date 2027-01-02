@@ -250,6 +250,50 @@ def _collect_no_decay_names(model: torch.nn.Module) -> set[str]:
     return no_decay
 
 
+def _mtp_stage_valid_weights(
+    model: AdharaSRG,
+    x: torch.Tensor,
+    targets: torch.Tensor,
+    target_weights: torch.Tensor | None = None,
+) -> list[float]:
+    """Compute exact per-stage valid MTP weight denominators matching MultiTokenPredictor.compute_loss."""
+    n_mtp = len(model.mtp_head.mtp_stages) if (model.mtp_head is not None and float(model.config.mtp_loss_weight) > 0.0) else 0
+    if n_mtp == 0:
+        return []
+    cur_targets = targets
+    cur_docs = model.infer_doc_ids(x)
+    cur_weights = target_weights
+    cur_valid_row: torch.Tensor | None = None
+    denoms: list[float] = []
+    for _ in range(n_mtp):
+        if cur_targets.shape[1] <= 1:
+            denoms.append(0.0)
+            continue
+        tok_in = cur_targets[:, :-1]
+        tgt_next = cur_targets[:, 1:]
+        next_docs = cur_docs[:, 1:]
+        next_weights = cur_weights[:, 1:] if cur_weights is not None else None
+        valid_in = (tok_in != -100) & (tok_in != PAD_ID)
+        if cur_valid_row is not None:
+            valid_in = valid_in & cur_valid_row[:, :-1]
+        valid_pair = valid_in & (cur_docs[:, :-1] == cur_docs[:, 1:])
+        eff_tgt = torch.where(valid_pair & (tgt_next != PAD_ID), tgt_next, torch.full_like(tgt_next, -100))
+        if next_weights is None:
+            denoms.append(float((eff_tgt != -100).sum().item()))
+        else:
+            denoms.append(float((next_weights.float() * (eff_tgt != -100).float()).sum().item()))
+        invalid_ids = -(
+            torch.arange(1, tok_in.shape[1] + 1, device=cur_docs.device, dtype=torch.long)
+            .unsqueeze(0)
+            .expand_as(valid_pair)
+        )
+        cur_docs = torch.where(valid_pair, next_docs, invalid_ids)
+        cur_targets = eff_tgt
+        cur_weights = next_weights
+        cur_valid_row = valid_pair
+    return denoms
+
+
 def _build_param_groups(
     model: torch.nn.Module,
     weight_decay: float,
@@ -498,22 +542,32 @@ def train_with_expansion(
                     steps_ov = random.Random(train_cfg.seed + step).randint(lo_s, hi_s)
             micro_batches = [batch(train_cfg.batch_size) for _ in range(train_cfg.grad_accum)]
             micro_tok_counts = [float((y_m != -100).sum().item()) for _, y_m in micro_batches]
-            local_tok_sum = sum(micro_tok_counts)
+            micro_mtp_counts = [_mtp_stage_valid_weights(model, x_m, y_m) for x_m, y_m in micro_batches]
+            n_mtp_stages = len(micro_mtp_counts[0]) if micro_mtp_counts else 0
+            local_sums = [sum(micro_tok_counts)] + [
+                sum(mc[k] for mc in micro_mtp_counts) for k in range(n_mtp_stages)
+            ]
             if world > 1:
-                tok_t = torch.tensor([local_tok_sum], device=device, dtype=torch.float64)
-                torch.distributed.all_reduce(tok_t)
-                mean_rank_tok = float(tok_t.item()) / float(world)
+                sums_t = torch.tensor(local_sums, device=device, dtype=torch.float64)
+                torch.distributed.all_reduce(sums_t)
+                mean_sums = [float(v) / float(world) for v in sums_t.tolist()]
             else:
-                mean_rank_tok = local_tok_sum
+                mean_sums = local_sums
+            mean_rank_tok = mean_sums[0]
+            mean_rank_mtp = mean_sums[1:]
             if mean_rank_tok <= 0.0:
                 model._discard_pending_ckpt_stats()
                 loss_history.append(0.0)
                 last_step = step
                 continue
-            for micro, ((x, y), n_tok_m) in enumerate(zip(micro_batches, micro_tok_counts)):
-                # Weight each microbatch by its exact supervised token share so gradients match
-                # global token-weighted loss across arbitrary grad_accum and <BOS> boundary counts.
-                loss_scale = n_tok_m / mean_rank_tok
+            for micro, ((x, y), n_tok_m, mtp_m) in enumerate(zip(micro_batches, micro_tok_counts, micro_mtp_counts)):
+                # Weight main CE and EVERY MTP stage independently by its exact global valid token share.
+                ce_scale = n_tok_m / mean_rank_tok
+                mtp_scales = (
+                    [(mtp_m[k] / mean_rank_mtp[k]) if mean_rank_mtp[k] > 0.0 else 0.0 for k in range(n_mtp_stages)]
+                    if n_mtp_stages > 0
+                    else None
+                )
                 defer = world > 1 and micro + 1 < train_cfg.grad_accum
                 with network.no_sync() if defer else nullcontext():
                     with autocast_context(device, amp_dtype):
@@ -525,8 +579,10 @@ def train_with_expansion(
                             use_cache=False,
                             return_logits=False,
                             halt_loss_weight=train_cfg.halt_loss_weight,
+                            loss_scale=ce_scale,
+                            mtp_stage_scales=mtp_scales,
                         )
-                        loss = out["loss"] * loss_scale
+                        loss = out["loss"]
                     scaler.scale(loss).backward()
                 step_loss += loss.detach().double()
 
@@ -782,25 +838,37 @@ def train_sft(
                 )
                 sup_count = int((weights > 0).sum().item())
                 w_sum = float(weights.sum().item())
+                mtp_w = _mtp_stage_valid_weights(model, x_m, masked_y, weights)
                 total_tokens += int(y_m.numel())
                 step_sup += sup_count
                 local_weight_sum += w_sum
-                micro_items.append((x_m, masked_y, weights, w_sum))
+                micro_items.append((x_m, masked_y, weights, w_sum, mtp_w))
 
+            n_mtp_stages = len(micro_items[0][4]) if micro_items else 0
+            local_sums = [local_weight_sum] + [
+                sum(it[4][k] for it in micro_items) for k in range(n_mtp_stages)
+            ]
             if world > 1:
-                w_t = torch.tensor([local_weight_sum], device=device, dtype=torch.float64)
-                torch.distributed.all_reduce(w_t)
-                mean_rank_w = float(w_t.item()) / float(world)
+                sums_t = torch.tensor(local_sums, device=device, dtype=torch.float64)
+                torch.distributed.all_reduce(sums_t)
+                mean_sums = [float(v) / float(world) for v in sums_t.tolist()]
             else:
-                mean_rank_w = local_weight_sum
+                mean_sums = local_sums
+            mean_rank_w = mean_sums[0]
+            mean_rank_mtp = mean_sums[1:]
 
             if mean_rank_w <= 0.0:
                 model._discard_pending_ckpt_stats()
                 loss_history.append(0.0)
                 continue
 
-            for micro, (x, masked_y, weights, w_sum) in enumerate(micro_items):
-                loss_scale = w_sum / mean_rank_w
+            for micro, (x, masked_y, weights, w_sum, mtp_w) in enumerate(micro_items):
+                ce_scale = w_sum / mean_rank_w
+                mtp_scales = (
+                    [(mtp_w[k] / mean_rank_mtp[k]) if mean_rank_mtp[k] > 0.0 else 0.0 for k in range(n_mtp_stages)]
+                    if n_mtp_stages > 0
+                    else None
+                )
                 defer = world > 1 and micro + 1 < sft_cfg.grad_accum
                 with network.no_sync() if defer else nullcontext():
                     with autocast_context(device, amp_dtype):
@@ -813,8 +881,10 @@ def train_sft(
                             use_cache=False,
                             return_logits=False,
                             halt_loss_weight=sft_cfg.halt_loss_weight,
+                            loss_scale=ce_scale,
+                            mtp_stage_scales=mtp_scales,
                         )
-                        loss = out["loss"] * loss_scale
+                        loss = out["loss"]
                     scaler.scale(loss).backward()
                 step_loss += loss.detach().double()
                 if out.get("halt_loss") is not None:

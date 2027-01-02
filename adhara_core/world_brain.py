@@ -1086,11 +1086,20 @@ class Adhara31WorldBrain:
         self.duplex_session.reset()
         self._pending_user_tokens.clear()
 
+    def _enqueue_user_text(self, user_text: str) -> None:
+        """Append incoming user tokens up to queue capacity without silently evicting unread head tokens."""
+        if not user_text:
+            return
+        cap = self._pending_user_tokens.maxlen
+        encoded = self.tokenizer.encode(user_text, allow_special=False)
+        for tok_id in encoded:
+            if cap is not None and len(self._pending_user_tokens) >= cap:
+                break
+            self._pending_user_tokens.append(int(tok_id))
+
     def _next_user_token_id(self, user_text: str) -> int:
         """Enqueue multi-token user utterances into a bounded FIFO and stream 1 token per 80 ms tick."""
-        if user_text:
-            encoded = self.tokenizer.encode(user_text, allow_special=False)
-            self._pending_user_tokens.extend(int(t) for t in encoded)
+        self._enqueue_user_text(user_text)
         if self._pending_user_tokens:
             return int(self._pending_user_tokens.popleft())
         return 0
@@ -1367,6 +1376,7 @@ class Adhara31WorldBrain:
 
         # Red Line #3: System-0a 20 Hz safety reflex NEVER blocks on System-1 neural forward.
         if safe_hold and safety_reflex_shortcircuit:
+            self._enqueue_user_text(user_text)
             sys0_done = time.perf_counter()
             duplex_res = self.duplex_session.force_safety_yield(
                 reason=packet.abstention_reason or "horizon_1mm_abstention",
@@ -1468,6 +1478,7 @@ class Adhara31WorldBrain:
             or float(pkt.horizon_margin_mm) <= float(self.horizon_guard.safety_margin_mm)
         )
         if safe_hold and safety_reflex_shortcircuit:
+            self._enqueue_user_text(user_text)
             duplex_res = self.duplex_session.force_safety_yield(
                 reason=bus.abstention_reason or pkt.abstention_reason or "horizon_1mm_abstention",
             )
