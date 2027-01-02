@@ -246,10 +246,11 @@ class SRGEpisodicMemoryBank(nn.Module):
                     t = vec.detach().cpu().float()
                     if not torch.isfinite(t).all():
                         raise ValueError(f"non-finite visual prototype for slot {sid_i}")
-                    if t.ndim == 2:
-                        new_protos[sid_i] = F.normalize(t, dim=-1, eps=1e-12)
-                    else:
-                        new_protos[sid_i] = F.normalize(t.reshape(-1), dim=-1, eps=1e-12)
+                    views_2d = t if t.ndim == 2 else t.reshape(1, -1)
+                    if float(views_2d.norm(dim=-1).min().item()) <= 1e-8:
+                        raise ValueError(f"zero-norm visual prototype for slot {sid_i}")
+                    normed = F.normalize(views_2d, dim=-1, eps=1e-12)
+                    new_protos[sid_i] = normed if t.ndim == 2 else normed[0]
         with self._mem_lock:
             self._assert_writable()
             self.entity_slot_map = new_entity_map

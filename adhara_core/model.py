@@ -956,6 +956,8 @@ class AdharaSRG(nn.Module):
         # recompute parity) from effective_usage_mask (valid_sel & gate > 0, for stats & trace).
         sel_valid = sel_valid_out[0] if sel_valid_out else torch.ones_like(unit_ids, dtype=torch.bool)
         eff_usage = sel_valid & (unit_gates.detach() > 0.0)
+        if active_token_mask is not None:
+            eff_usage = eff_usage & active_token_mask.to(device=eff_usage.device, dtype=torch.bool).unsqueeze(-1)
         if valid_trace is not None:
             valid_trace.append(sel_valid)
         if usage_trace is not None:

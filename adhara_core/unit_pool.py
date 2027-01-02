@@ -1353,57 +1353,63 @@ class PagedUnitPool(nn.Module):
                     top_rank, top_idx = torch.topk(scores, k=k_eff, dim=-1)
                     valid_sel = torch.isfinite(top_rank)
 
-        # Decoupled local sigmoid gates (invariant to total page count) with dual-regime SSE
-        # normalization:
-        # - Rows with any non-loser unit normalize by scaled_sum so a newly unlocked twin loser
-        #   enters smoothly at ~0 without stealing 50% mass from the winner at progress=0.50->0.51 (P1-R7-01).
-        # - Loser-only rows (e.g. K=1 fixed loser) preserve pre_sum as reference denominator so the
-        #   lone loser ramps continuously 0 -> 1 without jumping to 1.0 at progress=0.51 (P1-R6-03A).
+        # Decoupled local sigmoid gates with globally C^0([0, 1]^K)-continuous SSE normalization
+        # across arbitrary staggered twin pairs, mixed rows, and K=1 loser-only rows (P1-R8-01):
+        # Let s_j = 1 for normal valid units and s_j = clamp(2*(progress-0.5), 0, 1) for active twin
+        # losers; row_scale = max_{j: pre_ramp_j > 0} s_j in [0, 1], and
+        #   g_i = row_scale * (pre_ramp_i * s_i) / sum_j (pre_ramp_j * s_j).
+        # Guarantees exact zero regime-switch jump at progress=0.50->0.51, at K=1 single-loser unlock,
+        # AND when staggered twin pairs finish unbinding (TTL 1->0) with zero change in Top-K IDs!
         if fixed_gates is not None:
             pre_ramp = torch.where(
                 valid_sel,
                 fixed_gates.to(device=device, dtype=torch.float32),
                 torch.zeros_like(fixed_gates, dtype=torch.float32),
             )
-            scaled = pre_ramp
             top_loses: torch.Tensor | None = None
             if active_pair is not None and loses_pair is not None and pair_progress is not None:
                 top_loses = valid_sel & torch.gather(loses_pair, dim=-1, index=top_idx)
                 if bool(top_loses.any()):
                     top_prog = pair_progress.index_select(0, top_idx.reshape(-1)).view_as(top_idx)
                     loser_scale = ((top_prog - 0.5) * 2.0).clamp(0.0, 1.0)
-                    scaled = torch.where(top_loses, pre_ramp * loser_scale, pre_ramp)
+                    slot_scale = torch.where(top_loses, loser_scale, torch.ones_like(pre_ramp))
+                    slot_scale = torch.where(pre_ramp > 0.0, slot_scale, torch.zeros_like(pre_ramp))
+                    scaled = pre_ramp * slot_scale
+                    row_scale = slot_scale.max(dim=-1, keepdim=True).values
+                    scaled_sum = scaled.sum(dim=-1, keepdim=True)
+                    norm_gates = torch.where(
+                        scaled_sum > 0.0,
+                        (row_scale * scaled) / scaled_sum.clamp(min=1e-6),
+                        torch.zeros_like(scaled),
+                    )
                 else:
                     top_loses = None
-            if top_loses is not None:
-                normal_sum = torch.where(top_loses, torch.zeros_like(pre_ramp), pre_ramp).sum(dim=-1, keepdim=True)
-                scaled_sum = scaled.sum(dim=-1, keepdim=True)
-                pre_sum = pre_ramp.sum(dim=-1, keepdim=True)
-                denom = torch.where(normal_sum > 0.0, scaled_sum, pre_sum)
-            else:
+            if top_loses is None:
                 denom = pre_ramp.sum(dim=-1, keepdim=True)
-            norm_gates = torch.where(denom > 0.0, scaled / denom.clamp(min=1e-6), torch.zeros_like(scaled))
+                norm_gates = torch.where(denom > 0.0, pre_ramp / denom.clamp(min=1e-6), torch.zeros_like(pre_ramp))
         else:
             top_raw = torch.gather(raw_cos, dim=-1, index=top_idx)
             pre_ramp = torch.where(valid_sel, torch.sigmoid(top_raw / self.routing_temp), torch.zeros_like(top_raw))
-            scaled = pre_ramp
             top_loses = None
             if active_pair is not None and loses_pair is not None and pair_progress is not None:
                 top_loses = valid_sel & torch.gather(loses_pair, dim=-1, index=top_idx)
                 if bool(top_loses.any()):
                     top_prog = pair_progress.index_select(0, top_idx.reshape(-1)).view_as(top_idx)
                     loser_scale = ((top_prog - 0.5) * 2.0).clamp(0.0, 1.0)
-                    scaled = torch.where(top_loses, pre_ramp * loser_scale, pre_ramp)
+                    slot_scale = torch.where(top_loses, loser_scale, torch.ones_like(pre_ramp))
+                    slot_scale = torch.where(pre_ramp > 0.0, slot_scale, torch.zeros_like(pre_ramp))
+                    scaled = pre_ramp * slot_scale
+                    row_scale = slot_scale.max(dim=-1, keepdim=True).values
+                    scaled_sum = scaled.sum(dim=-1, keepdim=True)
+                    norm_gates = torch.where(
+                        scaled_sum > 0.0,
+                        (row_scale * scaled) / (scaled_sum + 1e-6),
+                        torch.zeros_like(scaled),
+                    )
                 else:
                     top_loses = None
-            if top_loses is not None:
-                normal_sum = torch.where(top_loses, torch.zeros_like(pre_ramp), pre_ramp).sum(dim=-1, keepdim=True)
-                scaled_sum = scaled.sum(dim=-1, keepdim=True)
-                pre_sum = pre_ramp.sum(dim=-1, keepdim=True)
-                denom = torch.where(normal_sum > 0.0, scaled_sum, pre_sum)
-                norm_gates = torch.where(denom > 0.0, scaled / (denom + 1e-6), torch.zeros_like(scaled))
-            else:
-                norm_gates = scaled / (pre_ramp.sum(dim=-1, keepdim=True) + 1e-6)
+            if top_loses is None:
+                norm_gates = pre_ramp / (pre_ramp.sum(dim=-1, keepdim=True) + 1e-6)
 
         if valid_mask_out is not None:
             valid_mask_out.append(valid_sel.detach())

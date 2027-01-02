@@ -1949,6 +1949,8 @@ def test_codex_r7_zero_p0_p1_convergence(tmp_path):
     o_ck = m_ckpt(inp, targets=tgt)
     o_ck["loss"].backward()
     assert abs(float(o_nc["loss"].item()) - float(o_ck["loss"].item())) < 1e-6
+    for (n1, p1), (n2, p2) in zip(m_nockpt.named_parameters(), m_ckpt.named_parameters()):
+        assert (p1.grad is None) == (p2.grad is None), f"grad None mismatch on {n1}/{n2}"
     max_gdiff = max(
         float((p1.grad - p2.grad).abs().max().item())
         for (_, p1), (_, p2) in zip(m_nockpt.named_parameters(), m_ckpt.named_parameters())
@@ -2039,6 +2041,378 @@ def test_codex_r7_zero_p0_p1_convergence(tmp_path):
         training_state.dist.all_reduce = orig_allreduce
         training_state.dist.broadcast_object_list = orig_bcast
         training_state.dist.barrier = orig_barrier
+
+
+def test_codex_r8_final_convergence(tmp_path):
+    """Gate 28 (Codex Round 8 §11 Final Closure — ALL 6 exact counterexamples + P2 closures):
+    - P0-R8-01A: Paused forward_duplex() producer is permanently invalidated by concurrent force_safety_yield()
+      (never adopts post-YIELD epoch, never restores speaking=True, emits 0 queued/delivered audio, while
+      a subsequent fresh tick at the new epoch speaks normally!).
+    - P0-R8-01B: Ref-counted bus subscriptions — Brain A & B share bus X + shared_sink; B rebinds to another sink
+      and runs a tick; bus X danger STILL cancels Brain A's queued 'A_OLD' (delivered == []); rebinding sink also
+      cancels B's own orphaned outputs on old sink; two independent buses sharing one sink stay domain-isolated!
+    - P1-R8-01: Globally C^0([0,1]^K) SSE normalization — zero jump on staggered twins [TTL=1,30]->[0,29] (dynamic)
+      AND [TTL=1,75]->[0,74] (fixed-hash), while preserving K=1 (0->0.02) and K=2 Kw=0 (1.0->0.9804)!
+    - P1-R8-02: TokenShards.state_dict() builds signature atomically (never caches partial list on OSError), AND
+      save_training() coordinates pre-gather local IO failure across ranks BEFORE all_gather_object (no hang)!
+    - P1-R8-03: deliver_in_flight() enforces strict single-delivery ownership (sequential & concurrent double-deliver == 1).
+    - P1-R8-04: Custom sink.on_abort() raising RuntimeError STILL cancels session buffer/queue/in-flight & advances epoch!
+    - P2s: load_metadata rejects zero-norm visual prototypes; concurrent max_history rollback preserves exact LIFO order.
+    """
+    import random
+    import threading
+    from adhara_core import training_state
+    from adhara_core.duplex import DuplexAction, SentenceChunkedTextSink
+    from adhara_core.streaming import TokenShards
+    from adhara_core.trainer import ExpansionTrainConfig
+    from adhara_core.world_brain import WorldStateBus, WorldStatePacket
+
+    # 1. P0-R8-01A: Real threading.Event paused forward_duplex() -> concurrent force_safety_yield() -> resume!
+    srg_a = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=801)
+    srg_b = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=802)
+    tok = ByteBPETokenizer(regex_version="v2")
+    srg_a.enable_duplex(tick_ms=80, world_state_dim=32)
+    srg_b.enable_duplex(tick_ms=80, world_state_dim=32)
+    brain_a = Adhara31WorldBrain(
+        srg_model=srg_a, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=801),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(), world_state_dim=32,
+    )
+    brain_b = Adhara31WorldBrain(
+        srg_model=srg_b, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=802),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(), world_state_dim=32,
+    )
+
+    delivered_a: list[str] = []
+    sink_a = SentenceChunkedTextSink(min_flush_chars=1, max_chunk_chars=1, deferred_dispatch=True)
+    sink_a.on_flush = delivered_a.append  # type: ignore[method-assign]
+    sess_a = brain_a.duplex_session
+    sess_a.tts_sink = sink_a
+    tok_x = tok.encode("X", allow_special=False)[0]
+    tok_y = tok.encode("Y", allow_special=False)[0]
+
+    entered_fwd = threading.Event()
+    release_fwd = threading.Event()
+    orig_fwd_a = srg_a.forward_duplex
+    first_call = [True]
+
+    def _pausing_speak(*args, **kwargs):
+        out = orig_fwd_a(*args, **kwargs)
+        out["control_logits"] = torch.tensor([[[-10.0, 10.0, -10.0, -10.0]]], dtype=out["control_logits"].dtype)
+        out["logits"] = torch.full_like(out["logits"], -10.0)
+        if first_call[0]:
+            first_call[0] = False
+            out["logits"][:, :, tok_x] = 10.0
+            entered_fwd.set()
+            assert release_fwd.wait(timeout=5.0)
+        else:
+            out["logits"][:, :, tok_y] = 10.0
+        return out
+
+    srg_a.forward_duplex = _pausing_speak  # type: ignore[method-assign]
+    stale_res_box: list = []
+    t_prod = threading.Thread(
+        target=lambda: stale_res_box.append(sess_a.step(action_override=DuplexAction.SPEAK, steps_override=1))
+    )
+    t_prod.start()
+    assert entered_fwd.wait(timeout=5.0)
+    # Emergency YIELD arrives while old forward_duplex() is paused!
+    res_yield = sess_a.force_safety_yield(reason="concurrent_danger")
+    assert res_yield.abort_tts is True
+    release_fwd.set()
+    t_prod.join(timeout=5.0)
+    assert len(stale_res_box) == 1
+    stale_res = stale_res_box[0]
+    assert stale_res.action == DuplexAction.YIELD and stale_res.abort_tts is True
+    assert stale_res.emitted_text == "" and stale_res.tts_flushed == []
+    assert sess_a.speaking is False, "Stale producer restored speaking=True after YIELD!"
+    assert sink_a.drain_to_device() == [] and delivered_a == [], f"Stale producer audio leaked: {delivered_a}"
+
+    # Next fresh tick at the post-YIELD epoch MUST speak normally!
+    fresh_res = sess_a.step(action_override=DuplexAction.SPEAK, steps_override=1)
+    srg_a.forward_duplex = orig_fwd_a  # type: ignore[method-assign]
+    assert fresh_res.action == DuplexAction.SPEAK and fresh_res.emitted_text == "Y"
+    assert sink_a.drain_to_device() == ["Y"] and delivered_a == ["Y"]
+
+    # 2. P0-R8-01B: Shared sink subscription ownership + old-sink cancel on rebind + multi-bus domain isolation!
+    bus_x = WorldStateBus(state_dim=32, safety_margin_mm=1.0)
+    bus_y = WorldStateBus(state_dim=32, safety_margin_mm=1.0)
+    bus_x.publish(WorldStatePacket(frame_ts_ms=10, visual_frontend="sim", horizon_margin_mm=10.0))
+    bus_y.publish(WorldStatePacket(frame_ts_ms=10, visual_frontend="sim", horizon_margin_mm=10.0))
+    shared_dev: list[str] = []
+    shared_sink = SentenceChunkedTextSink(min_flush_chars=1, max_chunk_chars=1, deferred_dispatch=True)
+    shared_sink.on_flush = shared_dev.append  # type: ignore[method-assign]
+    brain_a.duplex_session.tts_sink = shared_sink
+    brain_b.duplex_session.tts_sink = shared_sink
+
+    brain_a.step_duplex_from_bus(bus_x, steps_override=1)
+    brain_b.step_duplex_from_bus(bus_x, steps_override=1)
+    # Brain A and B both enqueue valid outputs on shared_sink
+    assert shared_sink.on_flush_versioned(
+        "A_OLD", safety_version=bus_x.safety_version, session_id=brain_a.duplex_session.session_id, safety_domain=bus_x.bus_id
+    ) is True
+    assert shared_sink.on_flush_versioned(
+        "B_ORPHAN", safety_version=bus_x.safety_version, session_id=brain_b.duplex_session.session_id, safety_domain=bus_x.bus_id
+    ) is True
+    # Brain B rebinds to another sink -> B_ORPHAN cancelled on old sink, Brain A keeps bus_x danger subscription!
+    other_sink = SentenceChunkedTextSink(deferred_dispatch=True)
+    brain_b.duplex_session.tts_sink = other_sink
+    brain_b.step_duplex_from_bus(bus_x, steps_override=1)
+    # Also verify bus_y item on shared_sink is NOT corrupted by bus_x danger
+    assert shared_sink.on_flush_versioned(
+        "Y_SAFE", safety_version=bus_y.safety_version, session_id=999, safety_domain=bus_y.bus_id
+    ) is True
+    bus_x.publish(WorldStatePacket(frame_ts_ms=20, visual_frontend="sim", horizon_margin_mm=0.1, abstention_triggered=True))
+    assert shared_sink.drain_to_device() == ["Y_SAFE"] and shared_dev == ["Y_SAFE"], (
+        f"Expected only Y_SAFE (A_OLD and B_ORPHAN cancelled), got {shared_dev}"
+    )
+
+    # 3. P1-R8-01: Globally C^0([0,1]^K) SSE normalization on staggered twins [TTL=1,30]->[0,29] & [TTL=1,75]->[0,74]
+    cfg_st = SRGConfig.from_preset(
+        "tiny", vocab_size=320, d_model=16, d_routing=4, d_kv_latent=8, unit_rank=4,
+        prelude_steps=0, n_steps=2, coda_steps=0, page_size=8, init_pages=1, max_pages=1,
+        writable_slots=4, top_k_units=2, top_k_writable=0,
+    )
+    ms = AdharaSRG(cfg_st)
+    p0 = ms.unit_pool.pages[0]
+    with torch.no_grad():
+        p0.active_mask.fill_(True)
+        p0.k_in.zero_()
+        p0.k_in[0] = torch.tensor([0.0, 1.0, 0.0, 0.0])
+        p0.k_in[1] = torch.tensor([0.0, 1.0, 0.0, 0.0])
+        p0.k_in[2] = torch.tensor([0.0, 0.0, 1.0, 0.0])
+        p0.k_in[3] = torch.tensor([0.0, 0.0, 1.0, 0.0])
+        p0.k_in[4:] = torch.tensor([0.0, 0.0, 0.0, 1.0])
+        p0.balance_bias.copy_(torch.tensor([-2.0, 2.0, -2.0, 2.0, -2.0, -2.0, -2.0, -2.0]))
+        p0.paired_global_id.copy_(torch.tensor([1, 0, 3, 2, -1, -1, -1, -1], dtype=torch.long))
+        p0.pair_max_ttl.copy_(torch.tensor([100, 100, 100, 100, 0, 0, 0, 0], dtype=torch.int32))
+        p0.pair_ttl.copy_(torch.tensor([1, 1, 30, 30, 0, 0, 0, 0], dtype=torch.int32))
+        p0.V[1].copy_(p0.V[0])
+        p0.V[3].copy_(p0.V[2])
+
+        x_s = torch.randn(1, 1, 16)
+        r_s = torch.tensor([[[1.0, 0.0, 0.0, 0.0]]])  # raw_cos == 0 for all units
+        damp_s = torch.zeros(1, 1, 8)
+        _, _, _, idx_pre, g_pre = ms.unit_pool.forward_step(x_s, r_s, damp_s, exact_quota_split=True, update_stats=False)
+        ms.unit_pool.step_pair_unbinding()
+        _, _, _, idx_post, g_post = ms.unit_pool.forward_step(x_s, r_s, damp_s, exact_quota_split=True, update_stats=False)
+        assert idx_pre[0, 0].tolist() == [1, 3] and idx_post[0, 0].tolist() == [1, 3]
+        assert abs(float(g_pre.sum().item()) - 0.98) < 1e-3, f"Pre-unbind mass should be 0.98, got {g_pre.sum().item()}"
+        assert abs(float(g_post.sum().item()) - 1.00) < 1e-3, f"Post-unbind mass should be 1.00, got {g_post.sum().item()}"
+        assert abs(float(g_post[0, 0, 0].item()) - float(g_pre[0, 0, 0].item())) < 0.02
+
+        # Fixed-hash staggered twins [1, 3] with TTL=1 (A) and TTL=75 (B, hard-excluded): g_1: 0.98 -> 1.00 (NOT 0.49->1.0!)
+        p0.paired_global_id.copy_(torch.tensor([1, 0, 3, 2, -1, -1, -1, -1], dtype=torch.long))
+        p0.pair_max_ttl.copy_(torch.tensor([100, 100, 100, 100, 0, 0, 0, 0], dtype=torch.int32))
+        p0.pair_ttl.copy_(torch.tensor([1, 1, 75, 75, 0, 0, 0, 0], dtype=torch.int32))
+        f_idx = torch.tensor([[[1, 3]]], dtype=torch.long)
+        f_g = torch.tensor([[[0.5, 0.5]]], dtype=torch.float32)
+        _, _, _, _, gf_pre = ms.unit_pool.forward_step(x_s, r_s, damp_s, fixed_top_idx=f_idx, fixed_gates=f_g, update_stats=False)
+        ms.unit_pool.step_pair_unbinding()
+        _, _, _, _, gf_post = ms.unit_pool.forward_step(x_s, r_s, damp_s, fixed_top_idx=f_idx, fixed_gates=f_g, update_stats=False)
+        assert abs(float(gf_pre[0, 0, 0].item()) - 0.98) < 1e-3 and abs(float(gf_post[0, 0, 0].item()) - 1.00) < 1e-3
+
+    # 4. P1-R8-03: deliver_in_flight() strict single-delivery (sequential + concurrent double-deliver == 1)
+    once_out: list[str] = []
+    once_sink = SentenceChunkedTextSink(deferred_dispatch=True)
+    once_sink.on_flush = once_out.append  # type: ignore[method-assign]
+    assert once_sink.on_flush_versioned("ONCE", safety_version=0, session_id=1) is True
+    ok_o, item_o = once_sink.consume_versioned_output()
+    assert ok_o and item_o is not None
+    assert once_sink.deliver_in_flight(item_o) is True
+    assert once_sink.deliver_in_flight(item_o) is False
+    assert once_out == ["ONCE"]
+
+    # Concurrent double-delivery race on a single in-flight item -> exactly ONE winner!
+    assert once_sink.on_flush_versioned("RACE", safety_version=0, session_id=1) is True
+    ok_r, item_r = once_sink.consume_versioned_output()
+    assert ok_r and item_r is not None
+    bar = threading.Barrier(2)
+    race_wins: list[bool] = []
+    def _race_deliv():
+        bar.wait()
+        race_wins.append(once_sink.deliver_in_flight(item_r))
+    t1 = threading.Thread(target=_race_deliv)
+    t2 = threading.Thread(target=_race_deliv)
+    t1.start(); t2.start(); t1.join(); t2.join()
+    assert race_wins.count(True) == 1 and once_out == ["ONCE", "RACE"]
+
+    # 5. P1-R8-04: Custom sink.on_abort() raising RuntimeError STILL cancels session buffer/queue/in-flight & advances epoch!
+    class _CrashAbortSink(SentenceChunkedTextSink):
+        def on_abort(self, reason: str = "user_barge_in", *, session_id: int | None = None) -> None:
+            raise RuntimeError("abort_callback_crash")
+    crash_sink = _CrashAbortSink(deferred_dispatch=True)
+    sess_b = brain_b.duplex_session
+    sess_b.tts_sink = crash_sink
+    ep0 = crash_sink.session_output_epoch(sess_b.session_id)
+    assert crash_sink.on_flush_versioned("MUST_CANCEL", safety_version=0, session_id=sess_b.session_id) is True
+    with pytest.raises(RuntimeError, match="abort_callback_crash"):
+        sess_b.force_safety_yield()
+    assert crash_sink.session_output_epoch(sess_b.session_id) > ep0
+    assert crash_sink.drain_to_device() == []
+
+    # 6. P1-R8-02: TokenShards.state_dict() atomic signature + save_training() pre-gather failure coordination!
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+    s1 = shard_dir / "s1.bin"
+    s2 = shard_dir / "s2.bin"
+    s1.write_bytes(b"\x01\x00" * 32)
+    s2.write_bytes(b"\x02\x00" * 32)
+    ts = TokenShards([s1, s2])
+    s2.unlink()  # Delete second shard so first state_dict() fails mid-loop!
+    with pytest.raises(OSError):
+        ts.state_dict()
+    assert ts._signature is None, "TokenShards cached a partial _signature after mid-loop OSError!"
+
+    gather_calls: list[int] = []
+    orig_layout = training_state.layout
+    orig_allreduce = training_state.dist.all_reduce
+    orig_gather = training_state.dist.all_gather_object
+    try:
+        tcfg = ExpansionTrainConfig(steps=1, batch_size=1, seq_len=8, grad_accum=1, checkpoint_path=str(tmp_path / "ok.pt"))
+        opt = torch.optim.AdamW(ms.parameters(), lr=1e-3)
+        scaler = torch.amp.GradScaler("cpu", enabled=False)
+        probe = (torch.zeros((1, 8), dtype=torch.long), torch.zeros((1, 8), dtype=torch.long))
+
+        # Rank 1 fails on ts.state_dict() -> all_reduce propagates error, gathers error string, NEVER calls data all_gather!
+        training_state.layout = lambda: (1, 2)  # type: ignore[assignment]
+        training_state.dist.all_reduce = lambda t, op=None: None  # type: ignore[assignment]
+        def _err_gather(out, obj):
+            gather_calls.append(1)
+            out[0] = None
+            out[1] = obj
+        training_state.dist.all_gather_object = _err_gather  # type: ignore[assignment]
+        with pytest.raises(OSError):
+            training_state.save_training(tcfg, ms, opt, scaler, random.Random(0), ts, 1, [1.0], [], probe)
+        assert len(gather_calls) == 1  # Only the error-message gather ran, NOT the normal ranks gather!
+
+        # Rank 0 succeeds locally, receives rank-1 error flag via all_reduce(MAX) -> raises RuntimeError symmetrically!
+        training_state.layout = lambda: (0, 2)  # type: ignore[assignment]
+        training_state.dist.all_reduce = lambda t, op=None: t.fill_(1)  # type: ignore[assignment]
+        training_state.dist.all_gather_object = lambda out, obj: out.__setitem__(1, "rank 1: FileNotFoundError: s2.bin")  # type: ignore[assignment]
+        ok_stream = torch.randint(8, 100, (128,), dtype=torch.long)
+        with pytest.raises(RuntimeError, match="save_training pre-gather failed"):
+            training_state.save_training(tcfg, ms, opt, scaler, random.Random(0), ok_stream, 1, [1.0], [], probe)
+    finally:
+        training_state.layout = orig_layout
+        training_state.dist.all_reduce = orig_allreduce
+        training_state.dist.all_gather_object = orig_gather
+
+    # 7. P2 closures: load_metadata rejects zero-norm prototype; LIFO concurrent max_history rollback order!
+    ms.enable_episodic_memory()
+    assert ms.episodic_memory is not None
+    with pytest.raises(ValueError, match="zero-norm"):
+        ms.episodic_memory.load_metadata({"visual_prototypes": {0: torch.zeros(8)}})
+
+    h_sink = SentenceChunkedTextSink(max_history=16)
+    for i in range(1, 17):
+        h_sink._record_phrase(str(i))
+    assert h_sink.flushed_phrases == [str(i) for i in range(1, 17)]
+    h_sink._record_phrase("A")
+    tok_a_rec = getattr(__import__("adhara_core.duplex", fromlist=["_SINK_EMIT_TLS"])._SINK_EMIT_TLS, "last_phrase_rec")
+    h_sink._record_phrase("B")
+    h_sink._rollback_recorded_phrase(tok_a_rec)
+    assert h_sink.flushed_phrases == [str(i) for i in range(2, 17)] + ["B"]
+
+
+def _mp_save_failure_worker(
+    rank: int,
+    world_size: int,
+    store_path: str,
+    shard_dir: str,
+    ckpt_path: str,
+    out_prefix: str,
+) -> None:
+    import random
+    from pathlib import Path
+    import torch.distributed as dist
+    from adhara_core import training_state
+    from adhara_core.streaming import TokenShards
+    from adhara_core.trainer import ExpansionTrainConfig
+
+    store = dist.FileStore(store_path, world_size)
+    dist.init_process_group(backend="gloo", store=store, rank=rank, world_size=world_size)
+    try:
+        m = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=829)
+        opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
+        scaler = torch.amp.GradScaler("cpu", enabled=False)
+        probe = (torch.zeros((1, 8), dtype=torch.long), torch.zeros((1, 8), dtype=torch.long))
+        tcfg_ok = ExpansionTrainConfig(steps=1, batch_size=1, seq_len=8, grad_accum=1, checkpoint_path=str(Path(shard_dir) / "ok.pt"))
+
+        # Case A: Rank 1 fails on TokenShards.state_dict() (deleted second shard) BEFORE all_gather_object!
+        s1 = Path(shard_dir) / "s1.bin"
+        s2_ok = Path(shard_dir) / "s2_ok.bin"
+        s2_r1 = Path(shard_dir) / "s2_r1.bin"
+        if rank == 0:
+            stream_a = TokenShards([s1, s2_ok])
+        else:
+            stream_a = TokenShards([s1, s2_r1])
+            s2_r1.unlink()
+        dist.barrier()
+        got_a = None
+        try:
+            training_state.save_training(tcfg_ok, m, opt, scaler, random.Random(0), stream_a, 1, [1.0], [], probe)
+        except Exception as exc:
+            got_a = exc
+        if rank == 1:
+            assert isinstance(got_a, OSError), f"rank 1 expected OSError, got {got_a!r}"
+            assert stream_a._signature is None
+        else:
+            assert isinstance(got_a, RuntimeError) and "save_training pre-gather failed" in str(got_a), (
+                f"rank 0 expected RuntimeError pre-gather propagation, got {got_a!r}"
+            )
+
+        # Case B: Rank 0 fails on mkdir/disk write -> BOTH real OS processes abort cleanly without barrier hang!
+        tcfg_bad = ExpansionTrainConfig(steps=1, batch_size=1, seq_len=8, grad_accum=1, checkpoint_path=ckpt_path)
+        ok_stream = torch.randint(8, 100, (128,), dtype=torch.long)
+        got_b = None
+        try:
+            training_state.save_training(tcfg_bad, m, opt, scaler, random.Random(0), ok_stream, 1, [1.0], [], probe)
+        except Exception as exc:
+            got_b = exc
+        if rank == 0:
+            assert isinstance(got_b, OSError), f"rank 0 expected OSError, got {got_b!r}"
+        else:
+            assert isinstance(got_b, RuntimeError) and "save_training failed on rank 0" in str(got_b), (
+                f"rank 1 expected RuntimeError rank-0 propagation, got {got_b!r}"
+            )
+
+        Path(f"{out_prefix}.rank{rank}").write_text("OK", encoding="utf-8")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_codex_r8_real_2proc_save_training_failure(tmp_path):
+    """Gate 29 (Real 2-Process Distributed Gloo Verification for P1-R8-02 / P1-R7-03):
+    Spawns two real OS processes with torch.distributed gloo FileStore and verifies symmetric
+    abort with ZERO barrier hang on BOTH rank-1 pre-gather TokenShards OSError AND rank-0 mkdir OSError.
+    """
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not (dist.is_available() and dist.is_gloo_available()):
+        pytest.skip("torch.distributed gloo backend unavailable")
+
+    shard_dir = tmp_path / "shards_mp"
+    shard_dir.mkdir()
+    (shard_dir / "s1.bin").write_bytes(b"\x01\x00" * 32)
+    (shard_dir / "s2_ok.bin").write_bytes(b"\x02\x00" * 32)
+    (shard_dir / "s2_r1.bin").write_bytes(b"\x03\x00" * 32)
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("file", encoding="utf-8")
+    ckpt_path = str(blocking_file / "sub" / "ckpt.pt")
+    store_path = str(tmp_path / "gloo_store")
+    out_prefix = str(tmp_path / "mp_done")
+
+    mp.spawn(
+        _mp_save_failure_worker,
+        args=(2, store_path, str(shard_dir), ckpt_path, out_prefix),
+        nprocs=2,
+        join=True,
+    )
+    assert (tmp_path / "mp_done.rank0").read_text(encoding="utf-8") == "OK"
+    assert (tmp_path / "mp_done.rank1").read_text(encoding="utf-8") == "OK"
 
 
 

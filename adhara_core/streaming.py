@@ -88,14 +88,17 @@ class TokenShards:
 
     def state_dict(self):
         if self._signature is None:
-            self._signature = []
+            # P1-R8-02: Compute full shard signature list atomically before publishing self._signature
+            # so a mid-loop OSError never leaves a truncated partial signature cached on retries!
+            sig = []
             for file in self.paths:
                 with file.open("rb") as src:
                     h = hashlib.sha256()
                     for block in iter(lambda: src.read(1 << 20), b""):
                         h.update(block)
-                    self._signature.append(h.hexdigest())
-        return dict(shard=self.shard, offset=self.offset, epoch=self.epoch, signature=self._signature)
+                    sig.append(h.hexdigest())
+            self._signature = sig
+        return dict(shard=self.shard, offset=self.offset, epoch=self.epoch, signature=list(self._signature))
 
     def load_state_dict(self, state):
         i, pos = state["shard"], state["offset"]

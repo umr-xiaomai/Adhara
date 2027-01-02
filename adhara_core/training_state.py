@@ -361,11 +361,33 @@ def _cursor(stream):
 def save_training(config, model, optimizer, scaler, rng, stream, step, losses, events, probe, network=None):
     rank, world = layout()
     device = model.tok_emb.weight.device
-    npu_state = torch.npu.get_rng_state(device) if device.type == "npu" and hasattr(torch, "npu") else None
-    local = dict(cpu=torch.get_rng_state(), python=random.getstate(), sampler=rng.getstate(),
-                 cuda=torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
-                 npu=npu_state,
-                 cursor=_cursor(stream), probe=tuple(p.cpu() for p in probe))
+    # P1-R8-02: Catch pre-gather local IO/cursor errors (e.g. rank-1 TokenShards.state_dict() OSError)
+    # and all_reduce error flags BEFORE all_gather_object so no rank ever hangs asymmetrically!
+    local = None
+    prep_exc: Exception | None = None
+    prep_err_msg: str | None = None
+    try:
+        npu_state = torch.npu.get_rng_state(device) if device.type == "npu" and hasattr(torch, "npu") else None
+        local = dict(cpu=torch.get_rng_state(), python=random.getstate(), sampler=rng.getstate(),
+                     cuda=torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                     npu=npu_state,
+                     cursor=_cursor(stream), probe=tuple(p.cpu() for p in probe))
+    except Exception as exc:
+        prep_exc = exc
+        prep_err_msg = f"rank {rank}: {type(exc).__name__}: {exc}"
+    if world > 1:
+        prep_t = torch.tensor([int(prep_exc is not None)], device=device, dtype=torch.int32)
+        dist.all_reduce(prep_t, op=dist.ReduceOp.MAX)
+        if int(prep_t.item()) != 0:
+            prep_errs: list[str | None] = [None] * world
+            dist.all_gather_object(prep_errs, prep_err_msg)
+            if prep_exc is not None:
+                raise prep_exc
+            first_msg = next((m for m in prep_errs if m), "unknown pre-gather error")
+            raise RuntimeError(f"save_training pre-gather failed ({first_msg})")
+    elif prep_exc is not None:
+        raise prep_exc
+
     ranks = [None] * world
     if world > 1:
         dist.all_gather_object(ranks, local)

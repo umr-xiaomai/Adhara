@@ -238,38 +238,39 @@ class WorldStateFrameBridge(nn.Module):
 
 @dataclass(frozen=True)
 class VersionedTTSOutput:
-    """Immutable software TTS delivery unit carrying all three cancellation dimensions."""
+    """Immutable software TTS delivery unit carrying all cancellation dimensions."""
 
     phrase: str
     safety_version: int
     session_id: int
     session_output_epoch: int
     item_id: int = 0
+    safety_domain: int = 0
 
 
 class TTSStreamSink:
     """Base interface connecting text full-duplex output to any streaming TTS engine.
 
-    Provides a lock-guarded cancelable software output queue and in-flight cancellation
-    tracking across three independent dimensions:
-    ``(bus_safety_version, session_id, session_output_epoch)``.
-    - ``cancel_generation(min_valid_version, reason)`` atomically advances the global
-      safety watermark and purges stale queued/buffered/in-flight software outputs in a
-      bounded in-memory sweep with zero slow audio IO under lock.
+    Provides a lock-guarded cancelable software output queue and strict single-delivery
+    in-flight state machine (``QUEUED -> IN_FLIGHT -> DELIVERING -> COMPLETED / CANCELLED``)
+    across ``(safety_domain, bus_safety_version, session_id, session_output_epoch)``:
+    - ``cancel_generation(min_valid_version, reason, *, safety_domain=0)`` advances the
+      global (domain=0) or bus-scoped (domain>0) watermark and purges stale queued,
+      buffered, in-flight, and delivering software outputs with zero slow audio IO under lock.
     - ``cancel_session_output(session_id, reason)`` advances only ``session_id``'s
-      ``session_output_epoch`` and cancels queued/buffered/in-flight outputs for that
-      session alone (never touching other sessions sharing the sink).
-    - ``on_flush_output(item)`` preserves full ``VersionedTTSOutput`` metadata all the
-      way to the device handoff boundary so downstream software TTS synthesizers can
-      re-verify ``is_output_valid(item)`` and cancel in-flight synthesis via
-      ``on_cancel_in_flight(item, reason)``.
-    - Physical boundary: once audio bytes cross out of software into an external audio
-      device driver / soundcard hardware buffer, any remaining tail is bounded strictly
-      by hardware buffer latency.
+      ``session_output_epoch`` and cancels queued/buffered/in-flight/delivering outputs for
+      that session alone.
+    - ``on_flush_output(item)`` preserves full ``VersionedTTSOutput`` metadata to the
+      device handoff point so downstream software TTS adapters can verify
+      ``is_output_valid(item)`` and cancel synthesis via ``on_cancel_in_flight(item, reason)``.
+    - Contract boundary: guarantees software queue cancellation, single-delivery ownership,
+      and in-flight cancel signaling; achieving hardware-only audio tail additionally requires
+      the concrete audio adapter to bind final authorization to its irreversible driver write.
     """
 
     _software_queue_maxlen: int = 256
     _cancelled_ids_maxlen: int = 1024
+    _completed_ids_maxlen: int = 1024
 
     def _get_sink_lock(self) -> threading.RLock:
         lock = getattr(self, "_sink_lock", None)
@@ -292,12 +293,26 @@ class TTSStreamSink:
             self._session_epochs = epochs
         return epochs
 
+    def _get_domain_min_versions(self) -> dict[int, int]:
+        dom = getattr(self, "_min_valid_version_by_domain", None)
+        if dom is None:
+            dom = {}
+            self._min_valid_version_by_domain = dom
+        return dom
+
     def _get_in_flight(self) -> dict[int, VersionedTTSOutput]:
         inflight = getattr(self, "_in_flight_outputs", None)
         if inflight is None:
             inflight = {}
             self._in_flight_outputs = inflight
         return inflight
+
+    def _get_delivering(self) -> dict[int, VersionedTTSOutput]:
+        delivering = getattr(self, "_delivering_outputs", None)
+        if delivering is None:
+            delivering = {}
+            self._delivering_outputs = delivering
+        return delivering
 
     def _get_cancelled_ids(self) -> tuple[set[int], deque[int]]:
         cset = getattr(self, "_cancelled_item_ids", None)
@@ -308,6 +323,16 @@ class TTSStreamSink:
             self._cancelled_item_ids = cset
             self._cancelled_item_order = corder
         return cset, corder
+
+    def _get_completed_ids(self) -> tuple[set[int], deque[int]]:
+        dset = getattr(self, "_completed_item_ids", None)
+        dorder = getattr(self, "_completed_item_order", None)
+        if dset is None or dorder is None:
+            dset = set()
+            dorder = deque()
+            self._completed_item_ids = dset
+            self._completed_item_order = dorder
+        return dset, dorder
 
     def _record_cancelled_id_locked(self, item_id: int) -> None:
         if item_id <= 0:
@@ -320,6 +345,18 @@ class TTSStreamSink:
             while len(corder) > cap:
                 old = corder.popleft()
                 cset.discard(old)
+
+    def _record_completed_id_locked(self, item_id: int) -> None:
+        if item_id <= 0:
+            return
+        dset, dorder = self._get_completed_ids()
+        if item_id not in dset:
+            dset.add(item_id)
+            dorder.append(item_id)
+            cap = max(64, int(getattr(self, "_completed_ids_maxlen", 1024)))
+            while len(dorder) > cap:
+                old = dorder.popleft()
+                dset.discard(old)
 
     def _next_output_item_id_locked(self) -> int:
         nxt = int(getattr(self, "_next_output_id", 1))
@@ -344,8 +381,16 @@ class TTSStreamSink:
         with self._get_sink_lock():
             return int(self._get_session_epochs().get(int(session_id), 0))
 
+    def _effective_min_version_locked(self, safety_domain: int = 0) -> int:
+        global_min = int(getattr(self, "_min_valid_version", 0))
+        dom = int(safety_domain)
+        if dom > 0:
+            dom_min = int(self._get_domain_min_versions().get(dom, 0))
+            return max(global_min, dom_min)
+        return global_min
+
     def _is_output_valid_locked(self, item: VersionedTTSOutput) -> bool:
-        min_v = int(getattr(self, "_min_valid_version", 0))
+        min_v = self._effective_min_version_locked(item.safety_domain)
         if int(item.safety_version) < min_v:
             return False
         cur_ep = int(self._get_session_epochs().get(int(item.session_id), 0))
@@ -354,12 +399,31 @@ class TTSStreamSink:
         cset, _ = self._get_cancelled_ids()
         if item.item_id > 0 and item.item_id in cset:
             return False
+        dset, _ = self._get_completed_ids()
+        if item.item_id > 0 and item.item_id in dset:
+            return False
         return True
 
     def is_output_valid(self, item: VersionedTTSOutput) -> bool:
-        """Thread-safe 3D validity check over (safety_version, session_id, session_output_epoch, item_id)."""
+        """Thread-safe validity check over (safety_domain, safety_version, session_id, session_output_epoch, item_id)."""
         with self._get_sink_lock():
             return self._is_output_valid_locked(item)
+
+    def make_domain_cancel_hook(self, safety_domain: int) -> Callable[[int, str], None]:
+        """Return a stable domain-scoped cancellation callback for one ``WorldStateBus``."""
+        dom = int(safety_domain)
+        hooks = getattr(self, "_domain_cancel_hooks", None)
+        if hooks is None:
+            hooks = {}
+            self._domain_cancel_hooks = hooks
+        cb = hooks.get(dom)
+        if cb is None:
+            def _cancel_for_domain(min_valid_version: int, reason: str = "horizon_safety_hold") -> None:
+                self.cancel_generation(min_valid_version, reason, safety_domain=dom)
+            _cancel_for_domain._cancel_target = self.cancel_generation  # type: ignore[attr-defined]
+            cb = _cancel_for_domain
+            hooks[dom] = cb
+        return cb
 
     @staticmethod
     def _guard_accepts_item(is_valid: Callable[..., bool] | None) -> bool:
@@ -396,12 +460,18 @@ class TTSStreamSink:
             except Exception:
                 pass
 
-    def cancel_generation(self, min_valid_version: int, reason: str = "horizon_safety_hold") -> None:
+    def cancel_generation(
+        self, min_valid_version: int, reason: str = "horizon_safety_hold", *, safety_domain: int = 0
+    ) -> None:
         cancelled_inflight: list[VersionedTTSOutput] = []
+        dom = int(safety_domain)
         with self._get_sink_lock():
-            cur = int(getattr(self, "_min_valid_version", 0))
-            new_min = max(cur, int(min_valid_version))
-            self._min_valid_version = new_min
+            if dom > 0:
+                dom_map = self._get_domain_min_versions()
+                dom_map[dom] = max(int(dom_map.get(dom, 0)), int(min_valid_version))
+            else:
+                cur = int(getattr(self, "_min_valid_version", 0))
+                self._min_valid_version = max(cur, int(min_valid_version))
             q = self._get_software_queue()
             if q:
                 kept: deque[VersionedTTSOutput] = deque()
@@ -411,17 +481,17 @@ class TTSStreamSink:
                     else:
                         self._record_cancelled_id_locked(item.item_id)
                 self._software_queue = kept
-            inflight = self._get_in_flight()
-            for iid in list(inflight):
-                item = inflight[iid]
-                if not self._is_output_valid_locked(item):
-                    cancelled_inflight.append(inflight.pop(iid))
-                    self._record_cancelled_id_locked(item.item_id)
+            for active_map in (self._get_in_flight(), self._get_delivering()):
+                for iid in list(active_map):
+                    item = active_map[iid]
+                    if not self._is_output_valid_locked(item):
+                        cancelled_inflight.append(active_map.pop(iid))
+                        self._record_cancelled_id_locked(item.item_id)
         if cancelled_inflight:
             self._notify_cancelled_in_flight(cancelled_inflight, reason)
 
     def cancel_session_output(self, session_id: int, reason: str = "user_barge_in") -> int:
-        """Cancel queued & in-flight outputs for ``session_id`` alone and advance its output epoch."""
+        """Cancel queued, in-flight, and delivering outputs for ``session_id`` alone and advance its output epoch."""
         sid = int(session_id)
         cancelled_inflight: list[VersionedTTSOutput] = []
         with self._get_sink_lock():
@@ -437,18 +507,18 @@ class TTSStreamSink:
                     else:
                         kept.append(item)
                 self._software_queue = kept
-            inflight = self._get_in_flight()
-            for iid in list(inflight):
-                item = inflight[iid]
-                if item.session_id == sid:
-                    cancelled_inflight.append(inflight.pop(iid))
-                    self._record_cancelled_id_locked(item.item_id)
+            for active_map in (self._get_in_flight(), self._get_delivering()):
+                for iid in list(active_map):
+                    item = active_map[iid]
+                    if item.session_id == sid:
+                        cancelled_inflight.append(active_map.pop(iid))
+                        self._record_cancelled_id_locked(item.item_id)
         if cancelled_inflight:
             self._notify_cancelled_in_flight(cancelled_inflight, reason)
         return new_epoch
 
     def cancel_all_outputs(self, reason: str = "sink_reset") -> None:
-        """Explicitly cancel every session's queued & in-flight outputs (standalone non-session abort)."""
+        """Explicitly cancel every session's queued, in-flight, and delivering outputs."""
         cancelled_inflight: list[VersionedTTSOutput] = []
         with self._get_sink_lock():
             epochs = self._get_session_epochs()
@@ -461,12 +531,12 @@ class TTSStreamSink:
                 all_sids.add(item.session_id)
                 self._record_cancelled_id_locked(item.item_id)
             q.clear()
-            inflight = self._get_in_flight()
-            for iid in list(inflight):
-                item = inflight.pop(iid)
-                all_sids.add(item.session_id)
-                self._record_cancelled_id_locked(item.item_id)
-                cancelled_inflight.append(item)
+            for active_map in (self._get_in_flight(), self._get_delivering()):
+                for iid in list(active_map):
+                    item = active_map.pop(iid)
+                    all_sids.add(item.session_id)
+                    self._record_cancelled_id_locked(item.item_id)
+                    cancelled_inflight.append(item)
             for sid in all_sids:
                 epochs[sid] = int(epochs.get(sid, 0)) + 1
         if cancelled_inflight:
@@ -479,10 +549,12 @@ class TTSStreamSink:
         safety_version: int | None = None,
         session_id: int = 0,
         session_output_epoch: int | None = None,
+        safety_domain: int = 0,
         is_valid: Callable[..., bool] | None = None,
     ) -> VersionedTTSOutput | None:
         with self._get_sink_lock():
-            min_v = int(getattr(self, "_min_valid_version", 0))
+            dom = int(safety_domain)
+            min_v = self._effective_min_version_locked(dom)
             ver = min_v if safety_version is None else int(safety_version)
             sid = int(session_id)
             cur_ep = int(self._get_session_epochs().get(sid, 0))
@@ -502,6 +574,7 @@ class TTSStreamSink:
                 session_id=sid,
                 session_output_epoch=ep,
                 item_id=self._next_output_item_id_locked(),
+                safety_domain=dom,
             )
             if not self._eval_valid_guard(is_valid, item):
                 return None
@@ -515,6 +588,7 @@ class TTSStreamSink:
         safety_version: int | None = None,
         session_id: int = 0,
         session_output_epoch: int | None = None,
+        safety_domain: int = 0,
         is_valid: Callable[..., bool] | None = None,
     ) -> bool:
         """Atomically authorize & enqueue ``phrase`` in the cancelable software playback queue."""
@@ -524,6 +598,7 @@ class TTSStreamSink:
                 safety_version=safety_version,
                 session_id=session_id,
                 session_output_epoch=session_output_epoch,
+                safety_domain=safety_domain,
                 is_valid=is_valid,
             )
             is not None
@@ -541,7 +616,6 @@ class TTSStreamSink:
             target_sid = None if session_id is None else int(session_id)
             item_aware = self._guard_accepts_item(is_valid)
             while q:
-                # First purge any leading items already invalidated by sink's own 3D state.
                 if not self._is_output_valid_locked(q[0]):
                     stale = q.popleft()
                     self._record_cancelled_id_locked(stale.item_id)
@@ -562,8 +636,6 @@ class TTSStreamSink:
                 if chosen_idx < 0:
                     return False, None
                 cand_item = q[chosen_idx]
-                # Evaluate 0-arg consumer guard BEFORE popping and NEVER clear valid queue items belonging
-                # to newer generations or other sessions (fixes P1-R7-04 stale-consumer wipe!).
                 if (not item_aware) and (not self._eval_valid_guard(is_valid, cand_item)):
                     return False, None
                 if chosen_idx == 0:
@@ -600,8 +672,11 @@ class TTSStreamSink:
             return False, None
 
     def complete_in_flight(self, item_id: int) -> None:
+        iid = int(item_id)
         with self._get_sink_lock():
-            self._get_in_flight().pop(int(item_id), None)
+            self._get_in_flight().pop(iid, None)
+            self._get_delivering().pop(iid, None)
+            self._record_completed_id_locked(iid)
 
     def on_token(self, text_delta: str) -> list[str]:
         return []
@@ -610,7 +685,7 @@ class TTSStreamSink:
         return
 
     def on_flush_output(self, item: VersionedTTSOutput) -> bool:
-        """Device handoff receiving full ``VersionedTTSOutput`` metadata (re-verifies 3D validity)."""
+        """Device handoff receiving full ``VersionedTTSOutput`` metadata (re-verifies validity)."""
         if not self.is_output_valid(item):
             return False
         self.on_flush(item.phrase)
@@ -622,25 +697,32 @@ class TTSStreamSink:
         *,
         is_valid: Callable[..., bool] | None = None,
     ) -> bool:
-        """Authorize an already-dequeued in-flight item at the irreversible device handoff point."""
+        """Atomically claim exclusive single-delivery ownership (IN_FLIGHT -> DELIVERING -> COMPLETED; P1-R8-03)."""
+        with self._get_sink_lock():
+            inflight = self._get_in_flight()
+            if item.item_id not in inflight:
+                return False
+            if not self._is_output_valid_locked(item):
+                inflight.pop(item.item_id, None)
+                self._record_cancelled_id_locked(item.item_id)
+                return False
+            if not self._eval_valid_guard(is_valid, item):
+                inflight.pop(item.item_id, None)
+                self._record_cancelled_id_locked(item.item_id)
+                return False
+            inflight.pop(item.item_id)
+            self._get_delivering()[item.item_id] = item
         try:
-            with self._get_sink_lock():
-                if not self._is_output_valid_locked(item):
-                    self._get_in_flight().pop(item.item_id, None)
-                    return False
-                if not self._eval_valid_guard(is_valid, item):
-                    self._get_in_flight().pop(item.item_id, None)
-                    return False
             return bool(self.on_flush_output(item))
         finally:
             self.complete_in_flight(item.item_id)
 
-    def is_generation_active(self, safety_version: int | None) -> bool:
+    def is_generation_active(self, safety_version: int | None, *, safety_domain: int = 0) -> bool:
         """Thread-safe check whether ``safety_version`` has not been superseded by ``cancel_generation``."""
         if safety_version is None:
             return True
         with self._get_sink_lock():
-            return int(safety_version) >= int(getattr(self, "_min_valid_version", 0))
+            return int(safety_version) >= self._effective_min_version_locked(safety_domain)
 
     def drain_to_device(
         self,
@@ -648,7 +730,7 @@ class TTSStreamSink:
         is_valid: Callable[..., bool] | None = None,
         session_id: int | None = None,
     ) -> list[str]:
-        """Consumer-side device handoff: pop non-cancelled items and deliver via ``on_flush_output``."""
+        """Consumer-side device handoff: pop non-cancelled items and deliver once via ``on_flush_output``."""
         delivered: list[str] = []
         while True:
             ok, item = self.consume_versioned_output(is_valid=is_valid, session_id=session_id)
@@ -665,19 +747,16 @@ class TTSStreamSink:
         safety_version: int | None = None,
         session_id: int = 0,
         session_output_epoch: int | None = None,
+        safety_domain: int = 0,
         is_valid: Callable[..., bool] | None = None,
     ) -> bool:
-        """Authorize & enqueue into the cancelable software queue; dispatch immediately unless ``deferred_dispatch=True``.
-
-        When ``deferred_dispatch=True`` (recommended for real-time audio threads), the producer enqueues
-        into ``_software_queue`` with full 3D version metadata and returns immediately, while a dedicated
-        audio consumer calls ``drain_to_device()`` at the irreversible hardware/soundcard handoff boundary.
-        """
+        """Authorize & enqueue into the cancelable software queue; dispatch immediately unless ``deferred_dispatch=True``."""
         item = self._enqueue_item(
             phrase,
             safety_version=safety_version,
             session_id=session_id,
             session_output_epoch=session_output_epoch,
+            safety_domain=safety_domain,
             is_valid=is_valid,
         )
         if item is None:
@@ -691,12 +770,16 @@ class TTSStreamSink:
 
     def on_abort(self, reason: str = "user_barge_in", *, session_id: int | None = None) -> None:
         sid = int(session_id) if session_id is not None else getattr(_SINK_EMIT_TLS, "session_id", None)
+        already = getattr(_SINK_EMIT_TLS, "already_cancelled_session", None)
         if sid is not None:
-            self.cancel_session_output(int(sid), reason)
+            if already != int(sid):
+                self.cancel_session_output(int(sid), reason)
         else:
             bound = getattr(self, "_bound_session_ids", None)
             if bound and len(bound) == 1:
-                self.cancel_session_output(next(iter(bound)), reason)
+                only_sid = next(iter(bound))
+                if already != only_sid:
+                    self.cancel_session_output(only_sid, reason)
             else:
                 self.cancel_all_outputs(reason)
 
@@ -732,16 +815,21 @@ class SentenceChunkedTextSink(TTSStreamSink):
         self._sink_lock = threading.RLock()
         self._software_queue: deque[VersionedTTSOutput] = deque()
         self._session_epochs: dict[int, int] = {}
+        self._min_valid_version_by_domain: dict[int, int] = {}
         self._in_flight_outputs: dict[int, VersionedTTSOutput] = {}
+        self._delivering_outputs: dict[int, VersionedTTSOutput] = {}
         self._cancelled_item_ids: set[int] = set()
         self._cancelled_item_order: deque[int] = deque()
+        self._completed_item_ids: set[int] = set()
+        self._completed_item_order: deque[int] = deque()
         self._bound_session_ids: set[int] = set()
         self._next_output_id: int = 1
-        # Session-isolated buffers keyed by session_id -> (safety_version, session_output_epoch, char chunks),
-        # preventing cross-session stale text flushing after a safety cycle (P0-R6-01B / P1-R7-04).
-        self._session_bufs: dict[int, tuple[int | None, int, list[str]]] = {}
+        # Session-isolated buffers keyed by session_id -> (safety_domain, safety_version, session_output_epoch, chunks),
+        # preventing cross-session/cross-domain/cross-epoch stale text flushing (P0-R8-01A/B).
+        self._session_bufs: dict[int, tuple[int, int | None, int, list[str]]] = {}
         self.flushed_phrases: list[str] = []
         self._phrase_entry_ids: list[int] = []
+        self._evicted_phrase_ring: deque[tuple[int, str]] = deque(maxlen=64)
         self._next_hist_id: int = 1
         self.abort_events: list[str] = []
         self._min_valid_version: int = 0
@@ -761,26 +849,30 @@ class SentenceChunkedTextSink(TTSStreamSink):
         sid = self._active_session_id()
         with self._get_sink_lock():
             if sid in self._session_bufs:
-                return self._session_bufs[sid][2]
+                return self._session_bufs[sid][3]
             if len(self._session_bufs) == 1:
-                return next(iter(self._session_bufs.values()))[2]
+                return next(iter(self._session_bufs.values()))[3]
             buf: list[str] = []
             cur_ep = int(self._session_epochs.get(sid, 0))
-            self._session_bufs[sid] = (None, cur_ep, buf)
+            self._session_bufs[sid] = (0, None, cur_ep, buf)
             return buf
 
     def clear_session_buffer(self, session_id: int) -> None:
         with self._get_sink_lock():
             self._session_bufs.pop(int(session_id), None)
 
-    def cancel_generation(self, min_valid_version: int, reason: str = "horizon_safety_hold") -> None:
-        super().cancel_generation(min_valid_version, reason)
+    def cancel_generation(
+        self, min_valid_version: int, reason: str = "horizon_safety_hold", *, safety_domain: int = 0
+    ) -> None:
+        super().cancel_generation(min_valid_version, reason, safety_domain=safety_domain)
+        dom = int(safety_domain)
         with self._get_sink_lock():
-            new_min = int(self._min_valid_version)
-            # Purge EVERY session buffer whose generation is older than new_min (or untagged).
             for sid in list(self._session_bufs):
-                buf_ver, _, _ = self._session_bufs[sid]
-                if buf_ver is None or int(buf_ver) < new_min:
+                buf_dom, buf_ver, _, _ = self._session_bufs[sid]
+                if dom > 0 and buf_dom != dom and buf_dom != 0:
+                    continue
+                eff_min = self._effective_min_version_locked(buf_dom if buf_dom > 0 else dom)
+                if buf_ver is None or int(buf_ver) < eff_min:
                     del self._session_bufs[sid]
 
     def cancel_session_output(self, session_id: int, reason: str = "user_barge_in") -> int:
@@ -799,31 +891,30 @@ class SentenceChunkedTextSink(TTSStreamSink):
         with self._get_sink_lock():
             rec_id = self._next_hist_id
             self._next_hist_id += 1
-            evicted: tuple[int, str] | None = None
+            did_evict = False
             self.flushed_phrases.append(phrase)
             self._phrase_entry_ids.append(rec_id)
-            if len(self.flushed_phrases) > self.max_history:
-                evicted = (self._phrase_entry_ids.pop(0), self.flushed_phrases.pop(0))
-                if len(self.flushed_phrases) > self.max_history:
-                    del self.flushed_phrases[: -self.max_history]
-                    del self._phrase_entry_ids[: -self.max_history]
-            _SINK_EMIT_TLS.last_phrase_rec = (rec_id, evicted)
+            while len(self.flushed_phrases) > self.max_history:
+                ev = (self._phrase_entry_ids.pop(0), self.flushed_phrases.pop(0))
+                self._evicted_phrase_ring.append(ev)
+                did_evict = True
+            _SINK_EMIT_TLS.last_phrase_rec = (rec_id, did_evict)
 
-    def _rollback_recorded_phrase(self, rec_token: tuple[int, tuple[int, str] | None] | None) -> None:
+    def _rollback_recorded_phrase(self, rec_token: tuple[int, bool] | None) -> None:
         if rec_token is None:
             return
-        rec_id, evicted = rec_token
+        rec_id, did_evict = rec_token
         with self._get_sink_lock():
-            # Sync parallel ID list if a caller mutated flushed_phrases directly.
             if len(self._phrase_entry_ids) != len(self.flushed_phrases):
                 return
             for idx in range(len(self._phrase_entry_ids) - 1, -1, -1):
                 if self._phrase_entry_ids[idx] == rec_id:
                     self._phrase_entry_ids.pop(idx)
                     self.flushed_phrases.pop(idx)
-                    if evicted is not None and len(self.flushed_phrases) < self.max_history:
-                        self._phrase_entry_ids.insert(0, evicted[0])
-                        self.flushed_phrases.insert(0, evicted[1])
+                    if did_evict and self._evicted_phrase_ring and len(self.flushed_phrases) < self.max_history:
+                        restored_id, restored_phrase = self._evicted_phrase_ring.pop()
+                        self._phrase_entry_ids.insert(0, restored_id)
+                        self.flushed_phrases.insert(0, restored_phrase)
                     break
 
     def _record_abort(self, reason: str) -> None:
@@ -846,35 +937,43 @@ class SentenceChunkedTextSink(TTSStreamSink):
             entry = self._session_bufs.get(sid)
             if entry is None:
                 return ""
-            buf_ver, buf_ep, chunks = entry
+            buf_dom, buf_ver, buf_ep, chunks = entry
             cur_ep = int(self._session_epochs.get(sid, 0))
-            if (buf_ver is not None and int(buf_ver) < int(getattr(self, "_min_valid_version", 0))) or buf_ep < cur_ep:
+            eff_min = self._effective_min_version_locked(buf_dom)
+            if (buf_ver is not None and int(buf_ver) < eff_min) or buf_ep < cur_ep:
                 del self._session_bufs[sid]
                 return ""
             return "".join(chunks)
 
-    def _current_emit_ctx(self) -> tuple[Callable[..., bool] | None, int | None, int]:
+    def _current_emit_ctx(self) -> tuple[Callable[..., bool] | None, int | None, int, int | None, int]:
         guard = getattr(_SINK_EMIT_TLS, "guard", None)
         ver = getattr(_SINK_EMIT_TLS, "safety_version", None)
         sid = self._active_session_id()
-        return guard, ver, sid
+        tls_ep = getattr(_SINK_EMIT_TLS, "session_output_epoch", None)
+        dom = int(getattr(_SINK_EMIT_TLS, "safety_domain", 0) or 0)
+        return guard, ver, sid, (None if tls_ep is None else int(tls_ep)), dom
 
-    def _can_emit(self, *, expected_epoch: int | None = None, session_id: int | None = None) -> bool:
-        guard, ver, active_sid = self._current_emit_ctx()
+    def _can_emit(
+        self, *, expected_epoch: int | None = None, session_id: int | None = None, safety_domain: int | None = None
+    ) -> bool:
+        guard, ver, active_sid, tls_ep, tls_dom = self._current_emit_ctx()
         sid = active_sid if session_id is None else int(session_id)
+        dom = tls_dom if safety_domain is None else int(safety_domain)
+        ep_chk = tls_ep if expected_epoch is None else int(expected_epoch)
         with self._get_sink_lock():
-            if ver is not None and int(ver) < int(getattr(self, "_min_valid_version", 0)):
+            if ver is not None and int(ver) < self._effective_min_version_locked(dom):
                 return False
-            if expected_epoch is not None and int(expected_epoch) < int(self._session_epochs.get(sid, 0)):
+            if ep_chk is not None and int(ep_chk) < int(self._session_epochs.get(sid, 0)):
                 return False
         if guard is not None and not bool(guard()):
             return False
         return True
 
-    def _deliver_phrase(self, phrase: str, *, epoch: int | None = None) -> bool:
-        guard, ver, sid = self._current_emit_ctx()
-        eff_ep = self.session_output_epoch(sid) if epoch is None else int(epoch)
-        if not self._can_emit(expected_epoch=eff_ep, session_id=sid):
+    def _deliver_phrase(self, phrase: str, *, epoch: int | None = None, safety_domain: int | None = None) -> bool:
+        guard, ver, sid, tls_ep, tls_dom = self._current_emit_ctx()
+        dom = tls_dom if safety_domain is None else int(safety_domain)
+        eff_ep = (tls_ep if tls_ep is not None else self.session_output_epoch(sid)) if epoch is None else int(epoch)
+        if not self._can_emit(expected_epoch=eff_ep, session_id=sid, safety_domain=dom):
             return False
         prev_rec = getattr(_SINK_EMIT_TLS, "last_phrase_rec", None)
         _SINK_EMIT_TLS.last_phrase_rec = None
@@ -884,10 +983,7 @@ class SentenceChunkedTextSink(TTSStreamSink):
         finally:
             _SINK_EMIT_TLS.last_phrase_rec = prev_rec
 
-        # Re-verify immediately before enqueue/dispatch (after _record_phrase hook) so a danger
-        # or session abort arriving between initial check and dispatch cancels cleanly and rolls back
-        # ONLY this exact recorded entry even under concurrent writers!
-        if not self._can_emit(expected_epoch=eff_ep, session_id=sid):
+        if not self._can_emit(expected_epoch=eff_ep, session_id=sid, safety_domain=dom):
             self._rollback_recorded_phrase(rec_token)
             return False
         ok = self.on_flush_versioned(
@@ -895,6 +991,7 @@ class SentenceChunkedTextSink(TTSStreamSink):
             safety_version=ver,
             session_id=sid,
             session_output_epoch=eff_ep,
+            safety_domain=dom,
             is_valid=guard,
         )
         if not ok:
@@ -904,26 +1001,30 @@ class SentenceChunkedTextSink(TTSStreamSink):
     def on_token(self, text_delta: str) -> list[str]:
         if not text_delta:
             return []
-        _, ver, sid = self._current_emit_ctx()
-        if not self._can_emit(session_id=sid):
-            self.clear_session_buffer(sid)
+        _, ver, sid, tls_ep, dom = self._current_emit_ctx()
+        if not self._can_emit(expected_epoch=tls_ep, session_id=sid, safety_domain=dom):
+            if tls_ep is None or tls_ep >= self.session_output_epoch(sid):
+                self.clear_session_buffer(sid)
             return []
         phrase_to_emit: str | None = None
         emit_epoch: int = 0
         with self._get_sink_lock():
-            if ver is not None and int(ver) < int(getattr(self, "_min_valid_version", 0)):
+            if ver is not None and int(ver) < self._effective_min_version_locked(dom):
                 self._session_bufs.pop(sid, None)
                 return []
             cur_ep = int(self._session_epochs.get(sid, 0))
+            if tls_ep is not None and tls_ep < cur_ep:
+                # Stale producer from pre-YIELD epoch: reject without touching newer epoch buffers (P0-R8-01A)!
+                return []
+            eff_ep = cur_ep if tls_ep is None else tls_ep
             entry = self._session_bufs.get(sid)
             if entry is not None:
-                e_ver, e_ep, _ = entry
-                if e_ep != cur_ep or (e_ver is not None and ver is not None and e_ver != ver):
-                    # Never concatenate chunks across different safety generations or session epochs!
+                e_dom, e_ver, e_ep, _ = entry
+                if e_ep != eff_ep or e_dom != dom or (e_ver is not None and ver is not None and e_ver != ver):
                     entry = None
-            chunks = entry[2] if entry is not None else []
+            chunks = entry[3] if entry is not None else []
             chunks.append(text_delta)
-            self._session_bufs[sid] = (ver, cur_ep, chunks)
+            self._session_bufs[sid] = (dom, ver, eff_ep, chunks)
             cur = "".join(chunks)
             should_flush = (
                 len(cur) >= self.max_chunk_chars
@@ -931,43 +1032,51 @@ class SentenceChunkedTextSink(TTSStreamSink):
             )
             if should_flush:
                 phrase_to_emit = cur.strip()
-                emit_epoch = cur_ep
+                emit_epoch = eff_ep
                 self._session_bufs.pop(sid, None)
-        if phrase_to_emit and self._deliver_phrase(phrase_to_emit, epoch=emit_epoch):
+        if phrase_to_emit and self._deliver_phrase(phrase_to_emit, epoch=emit_epoch, safety_domain=dom):
             return [phrase_to_emit]
         return []
 
     def flush_remaining(self) -> list[str]:
-        _, ver, sid = self._current_emit_ctx()
+        _, ver, sid, tls_ep, dom = self._current_emit_ctx()
         with self._get_sink_lock():
-            entry = self._session_bufs.pop(sid, None)
+            cur_ep = int(self._session_epochs.get(sid, 0))
+            if tls_ep is not None and tls_ep < cur_ep:
+                return []
+            entry = self._session_bufs.get(sid)
             if entry is None:
                 return []
-            buf_ver, buf_ep, chunks = entry
-            min_v = int(getattr(self, "_min_valid_version", 0))
-            cur_ep = int(self._session_epochs.get(sid, 0))
+            buf_dom, buf_ver, buf_ep, chunks = entry
+            if tls_ep is not None and buf_ep != tls_ep:
+                return []
+            del self._session_bufs[sid]
+            eff_min = self._effective_min_version_locked(buf_dom if buf_dom > 0 else dom)
             if buf_ep < cur_ep:
                 return []
-            if buf_ver is not None and int(buf_ver) < min_v:
+            if buf_ver is not None and int(buf_ver) < eff_min:
                 return []
             if ver is not None and buf_ver is not None and int(buf_ver) != int(ver):
                 return []
             phrase = "".join(chunks).strip()
         if not phrase:
             return []
-        if not self._deliver_phrase(phrase, epoch=buf_ep):
+        if not self._deliver_phrase(phrase, epoch=buf_ep, safety_domain=(buf_dom if buf_dom > 0 else dom)):
             return []
         return [phrase]
 
     def on_abort(self, reason: str = "user_barge_in", *, session_id: int | None = None) -> None:
         explicit_sid = int(session_id) if session_id is not None else getattr(_SINK_EMIT_TLS, "session_id", None)
+        already = getattr(_SINK_EMIT_TLS, "already_cancelled_session", None)
         if explicit_sid is not None:
-            self.cancel_session_output(int(explicit_sid), reason)
+            if already != int(explicit_sid):
+                self.cancel_session_output(int(explicit_sid), reason)
         else:
             with self._get_sink_lock():
                 single_sid = next(iter(self._bound_session_ids)) if len(self._bound_session_ids) == 1 else None
             if single_sid is not None:
-                self.cancel_session_output(single_sid, reason)
+                if already != single_sid:
+                    self.cancel_session_output(single_sid, reason)
             else:
                 self.cancel_all_outputs(reason)
         self._record_abort(reason)
@@ -1115,6 +1224,8 @@ class DuplexTickResult:
     max_beta: float = 0.0
     emitted_audio_codes: list[int] | None = None
     safety_version: int | None = None
+    session_output_epoch: int | None = None
+    safety_domain: int = 0
 
 
 class DuplexSession:
@@ -1134,6 +1245,7 @@ class DuplexSession:
         if model.duplex is None:
             raise ValueError("AdharaSRG must have duplex enabled (call model.enable_duplex() or set duplex_enabled=True)")
         self.session_id: int = _alloc_session_id()
+        self._state_lock = threading.RLock()
         self.model = model
         self.tokenizer = tokenizer
         self._tts_sink: TTSStreamSink | None = None
@@ -1151,59 +1263,65 @@ class DuplexSession:
 
     @tts_sink.setter
     def tts_sink(self, sink: TTSStreamSink) -> None:
-        old = getattr(self, "_tts_sink", None)
-        if old is not None and old is not sink:
-            unbind = getattr(old, "_unbind_session", None)
-            if callable(unbind):
-                unbind(self.session_id)
-        self._tts_sink = sink
-        bind = getattr(sink, "_bind_session", None)
-        if callable(bind):
-            bind(self.session_id)
+        with self._state_lock:
+            old = getattr(self, "_tts_sink", None)
+            if old is not None and old is not sink:
+                # P0-R8-01B: Cancel orphaned queued/in-flight/buffered outputs for this session on old sink BEFORE unbinding!
+                cancel_old = getattr(old, "cancel_session_output", None)
+                if callable(cancel_old):
+                    cancel_old(self.session_id, "sink_rebound")
+                elif isinstance(old, SentenceChunkedTextSink):
+                    old.clear_session_buffer(self.session_id)
+                unbind = getattr(old, "_unbind_session", None)
+                if callable(unbind):
+                    unbind(self.session_id)
+            self._tts_sink = sink
+            bind = getattr(sink, "_bind_session", None)
+            if callable(bind):
+                bind(self.session_id)
 
     def _abort_sink_session(self, reason: str, *, record_abort: bool = True) -> None:
-        """Cancel ONLY this session's buffers, queued software outputs, and in-flight outputs (P0-R7-01 / P1-R7-04)."""
+        """Cancel ONLY this session's buffers/queue/in-flight outputs FIRST, even if custom on_abort() raises (P1-R8-04)."""
         sink = self.tts_sink
         cancel_sess = getattr(sink, "cancel_session_output", None)
-        epoch_fn = getattr(sink, "session_output_epoch", None)
-        ep_before = int(epoch_fn(self.session_id)) if callable(epoch_fn) else None
+        if callable(cancel_sess):
+            cancel_sess(self.session_id, reason)
+        elif isinstance(sink, SentenceChunkedTextSink):
+            sink.clear_session_buffer(self.session_id)
         if record_abort:
             prev_sid = getattr(_SINK_EMIT_TLS, "session_id", None)
+            prev_already = getattr(_SINK_EMIT_TLS, "already_cancelled_session", None)
             _SINK_EMIT_TLS.session_id = self.session_id
+            _SINK_EMIT_TLS.already_cancelled_session = self.session_id
             try:
                 sink.on_abort(reason)
             finally:
                 _SINK_EMIT_TLS.session_id = prev_sid
-        # Ensure session-scoped queue & in-flight cancellation always runs even for custom TTSStreamSink subclasses.
-        if callable(cancel_sess):
-            ep_after = int(epoch_fn(self.session_id)) if callable(epoch_fn) else None
-            if (not record_abort) or (ep_before is not None and ep_after == ep_before):
-                cancel_sess(self.session_id, reason)
-        elif isinstance(sink, SentenceChunkedTextSink):
-            sink.clear_session_buffer(self.session_id)
+                _SINK_EMIT_TLS.already_cancelled_session = prev_already
 
     def reset(self) -> None:
-        self.kv_cache: dict[str, Any] | None = None
-        self.assistant_prev_id: int = DUPLEX_SILENCE_ID
-        self.assistant_prev_audio: list[int] | None = None
-        self.tick_index: int = 0
-        self.speaking: bool = False
-        self._user_turn_ids: list[int] = []
-        self._consec_user_silence: int = 0
-        self._pending_out_tokens: list[int] = []
-        self._decoded_prefix: str = ""
-        self._utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        self._last_bus_safety_version: int | None = None
-        # Cancel any queued/in-flight/buffered software audio belonging to THIS session (P0-R7-01).
-        self._abort_sink_session("session_reset", record_abort=False)
+        with self._state_lock:
+            self.kv_cache: dict[str, Any] | None = None
+            self.assistant_prev_id: int = DUPLEX_SILENCE_ID
+            self.assistant_prev_audio: list[int] | None = None
+            self.tick_index: int = 0
+            self.speaking: bool = False
+            self._user_turn_ids: list[int] = []
+            self._consec_user_silence: int = 0
+            self._pending_out_tokens: list[int] = []
+            self._decoded_prefix: str = ""
+            self._utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            self._last_bus_safety_version: int | None = None
+            self._abort_sink_session("session_reset", record_abort=False)
 
     def abort_stale_buffers(self, *, reason: str = "inter_tick_safety_version_change") -> None:
         """Purge any pre-danger buffered/queued/in-flight TTS/UTF-8/audio state for THIS session."""
-        self.speaking = False
-        self.assistant_prev_id = DUPLEX_SILENCE_ID
-        self.assistant_prev_audio = None
-        self._reset_decoder_buffer()
-        self._abort_sink_session(reason, record_abort=True)
+        with self._state_lock:
+            self.speaking = False
+            self.assistant_prev_id = DUPLEX_SILENCE_ID
+            self.assistant_prev_audio = None
+            self._reset_decoder_buffer()
+            self._abort_sink_session(reason, record_abort=True)
 
     def _flush_utf8_final(self) -> str:
         """Finalize any trailing incomplete UTF-8 bytes cleanly on natural LISTEN/EOS end-of-turn."""
@@ -1250,19 +1368,26 @@ class DuplexSession:
     def force_safety_yield(self, *, reason: str = "horizon_safety_hold") -> DuplexTickResult:
         """Execute an immediate <1 ms System-0a safety YIELD without waiting on System-1 forward."""
         t0 = time.perf_counter()
-        self.speaking = False
-        self.assistant_prev_id = DUPLEX_SILENCE_ID
-        self.assistant_prev_audio = None
-        self._reset_decoder_buffer()
-        self._abort_sink_session(reason, record_abort=True)
-        self.tick_index += 1
+        with self._state_lock:
+            self.speaking = False
+            self.assistant_prev_id = DUPLEX_SILENCE_ID
+            self.assistant_prev_audio = None
+            self._reset_decoder_buffer()
+            self._abort_sink_session(reason, record_abort=True)
+            cur_ep = (
+                int(self.tts_sink.session_output_epoch(self.session_id))
+                if callable(getattr(self.tts_sink, "session_output_epoch", None))
+                else 0
+            )
+            self.tick_index += 1
+            tick_id = self.tick_index - 1
         tick_ms = (time.perf_counter() - t0) * 1000.0
         probs = {
             name: (1.0 if idx == int(DuplexAction.YIELD) else 0.0)
             for idx, name in enumerate(ACTION_NAMES)
         }
         return DuplexTickResult(
-            tick_index=self.tick_index - 1,
+            tick_index=tick_id,
             action=DuplexAction.YIELD,
             action_name=ACTION_NAMES[int(DuplexAction.YIELD)],
             action_probs=probs,
@@ -1274,6 +1399,7 @@ class DuplexSession:
             tick_ms=round(tick_ms, 3),
             wrote_slots=0,
             max_beta=0.0,
+            session_output_epoch=cur_ep,
         )
 
     @torch.no_grad()
@@ -1295,6 +1421,7 @@ class DuplexSession:
         safety_commit_guard: Callable[..., tuple[bool, Any]] | None = None,
         safety_emit_guard: Callable[[], bool] | None = None,
         safety_version: int | None = None,
+        safety_domain: int = 0,
     ) -> DuplexTickResult:
         """Advance the full-duplex stream by one O(1) tick."""
         t0 = time.perf_counter()
@@ -1317,6 +1444,7 @@ class DuplexSession:
                 safety_commit_guard=safety_commit_guard,
                 safety_emit_guard=safety_emit_guard,
                 safety_version=safety_version,
+                safety_domain=int(safety_domain),
                 t0=t0,
             )
         finally:
@@ -1341,23 +1469,45 @@ class DuplexSession:
         safety_commit_guard: Callable[..., tuple[bool, Any]] | None,
         safety_emit_guard: Callable[[], bool] | None,
         safety_version: int | None,
+        safety_domain: int,
         t0: float,
     ) -> DuplexTickResult:
         device = self.model.tok_emb.weight.device
+
+        # P0-R8-01A: Capture producer_sink + producer_epoch AT ENTRY (before neural forward!)
+        # so an emergency YIELD / reset / sink rebind during forward_duplex() permanently
+        # invalidates this producer and prevents it from adopting the post-YIELD epoch!
+        with self._state_lock:
+            producer_sink = self.tts_sink
+            ep_fn_entry = getattr(producer_sink, "session_output_epoch", None)
+            producer_epoch = int(ep_fn_entry(self.session_id)) if callable(ep_fn_entry) else 0
+            entry_assistant_prev_id = int(self.assistant_prev_id)
+            entry_assistant_prev_audio = (
+                list(self.assistant_prev_audio) if self.assistant_prev_audio is not None else None
+            )
+            entry_kv_cache = self.kv_cache
+
+        def _is_producer_stale() -> bool:
+            if self.tts_sink is not producer_sink:
+                return True
+            ep_fn = getattr(producer_sink, "session_output_epoch", None)
+            if callable(ep_fn) and int(ep_fn(self.session_id)) != producer_epoch:
+                return True
+            return False
 
         if user_audio_codes is None and raw_audio_chunk is not None and self.audio_codec is not None:
             user_audio_codes = list(self.audio_codec.encode_chunk(raw_audio_chunk))
 
         u_t = torch.tensor([[int(user_token_id)]], device=device, dtype=torch.long)
-        a_t = torch.tensor([[int(self.assistant_prev_id)]], device=device, dtype=torch.long)
+        a_t = torch.tensor([[entry_assistant_prev_id]], device=device, dtype=torch.long)
         u_aud_t = (
             torch.tensor([[user_audio_codes]], device=device, dtype=torch.long)
             if user_audio_codes is not None
             else None
         )
         a_aud_t = (
-            torch.tensor([[self.assistant_prev_audio]], device=device, dtype=torch.long)
-            if self.assistant_prev_audio is not None
+            torch.tensor([[entry_assistant_prev_audio]], device=device, dtype=torch.long)
+            if entry_assistant_prev_audio is not None
             else None
         )
 
@@ -1382,17 +1532,43 @@ class DuplexSession:
             world_state_frames=wsv_t,
             doc_ids=doc_t,
             steps_override=steps_override,
-            kv_cache=self.kv_cache,
+            kv_cache=entry_kv_cache,
             use_cache=True,
             adaptive_halt=adaptive_halt,
             update_stats=False,
         )
-        self.kv_cache = out["kv_cache"]
-        self._bound_kv_cache()
 
         ctrl_logits = out["control_logits"][0, -1].float()
         ctrl_probs_t = F.softmax(ctrl_logits, dim=-1)
         ctrl_probs = {name: round(float(ctrl_probs_t[idx].item()), 4) for idx, name in enumerate(ACTION_NAMES)}
+
+        # P0-R8-01A: If a concurrent YIELD / reset / sink rebind advanced session_output_epoch while
+        # forward_duplex() ran, silently self-discard WITHOUT restoring speaking/kv_cache/audio state
+        # and WITHOUT cancelling the newer epoch!
+        with self._state_lock:
+            if _is_producer_stale():
+                self.tick_index += 1
+                tick_ms = (time.perf_counter() - t0) * 1000.0
+                return DuplexTickResult(
+                    tick_index=self.tick_index - 1,
+                    action=DuplexAction.YIELD,
+                    action_name=ACTION_NAMES[int(DuplexAction.YIELD)],
+                    action_probs=ctrl_probs,
+                    emitted_token_id=DUPLEX_SILENCE_ID,
+                    emitted_text="",
+                    tts_flushed=[],
+                    abort_tts=True,
+                    steps_executed=int(out["steps_executed"]),
+                    tick_ms=round(tick_ms, 3),
+                    wrote_slots=0,
+                    max_beta=0.0,
+                    emitted_audio_codes=None,
+                    safety_version=safety_version,
+                    session_output_epoch=producer_epoch,
+                    safety_domain=safety_domain,
+                )
+            self.kv_cache = out["kv_cache"]
+            self._bound_kv_cache()
 
         safety_tripped = bool(safety_gate is not None and safety_gate())
         if safety_tripped:
@@ -1418,11 +1594,15 @@ class DuplexSession:
             emitted_text = ""
             tts_flushed = []
             emitted_audio = None
-            self.speaking = False
-            self.assistant_prev_id = DUPLEX_SILENCE_ID
-            self.assistant_prev_audio = None
-            self._reset_decoder_buffer()
-            self._abort_sink_session(reason, record_abort=True)
+            with self._state_lock:
+                # Never overwrite or cancel a newer epoch if this producer was already superseded!
+                if _is_producer_stale():
+                    return
+                self.speaking = False
+                self.assistant_prev_id = DUPLEX_SILENCE_ID
+                self.assistant_prev_audio = None
+                self._reset_decoder_buffer()
+                self._abort_sink_session(reason, record_abort=True)
 
         # Pre-check safety_commit_guard arity ONCE via inspect.signature (NEVER catch TypeError
         # from inside commit_fn and retry external side effects! Fixes P1-R5-01).
@@ -1439,46 +1619,73 @@ class DuplexSession:
             except (TypeError, ValueError):
                 guard_accepts_payload = False
 
+        _STALE_SENTINEL = object()
+
         def _guarded_commit(fn: Callable[[], Any], *, payload: Any = None) -> tuple[bool, Any]:
-            eff_emit_guard = safety_emit_guard
-            if eff_emit_guard is None and safety_gate is not None:
-                eff_emit_guard = lambda: not bool(safety_gate())
+            base_emit_guard = safety_emit_guard
+            if base_emit_guard is None and safety_gate is not None:
+                base_emit_guard = lambda: not bool(safety_gate())
+
+            def _combined_emit_guard() -> bool:
+                if _is_producer_stale():
+                    return False
+                if base_emit_guard is not None and not bool(base_emit_guard()):
+                    return False
+                return True
+
             prev_guard = getattr(_SINK_EMIT_TLS, "guard", None)
             prev_ver = getattr(_SINK_EMIT_TLS, "safety_version", None)
             prev_sid = getattr(_SINK_EMIT_TLS, "session_id", None)
-            _SINK_EMIT_TLS.guard = eff_emit_guard
+            prev_ep = getattr(_SINK_EMIT_TLS, "session_output_epoch", None)
+            prev_dom = getattr(_SINK_EMIT_TLS, "safety_domain", None)
+            _SINK_EMIT_TLS.guard = _combined_emit_guard
             _SINK_EMIT_TLS.safety_version = safety_version
             _SINK_EMIT_TLS.session_id = self.session_id
+            _SINK_EMIT_TLS.session_output_epoch = producer_epoch
+            _SINK_EMIT_TLS.safety_domain = safety_domain
             try:
+                if _is_producer_stale():
+                    return False, None
                 if safety_commit_guard is not None:
                     if guard_accepts_payload:
-                        return safety_commit_guard(fn, payload)
-                    return safety_commit_guard(fn)
+                        ok_c, val_c = safety_commit_guard(fn, payload)
+                    else:
+                        ok_c, val_c = safety_commit_guard(fn)
+                    if (not ok_c) or val_c is _STALE_SENTINEL:
+                        return False, None
+                    return True, val_c
                 if safety_gate is not None and safety_gate():
                     return False, None
-                return True, fn()
+                val_c = fn()
+                if val_c is _STALE_SENTINEL:
+                    return False, None
+                return True, val_c
             finally:
                 _SINK_EMIT_TLS.guard = prev_guard
                 _SINK_EMIT_TLS.safety_version = prev_ver
                 _SINK_EMIT_TLS.session_id = prev_sid
+                _SINK_EMIT_TLS.session_output_epoch = prev_ep
+                _SINK_EMIT_TLS.safety_domain = prev_dom
 
         if action == DuplexAction.YIELD:
             _force_yield_abort("horizon_safety_hold" if safety_tripped else "user_barge_in")
         elif action == DuplexAction.LISTEN:
-            def _commit_listen() -> list[str]:
+            def _commit_listen() -> Any:
+                with self._state_lock:
+                    if _is_producer_stale():
+                        return _STALE_SENTINEL
+                    tail_utf8 = self._flush_utf8_final()
+                    was_speaking = self.speaking
+                    self.speaking = False
+                    self.assistant_prev_id = DUPLEX_SILENCE_ID
+                    self.assistant_prev_audio = None
                 flushed: list[str] = []
-                tail_utf8 = self._flush_utf8_final()
-                # P2-R4-01: Always finalize pending UTF-8 / TTS buffer on LISTEN even after BACKCHANNEL
-                # (where self.speaking is False) so stale text can never concatenate into the next SPEAK!
                 if tail_utf8:
-                    flushed.extend(self.tts_sink.on_token(tail_utf8))
-                if isinstance(self.tts_sink, SentenceChunkedTextSink) and (
-                    self.speaking or bool(self.tts_sink.pending_text(session_id=self.session_id))
+                    flushed.extend(producer_sink.on_token(tail_utf8))
+                if isinstance(producer_sink, SentenceChunkedTextSink) and (
+                    was_speaking or bool(producer_sink.pending_text(session_id=self.session_id))
                 ):
-                    flushed.extend(self.tts_sink.flush_remaining())
-                self.speaking = False
-                self.assistant_prev_id = DUPLEX_SILENCE_ID
-                self.assistant_prev_audio = None
+                    flushed.extend(producer_sink.flush_remaining())
                 return flushed
 
             ok, res_flushed = _guarded_commit(_commit_listen, payload=("LISTEN",))
@@ -1504,16 +1711,21 @@ class DuplexSession:
                 cand_audio = [int(torch.argmax(al[0, -1]).item()) for al in out["audio_logits"]]
 
             if next_id == EOS_ID:
-                def _commit_eos() -> tuple[list[str], list[int] | None]:
+                def _commit_eos() -> Any:
+                    with self._state_lock:
+                        if _is_producer_stale():
+                            return _STALE_SENTINEL
+                        tail_utf8 = self._flush_utf8_final()
+                        self.speaking = False
+                        self.assistant_prev_id = DUPLEX_SILENCE_ID
+                        self.assistant_prev_audio = cand_audio
                     flushed: list[str] = []
-                    tail_utf8 = self._flush_utf8_final()
                     if tail_utf8:
-                        flushed.extend(self.tts_sink.on_token(tail_utf8))
-                    if isinstance(self.tts_sink, SentenceChunkedTextSink):
-                        flushed.extend(self.tts_sink.flush_remaining())
-                    self.speaking = False
-                    self.assistant_prev_id = DUPLEX_SILENCE_ID
-                    self.assistant_prev_audio = cand_audio
+                        flushed.extend(producer_sink.on_token(tail_utf8))
+                    if isinstance(producer_sink, SentenceChunkedTextSink):
+                        flushed.extend(producer_sink.flush_remaining())
+                    if _is_producer_stale():
+                        return _STALE_SENTINEL
                     return flushed, cand_audio
 
                 ok, res_pair = _guarded_commit(
@@ -1528,22 +1740,27 @@ class DuplexSession:
                 else:
                     _force_yield_abort("horizon_safety_hold")
             else:
-                cand_text = self._decode_incremental_delta(next_id)
+                def _commit_speak() -> Any:
+                    with self._state_lock:
+                        if _is_producer_stale():
+                            return _STALE_SENTINEL
+                        cand_text_loc = self._decode_incremental_delta(next_id)
+                        self.speaking = action == DuplexAction.SPEAK
+                        self.assistant_prev_id = next_id
+                        if cand_audio is not None:
+                            self.assistant_prev_audio = cand_audio
+                    flushed_loc = list(producer_sink.on_token(cand_text_loc)) if cand_text_loc else []
+                    if _is_producer_stale():
+                        return _STALE_SENTINEL
+                    return cand_text_loc, flushed_loc
 
-                def _commit_speak() -> list[str]:
-                    self.speaking = action == DuplexAction.SPEAK
-                    self.assistant_prev_id = next_id
-                    if cand_audio is not None:
-                        self.assistant_prev_audio = cand_audio
-                    return list(self.tts_sink.on_token(cand_text)) if cand_text else []
-
-                ok, res_flushed = _guarded_commit(
+                ok, res_speak = _guarded_commit(
                     _commit_speak,
-                    payload=(action.name, next_id, cand_text, tuple(cand_audio) if cand_audio is not None else ()),
+                    payload=(action.name, next_id, tuple(cand_audio) if cand_audio is not None else ()),
                 )
                 if ok:
+                    emitted_text, res_flushed = res_speak
                     emitted_id = next_id
-                    emitted_text = cand_text
                     tts_flushed.extend(res_flushed)
                     emitted_audio = cand_audio
                 else:
@@ -1586,6 +1803,8 @@ class DuplexSession:
             max_beta=max_beta,
             emitted_audio_codes=emitted_audio,
             safety_version=safety_version,
+            session_output_epoch=producer_epoch,
+            safety_domain=safety_domain,
         )
 
     def step_text_chunk(

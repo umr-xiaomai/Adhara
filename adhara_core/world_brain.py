@@ -925,6 +925,18 @@ class WorldBrainTickResult:
     cross_entity_overwrites: int = 0
 
 
+_BUS_ID_LOCK = threading.Lock()
+_NEXT_BUS_ID = 1
+
+
+def _alloc_bus_id() -> int:
+    global _NEXT_BUS_ID
+    with _BUS_ID_LOCK:
+        bid = _NEXT_BUS_ID
+        _NEXT_BUS_ID += 1
+        return bid
+
+
 class WorldStateBus:
     """Thread-safe decoupled state bus isolating async System-0 vision from System-1 full-duplex chat.
 
@@ -935,6 +947,7 @@ class WorldStateBus:
     """
 
     def __init__(self, state_dim: int = 32, *, safety_margin_mm: float = 1.0) -> None:
+        self.bus_id: int = _alloc_bus_id()
         self.state_dim = int(state_dim)
         self.safety_margin_mm = float(safety_margin_mm)
         self._lock = threading.Lock()
@@ -956,22 +969,34 @@ class WorldStateBus:
         self._next_stage_ticket: int = 1
         self._staged_outputs_maxlen: int = 256
         self._staged_outputs: deque[tuple[int, int, Any]] = deque()
-        self._abort_listeners: list[Callable[[int, str], None]] = []
+        # Per-subscriber ownership table (sub_id -> listener) so one brain rebinding its sink
+        # NEVER revokes another brain's active danger subscription on a shared sink (P0-R8-01B).
+        self._abort_listener_subs: dict[int, Callable[[int, str], None]] = {}
+        self._next_abort_sub_id: int = 1
 
-    def register_abort_listener(self, listener: Callable[[int, str], None]) -> None:
-        """Register an O(1) non-blocking cancellation hook notified whenever safety_version advances on danger."""
+    def register_abort_listener(self, listener: Callable[[int, str], None]) -> int:
+        """Register a non-blocking cancellation hook and return its independent subscription ID."""
         with self._lock:
-            if listener not in self._abort_listeners:
-                self._abort_listeners.append(listener)
+            sub_id = self._next_abort_sub_id
+            self._next_abort_sub_id += 1
+            self._abort_listener_subs[sub_id] = listener
+            return sub_id
 
-    def unregister_abort_listener(self, listener: Callable[[int, str], None]) -> bool:
-        """Unregister a previously attached cancellation hook to bound listener list growth."""
+    def unregister_abort_subscription(self, sub_id: int) -> bool:
+        """Unregister exactly one subscription handle without affecting sibling subscribers."""
         with self._lock:
-            try:
-                self._abort_listeners.remove(listener)
-                return True
-            except ValueError:
-                return False
+            return self._abort_listener_subs.pop(int(sub_id), None) is not None
+
+    def unregister_abort_listener(self, listener: Callable[[int, str], None] | int) -> bool:
+        """Unregister by subscription ID or remove one matching callback subscription (ref-counted)."""
+        if isinstance(listener, int):
+            return self.unregister_abort_subscription(listener)
+        with self._lock:
+            for sub_id, cb in list(self._abort_listener_subs.items()):
+                if cb == listener or getattr(cb, "_cancel_target", None) == listener:
+                    del self._abort_listener_subs[sub_id]
+                    return True
+            return False
 
     def _classify_danger_scalars(
         self, margin: float, abstention_triggered: bool, abstention_reason: str | None
@@ -1026,7 +1051,12 @@ class WorldStateBus:
                     self._last_frame_ts_ms = pkt_ts
                 self._abstention = True
                 self._abstention_reason = latch_reason_now
-                listeners_to_notify = list(self._abort_listeners)
+                # Deduplicate notification targets per danger event while preserving independent subscriptions.
+                deduped: list[Callable[[int, str], None]] = []
+                for cb in self._abort_listener_subs.values():
+                    if cb not in deduped:
+                        deduped.append(cb)
+                listeners_to_notify = deduped
             else:
                 if (
                     observation_safety_version is not None
@@ -1808,19 +1838,24 @@ class Adhara31WorldBrain:
             )
         user_tok_id = self._next_user_token_id(user_text)
 
-        # Register non-blocking generation cancellation on sink so danger latches immediately
-        # purge stale session buffers, queued software playback items, and in-flight outputs,
-        # automatically unsubscribing any prior (bus, sink) binding so listener lists never leak!
-        sink_cancel = getattr(self.duplex_session.tts_sink, "cancel_generation", None)
-        prev_binding = getattr(self, "_attached_bus_listener", None)
+        # Register an independent domain-scoped subscription for this brain's current (bus, sink)
+        # so one brain rebinding its sink releases ONLY its own subscription handle (P0-R8-01B).
+        cur_sink = self.duplex_session.tts_sink
+        make_hook = getattr(cur_sink, "make_domain_cancel_hook", None)
+        sink_cancel = (
+            make_hook(bus.bus_id)
+            if callable(make_hook)
+            else getattr(cur_sink, "cancel_generation", None)
+        )
+        prev_binding = getattr(self, "_attached_bus_sub", None)
         if prev_binding is not None:
-            prev_bus, prev_cb = prev_binding
-            if prev_bus is not bus or prev_cb != sink_cancel:
-                prev_bus.unregister_abort_listener(prev_cb)
-                self._attached_bus_listener = None
-        if callable(sink_cancel):
-            bus.register_abort_listener(sink_cancel)
-            self._attached_bus_listener = (bus, sink_cancel)
+            prev_bus, prev_sub_id, prev_sink = prev_binding
+            if prev_bus is not bus or prev_sink is not cur_sink:
+                prev_bus.unregister_abort_subscription(prev_sub_id)
+                self._attached_bus_sub = None
+        if getattr(self, "_attached_bus_sub", None) is None and callable(sink_cancel):
+            new_sub_id = bus.register_abort_listener(sink_cancel)
+            self._attached_bus_sub = (bus, new_sub_id, cur_sink)
 
         # Atomic versioned safety gate + non-blocking commit guard + pre-flush emit guard (P0-R6-01).
         def _bus_tripped() -> bool:
@@ -1842,6 +1877,7 @@ class Adhara31WorldBrain:
             safety_commit_guard=_commit_guard,
             safety_emit_guard=_bus_emit_valid,
             safety_version=pre_safety_ver,
+            safety_domain=bus.bus_id,
         )
         tripped_mid_tick = bool(safe_hold or bus.is_safe_hold or bus.safety_version != pre_safety_ver)
         if tripped_mid_tick and duplex_res.action != DuplexAction.YIELD:
