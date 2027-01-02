@@ -927,6 +927,7 @@ class WorldStateBus:
         self._safety_version: int = 0
         self._last_frame_ts_ms: int = -1
         self._last_danger_ts_ms: int = -1
+        self._danger_clear_ts_watermark: int = -1
         self._last_danger_seq: int = 0
         self._last_safe_seq: int = 0
         self._abstention: bool = False
@@ -934,6 +935,7 @@ class WorldStateBus:
         self._safety_latched: bool = False
         self._safety_latch_reason: str | None = None
         self._dropped_stale_count: int = 0
+        self._staged_outputs: deque[tuple[int, Any]] = deque(maxlen=256)
 
     def _is_packet_dangerous(self, packet: WorldStatePacket) -> tuple[bool, str | None]:
         margin = float(packet.horizon_margin_mm)
@@ -962,9 +964,17 @@ class WorldStateBus:
                 self._safety_latched = True
                 self._safety_latch_reason = danger_reason or "horizon_safety_hold"
                 self._last_danger_ts_ms = max(self._last_danger_ts_ms, pkt_ts)
+                # Freeze high-water timestamp across BOTH latest danger and any previously seen safe frame
+                # so replaying an older/equal safe frame (e.g. safe(101) after danger(99)) can NEVER clear!
+                self._danger_clear_ts_watermark = max(
+                    self._danger_clear_ts_watermark,
+                    self._last_danger_ts_ms,
+                    self._last_frame_ts_ms,
+                )
                 self._safety_version += 1
                 self._seq += 1
                 self._last_danger_seq = self._seq
+                self._staged_outputs.clear()
                 seq_assigned = self._seq
                 updated_pkt = self._packet is None or pkt_ts >= self._last_frame_ts_ms
                 if updated_pkt:
@@ -981,15 +991,22 @@ class WorldStateBus:
                         self._roi_features = feats_cpu
             return seq_assigned
 
+        # Record starting safety version BEFORE any slow ROI copy so an in-flight safe publish
+        # that started prior to a danger event is rejected if danger arrives mid-copy (P0-R3-01).
+        with self._lock:
+            pub_start_ver = self._safety_version
         feats_cpu = (
             {str(k): v.detach().cpu().float().clone() for k, v in roi_features.items()}
             if roi_features
             else {}
         )
         with self._lock:
-            # Reject stale safe frames (older than latest frame OR not strictly newer than latest danger).
-            if (self._packet is not None and pkt_ts < self._last_frame_ts_ms) or (
-                self._last_danger_ts_ms >= 0 and pkt_ts <= self._last_danger_ts_ms
+            # Reject if safety version changed mid-copy, OR timestamp is <= latest frame (idempotent
+            # drop prevents replaying safe(101) from clearing danger(99)!), OR <= danger watermark.
+            if (
+                self._safety_version != pub_start_ver
+                or (self._packet is not None and pkt_ts <= self._last_frame_ts_ms)
+                or (self._danger_clear_ts_watermark >= 0 and pkt_ts <= self._danger_clear_ts_watermark)
             ):
                 self._dropped_stale_count += 1
                 return self._seq
@@ -1004,17 +1021,15 @@ class WorldStateBus:
             return self._seq
 
     def acknowledge_safe_clear(self, *, expected_version: int | None = None) -> bool:
-        """Explicitly clear the sticky safety latch once a fresh safe frame arrives AFTER the danger event."""
+        """Explicitly clear the sticky safety latch once a fresh safe frame strictly newer than danger & prior watermark arrives."""
         with self._lock:
             if expected_version is not None and int(expected_version) != self._safety_version:
                 return False
             if self._packet is not None and self._packet.abstention_triggered:
                 return False
-            # Require BOTH a strictly newer frame timestamp AND a fresh safe publish strictly
-            # after the danger publish sequence (blocks late-danger ts=99 cleared by prior safe ts=101).
             if self._last_danger_seq > 0 and self._last_safe_seq <= self._last_danger_seq:
                 return False
-            if self._last_danger_ts_ms >= 0 and self._last_frame_ts_ms <= self._last_danger_ts_ms:
+            if self._danger_clear_ts_watermark >= 0 and self._last_frame_ts_ms <= self._danger_clear_ts_watermark:
                 return False
             self._safety_latched = False
             self._safety_latch_reason = None
@@ -1023,14 +1038,54 @@ class WorldStateBus:
             self._safety_version += 1
             return True
 
+    def stage_output(self, expected_safety_version: int, payload: Any) -> bool:
+        """Non-blocking, O(1) lock-guarded version check + bounded staging (ZERO external callbacks under lock!)."""
+        with self._lock:
+            if self._safety_latched or self._abstention or self._safety_version != int(expected_safety_version):
+                return False
+            self._staged_outputs.append((int(expected_safety_version), payload))
+            return True
+
+    def drain_staged_outputs(self, expected_safety_version: int) -> tuple[bool, list[Any]]:
+        """Atomically pop staged outputs for ``expected_safety_version`` if safety version is still clean."""
+        with self._lock:
+            if self._safety_latched or self._abstention or self._safety_version != int(expected_safety_version):
+                self._staged_outputs.clear()
+                return False, []
+            out: list[Any] = []
+            while self._staged_outputs and self._staged_outputs[0][0] == int(expected_safety_version):
+                out.append(self._staged_outputs.popleft()[1])
+            return True, out
+
     def try_commit_output(
         self, expected_safety_version: int, commit_fn: Callable[[], Any]
     ) -> tuple[bool, Any]:
-        """Atomically verify safety latch + version and run a fast non-blocking output commit under lock."""
+        """Verify safety latch + version WITHOUT running external callbacks under bus._lock (eliminates deadlock/blocking)."""
+        if not self.stage_output(expected_safety_version, "commit_ticket"):
+            return False, None
+        # Execute user/TTS commit OUTSIDE bus._lock so slow sinks or BusAwareSink callbacks
+        # can NEVER deadlock or delay System-0a publish(danger)!
+        res = commit_fn()
+        ok, _ = self.drain_staged_outputs(expected_safety_version)
+        if not ok:
+            return False, None
+        return True, res
+
+    def snapshot_state_only(
+        self,
+    ) -> tuple[WorldStatePacket | None, torch.Tensor, int, int, bool]:
+        """Fast lock-minimal snapshot for System-1 chat without cloning unused ROI feature dicts."""
         with self._lock:
-            if self._safety_latched or self._abstention or self._safety_version != int(expected_safety_version):
-                return False, None
-            return True, commit_fn()
+            pkt_out = copy.deepcopy(self._packet) if self._packet is not None else None
+            vec_out = self._state_vec.clone()
+            hold = bool(self._safety_latched or self._abstention)
+            if self._safety_latched:
+                if pkt_out is not None and not pkt_out.abstention_triggered:
+                    pkt_out.abstention_triggered = True
+                    pkt_out.abstention_reason = self._safety_latch_reason or "sticky_safety_latch"
+                if vec_out.numel() > 1:
+                    vec_out[1] = 1.0
+            return pkt_out, vec_out, self._seq, self._safety_version, hold
 
     def snapshot_with_version(
         self,
@@ -1407,25 +1462,23 @@ class Adhara31WorldBrain:
             or float(packet.horizon_margin_mm) <= float(self.horizon_guard.safety_margin_mm)
         )
 
-        # Run read-only OOD visual prototype lookup even during safe_hold so previously
-        # registered objects remain recognizable while safety YIELD still short-circuits (P1-12).
-        if roi_features is not None:
-            for ent in packet.entities:
-                feat = roi_features.get(ent.track_id)
-                if ent.unknown_ood and feat is not None:
-                    m = self.identify_object(feat, min_cosine=ood_min_cosine, min_margin=ood_min_margin)
-                    ood_matches[ent.track_id] = m
-                    if m["matched"]:
-                        ent.unknown_ood = False
-                        ent.note = m["decoded_text"]
-
-        # Red Line #3: System-0a 20 Hz safety reflex NEVER blocks on System-1 neural forward.
+        # Red Line #3: Execute immediate safety YIELD BEFORE any OOD lookup or memory lock wait
+        # so emergency braking is NEVER delayed by GPU sync or _mem_lock contention (P0-R3-03).
         if safe_hold and safety_reflex_shortcircuit:
             self._enqueue_user_text(user_text)
             sys0_done = time.perf_counter()
             duplex_res = self.duplex_session.force_safety_yield(
                 reason=packet.abstention_reason or "horizon_1mm_abstention",
             )
+            # Optional read-only OOD visual prototype lookup AFTER safety YIELD completes,
+            # without mutating the caller's packet in-place (P2-R3-02).
+            if roi_features is not None:
+                for ent in packet.entities:
+                    feat = roi_features.get(ent.track_id)
+                    if ent.unknown_ood and feat is not None:
+                        ood_matches[ent.track_id] = self.identify_object(
+                            feat, min_cosine=ood_min_cosine, min_margin=ood_min_margin
+                        )
             self.step_counter += 1
             total_ms = (time.perf_counter() - t0) * 1000.0
             return WorldBrainTickResult(
@@ -1440,13 +1493,20 @@ class Adhara31WorldBrain:
                 cross_entity_overwrites=0,
             )
 
-        # Track A/B: deterministic physical entity state persistence
+        # Normal (non-hold) read-only OOD lookup + Track A/B deterministic entity state persistence
         for ent in packet.entities:
             feat = roi_features.get(ent.track_id) if roi_features is not None else None
+            if ent.unknown_ood and feat is not None:
+                m = self.identify_object(feat, min_cosine=ood_min_cosine, min_margin=ood_min_margin)
+                ood_matches[ent.track_id] = m
+                if m["matched"]:
+                    ent.unknown_ood = False
+                    ent.note = m["decoded_text"]
+
             # Never wipe a previously stored host/pose OR allocate a new empty occluded record
-            # (which could evict valid tracked entities) when an occluded entity has no host info.
+            # (which could evict valid tracked entities) when an entity is occluded without host info.
             if commit_visible_entities and (ent.present_after or ent.host_id or ent.occluded):
-                if ent.occluded and not ent.present_after and not ent.host_id:
+                if ent.occluded and not ent.host_id:
                     continue
                 h_seq, span_ids = self._encode_text_hidden(ent.to_summary_text())
                 res = self.srg.episodic_memory.commit_entity_state(
@@ -1503,13 +1563,22 @@ class Adhara31WorldBrain:
         steps_override: int | None = None,
     ) -> WorldBrainTickResult:
         """Advance System-1 full-duplex chat cleanly from a decoupled ``WorldStateBus`` without blocking on Vision."""
-        pkt, state_vec, _, _, pre_safety_ver, bus_hold = bus.snapshot_with_version()
+        pkt, state_vec, _, pre_safety_ver, bus_hold = bus.snapshot_state_only()
         if pkt is None:
             pkt = WorldStatePacket(
                 frame_ts_ms=int(time.time() * 1000),
                 visual_frontend=self.visual_frontend.name,
             )
         t0 = time.perf_counter()
+        # Cross-tick safety lifecycle check (P0-R3-02): if safety_version changed between Tick k-1
+        # and Tick k (even via danger -> fresh_safe -> acknowledge_safe_clear), purge any stale
+        # pre-danger TTS phrase buffer / incomplete UTF-8 / audio state and fire on_abort() BEFORE
+        # Tick k runs!
+        last_ver = self.duplex_session._last_bus_safety_version
+        if last_ver is not None and last_ver != pre_safety_ver:
+            self.duplex_session.abort_stale_buffers(reason="inter_tick_safety_version_change")
+        self.duplex_session._last_bus_safety_version = pre_safety_ver
+
         safe_hold = bool(
             bus_hold
             or pkt.abstention_triggered
@@ -1535,9 +1604,8 @@ class Adhara31WorldBrain:
             )
         user_tok_id = self._next_user_token_id(user_text)
 
-        # Atomic versioned safety gate + commit guard: ANY safety latch OR safety_version bump
-        # between snapshot_with_version() and the exact instant of TTS/audio enqueue rejects
-        # the stale forward output and forces YIELD + abort_tts (closing P0-B1 & P0-B2).
+        # Atomic versioned safety gate + non-blocking commit guard (external TTS sinks NEVER run
+        # inside bus._lock, eliminating self-deadlock and System-0a danger blocking; P0-R3-02/03).
         def _bus_tripped() -> bool:
             return bool(bus.is_safe_hold or bus.safety_version != pre_safety_ver)
 
@@ -1554,6 +1622,17 @@ class Adhara31WorldBrain:
             safety_commit_guard=_commit_guard,
         )
         tripped_mid_tick = bool(safe_hold or bus.is_safe_hold or bus.safety_version != pre_safety_ver)
+        if tripped_mid_tick and duplex_res.action != DuplexAction.YIELD:
+            # Post-step catch if danger arrived right after commit returned: immediately emit abort
+            # and clear returned outputs so safe_hold=True never pairs with abort_tts=False.
+            self.duplex_session.abort_stale_buffers(reason="post_commit_safety_hold")
+            duplex_res.action = DuplexAction.YIELD
+            duplex_res.action_name = "YIELD"
+            duplex_res.abort_tts = True
+            duplex_res.emitted_token_id = 0
+            duplex_res.emitted_text = ""
+            duplex_res.tts_flushed = []
+            duplex_res.emitted_audio_codes = None
         self.step_counter += 1
         return WorldBrainTickResult(
             packet=pkt,

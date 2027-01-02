@@ -1180,6 +1180,7 @@ class PagedUnitPool(nn.Module):
         slot_overrides: dict[int, dict[str, torch.Tensor]] | None = None,
         fixed_top_idx: torch.Tensor | None = None,
         fixed_gates: torch.Tensor | None = None,
+        fixed_valid_mask: torch.Tensor | None = None,
         fixed_members: torch.Tensor | None = None,
         member_trace: list | None = None,
         key_cache: list[torch.Tensor] | None = None,
@@ -1271,7 +1272,11 @@ class PagedUnitPool(nn.Module):
 
         if fixed_top_idx is not None:
             top_idx = fixed_top_idx
-            valid_sel = torch.ones_like(top_idx, dtype=torch.bool)
+            valid_sel = (
+                fixed_valid_mask.to(device=device, dtype=torch.bool)
+                if fixed_valid_mask is not None
+                else torch.ones_like(top_idx, dtype=torch.bool)
+            )
             n_active = n_writable_act + n_locked_act if update_stats else total_slots
         else:
             with torch.no_grad():
@@ -1507,7 +1512,9 @@ class PagedUnitPool(nn.Module):
                     dr_flat.index_add_(0, valid_tok, y_r[valid].to(dtype))
 
         if update_stats:
-            self._update_balance_and_variance_axes(routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active)
+            self._update_balance_and_variance_axes(
+                routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active, valid_mask=valid_sel.detach()
+            )
 
         return (
             dx_flat.view(bsz, seq_len, self.d_model),
@@ -1523,16 +1530,22 @@ class PagedUnitPool(nn.Module):
         routing_state: torch.Tensor,
         top_idx: torch.Tensor,
         all_keys: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
     ) -> dict[str, Any]:
-        """Collect raw additive hit counts, perpendicular variance sums, and Oja increments."""
+        """Collect raw additive hit counts, perpendicular variance sums, and Oja increments (excluding padded -inf slots)."""
         bsz, seq_len, k_eff = top_idx.shape
         n_tok = max(1, bsz * seq_len)
         total_slots = all_keys.shape[0]
         device = routing_state.device
 
         flat_idx = top_idx.reshape(-1)
+        flat_w = (
+            valid_mask.reshape(-1).to(device=device, dtype=torch.float32)
+            if valid_mask is not None
+            else torch.ones_like(flat_idx, dtype=torch.float32)
+        )
         counts = torch.zeros(total_slots, device=device, dtype=torch.float32)
-        counts.scatter_add_(0, flat_idx, torch.ones_like(flat_idx, dtype=torch.float32))
+        counts.scatter_add_(0, flat_idx, flat_w)
 
         r_rep = (
             routing_state.float()
@@ -1542,7 +1555,7 @@ class PagedUnitPool(nn.Module):
         )
         k_hit = all_keys.index_select(0, flat_idx)
         r_perp = r_rep - (r_rep * k_hit).sum(dim=-1, keepdim=True) * k_hit
-        perp_sq = r_perp.pow(2).sum(dim=-1)
+        perp_sq = r_perp.pow(2).sum(dim=-1) * flat_w
 
         var_sum = torch.zeros(total_slots, device=device, dtype=torch.float32)
         var_sum.index_add_(0, flat_idx, perp_sq)
@@ -1551,7 +1564,7 @@ class PagedUnitPool(nn.Module):
         d_hit = all_axes.index_select(0, flat_idx)
         proj = (r_perp * d_hit).sum(dim=-1, keepdim=True)
         oja_step = torch.zeros((total_slots, self.d_routing), device=device, dtype=torch.float32)
-        oja_step.index_add_(0, flat_idx, proj * r_perp)
+        oja_step.index_add_(0, flat_idx, (proj * r_perp) * flat_w.unsqueeze(-1))
         return {
             "counts": counts,
             "n_tok": float(n_tok),
@@ -1654,10 +1667,11 @@ class PagedUnitPool(nn.Module):
         top_idx: torch.Tensor,
         all_keys: torch.Tensor,
         n_active: int,
+        valid_mask: torch.Tensor | None = None,
     ) -> None:
         """Vectorized lock-gated load-balance bias and 1-step Oja orthogonal variance axis update."""
         del n_active
-        raw = self._collect_step_raw_stats(routing_state, top_idx, all_keys)
+        raw = self._collect_step_raw_stats(routing_state, top_idx, all_keys, valid_mask=valid_mask)
         self.apply_raw_stats(
             raw["counts"],
             raw["n_tok"],

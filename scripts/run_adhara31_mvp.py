@@ -517,44 +517,52 @@ def run_mvp2_jepa_wsv_heads(
     out_dir: Path,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    train_batches: list[dict[str, torch.Tensor]] = []
-    eval_batches: list[dict[str, torch.Tensor]] = []
-    train_pair_ids: list[str] = []
-    eval_pair_ids: list[str] = []
-    train_content_keys: set[tuple[str, str]] = set()
-    eval_content_keys: set[tuple[str, str]] = set()
-    for p in pairs:
-        b = _extract_wsv_batch(p, brain.visual_frontend, brain.wsv_heads.label_maps)
-        ckey = (str(p.get("before_path", "")), str(p.get("after_path", "")))
-        if p["split"] == "train":
-            train_batches.append(b)
-            train_pair_ids.append(str(p["pair_id"]))
-            if ckey != ("", ""):
-                train_content_keys.add(ckey)
-        else:
-            eval_batches.append(b)
-            eval_pair_ids.append(str(p["pair_id"]))
-            if ckey != ("", ""):
-                eval_content_keys.add(ckey)
-    if not eval_batches:
-        if len(train_batches) < 2:
+    train_pairs: list[dict[str, Any]] = [p for p in pairs if p["split"] == "train"]
+    eval_pairs: list[dict[str, Any]] = [p for p in pairs if p["split"] != "train"]
+    if not eval_pairs:
+        if len(train_pairs) < 2:
             raise ValueError("WSV training/evaluation requires at least 2 disjoint scene pairs")
-        cut = max(1, len(train_batches) // 4)
-        eval_batches = train_batches[-cut:]
-        eval_pair_ids = train_pair_ids[-cut:]
-        train_batches = train_batches[:-cut]
-        train_pair_ids = train_pair_ids[:-cut]
-        train_content_keys.clear()
-        eval_content_keys.clear()
-    if not train_batches or not eval_batches:
-        raise ValueError(f"WSV split must be non-empty on both sides (train={len(train_batches)}, eval={len(eval_batches)})")
+        cut = max(1, len(train_pairs) // 4)
+        eval_pairs = train_pairs[-cut:]
+        train_pairs = train_pairs[:-cut]
+    if not train_pairs or not eval_pairs:
+        raise ValueError(f"WSV split must be non-empty on both sides (train={len(train_pairs)}, eval={len(eval_pairs)})")
+
+    train_pair_ids = [str(p["pair_id"]) for p in train_pairs]
+    eval_pair_ids = [str(p["pair_id"]) for p in eval_pairs]
+
+    def _collect_image_sigs(plist: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
+        paths: set[str] = set()
+        digests: set[str] = set()
+        for item in plist:
+            for key in ("before", "after"):
+                val = item.get(key)
+                if isinstance(val, (str, Path)):
+                    p_obj = Path(val)
+                    try:
+                        resolved = str(p_obj.resolve())
+                    except OSError:
+                        resolved = str(p_obj)
+                    paths.add(resolved)
+                    if p_obj.is_file():
+                        digests.add(hashlib.sha256(p_obj.read_bytes()).hexdigest())
+        return paths, digests
+
+    # Always run full pair_id + single-image path + image-content SHA-256 leakage check AFTER final split
+    # and BEFORE expensive visual feature extraction (P0-R3-04).
+    tr_paths, tr_hashes = _collect_image_sigs(train_pairs)
+    ev_paths, ev_hashes = _collect_image_sigs(eval_pairs)
     overlap_ids = set(train_pair_ids) & set(eval_pair_ids)
-    overlap_content = train_content_keys & eval_content_keys
-    if overlap_ids or overlap_content:
+    overlap_paths = tr_paths & ev_paths
+    overlap_hashes = tr_hashes & ev_hashes
+    if overlap_ids or overlap_paths or overlap_hashes:
         raise ValueError(
             f"WSV train/eval split leakage detected: overlap_pair_ids={sorted(overlap_ids)[:4]}, "
-            f"overlap_image_pairs={len(overlap_content)}"
+            f"overlap_image_paths={len(overlap_paths)}, overlap_image_sha256={len(overlap_hashes)}"
         )
+
+    train_batches = [_extract_wsv_batch(p, brain.visual_frontend, brain.wsv_heads.label_maps) for p in train_pairs]
+    eval_batches = [_extract_wsv_batch(p, brain.visual_frontend, brain.wsv_heads.label_maps) for p in eval_pairs]
 
     extract_sec = round(time.perf_counter() - t0, 2)
 
@@ -602,11 +610,24 @@ def run_mvp2_jepa_wsv_heads(
                 out_b["pair_dist"] = torch.zeros_like(b["pair_dist"])
                 out_b["pair_bbox_geom"] = torch.zeros_like(b["pair_bbox_geom"])
             if shuffle_vision:
-                # Keep real geometry + masks intact, permute visual features across entities in scene.
+                # Keep real geometry + masks intact; apply a presence-stratified fixed-point-free
+                # derangement across entities so visual features NEVER stay in place or violate masks (P1-R3-09).
                 n_e = int(b["slot_before"].shape[0])
                 if n_e > 1:
+                    pb = (b["slot_before"].abs().sum(dim=-1) > 0).tolist()
+                    pa = (b["slot_after"].abs().sum(dim=-1) > 0).tolist()
+                    strata: dict[tuple[bool, bool], list[int]] = {}
+                    for ei in range(n_e):
+                        strata.setdefault((bool(pb[ei]), bool(pa[ei])), []).append(ei)
                     perm = list(range(n_e))
-                    shuf_rng.shuffle(perm)
+                    for idxs in strata.values():
+                        if len(idxs) >= 2:
+                            order = list(idxs)
+                            shuf_rng.shuffle(order)
+                            # Cyclic shift guarantees zero fixed points within every stratum of size >= 2.
+                            shift = shuf_rng.randint(1, len(order) - 1)
+                            for pos_k, src_i in enumerate(order):
+                                perm[src_i] = order[(pos_k + shift) % len(order)]
                     idx_t = torch.tensor(perm, device=b["slot_before"].device, dtype=torch.long)
                     out_b["slot_before"] = b["slot_before"].index_select(0, idx_t)
                     out_b["slot_after"] = b["slot_after"].index_select(0, idx_t)
@@ -681,13 +702,15 @@ def run_mvp2_jepa_wsv_heads(
             hm[head] = {"accuracy": acc, "macro_f1": mf1, "support": len(y_true_v[head])}
             if y_true_v[head]:
                 f1s.append(mf1)
+        attrs_support = sum(int(b["y_attrs"].shape[0]) for b in ev_eff)
         af1 = [
             round((2.0 * attr_tp_v[i]) / max(1, 2 * attr_tp_v[i] + attr_fp_v[i] + attr_fn_v[i]), 4)
             for i in range(2)
         ]
         am = round(sum(af1) / 2.0, 4)
-        hm["attrs"] = {"contact_f1": af1[0], "support_f1": af1[1], "macro_f1": am}
-        f1s.append(am)
+        hm["attrs"] = {"contact_f1": af1[0], "support_f1": af1[1], "macro_f1": am, "support": attrs_support}
+        if attrs_support > 0:
+            f1s.append(am)
         return hist_v, hm, round(sum(f1s) / max(1, len(f1s)), 4)
 
     loss_hist, head_metrics, full_mean_f1 = _train_and_eval_variant(
@@ -882,26 +905,37 @@ def run_mvp3_t6_hard_occlusion_replay(
                 1 for eid, host in ground_truth.items()
                 if any((eid in txt and f"host={host}" in txt) for txt in neural_decoded_spans)
             )
+            neural_pure_r1_hits = 0
             neural_r1_hits = 0
             neural_r4_hits = 0
             adhara_hits = 0
             for eid, expected_host in ground_truth.items():
                 q_h, q_ids = query_cache[eid]
+                # Standalone top_k=1 pure-neural (no lexical IDF) AND standalone top_k=1 hybrid + top_k=4 hybrid (P1-R3-08).
+                n_pure1 = neural_only_bank.retrieve(q_h, query_token_ids=None, top_k=1)
+                if n_pure1:
+                    txt_p1 = brain.tokenizer.decode(n_pure1[0]["token_ids"])
+                    if eid in txt_p1 and f"host={expected_host}" in txt_p1:
+                        neural_pure_r1_hits += 1
+                n_hyb1 = neural_only_bank.retrieve(q_h, query_token_ids=q_ids, top_k=1)
+                if n_hyb1:
+                    txt_h1 = brain.tokenizer.decode(n_hyb1[0]["token_ids"])
+                    if eid in txt_h1 and f"host={expected_host}" in txt_h1:
+                        neural_r1_hits += 1
                 n_hits = neural_only_bank.retrieve(q_h, query_token_ids=q_ids, top_k=4)
                 decoded_n = [brain.tokenizer.decode(h["token_ids"]) for h in n_hits]
-                if decoded_n and (eid in decoded_n[0] and f"host={expected_host}" in decoded_n[0]):
-                    neural_r1_hits += 1
                 if any((eid in txt and f"host={expected_host}" in txt) for txt in decoded_n):
                     neural_r4_hits += 1
 
                 t0 = time.perf_counter()
                 rec = brain.lookup_entity_state(eid)
                 t_lookup.append((time.perf_counter() - t0) * 1000.0)
-                if rec is not None and f"host={expected_host}" in rec:
+                if rec is not None and eid in rec and f"host={expected_host}" in rec:
                     adhara_hits += 1
             horizon_results[f"frames_{frame_idx}"] = {
                 "stateless_wsv_recall": round(stateless_hits / n_entities, 4),
                 "neural_only_storage_survival": round(neural_survival_hits / n_entities, 4),
+                "neural_only_pure_neural_recall_at_1": round(neural_pure_r1_hits / n_entities, 4),
                 "neural_only_retrieve_recall_at_1": round(neural_r1_hits / n_entities, 4),
                 "neural_only_retrieve_recall_at_4": round(neural_r4_hits / n_entities, 4),
                 "adhara31_dual_track_recall": round(adhara_hits / n_entities, 4),

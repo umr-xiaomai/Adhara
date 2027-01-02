@@ -442,6 +442,8 @@ def train_with_expansion(
         )
     if train_cfg.halt_loss_weight < 0.0 or not math.isfinite(train_cfg.halt_loss_weight):
         raise ValueError("halt_loss_weight must be finite and nonnegative")
+    if train_cfg.grad_clip < 0.0 or not math.isfinite(train_cfg.grad_clip):
+        raise ValueError("grad_clip must be finite and nonnegative")
     if train_cfg.checkpoint_every < 0 or (train_cfg.checkpoint_every and not train_cfg.checkpoint_path):
         raise ValueError("invalid checkpoint interval or missing path")
     if train_cfg.stop_after is not None and not 0 < train_cfg.stop_after <= train_cfg.steps:
@@ -555,6 +557,7 @@ def train_with_expansion(
                 mean_sums = local_sums
             mean_rank_tok = mean_sums[0]
             mean_rank_mtp = mean_sums[1:]
+            step_succeeded = False
             if mean_rank_tok <= 0.0:
                 model._discard_pending_ckpt_stats()
                 loss_history.append(0.0)
@@ -586,6 +589,14 @@ def train_with_expansion(
                             loss = out["loss"]
                         scaler.scale(loss).backward()
                     step_loss += loss.detach().double()
+
+                if world > 1:
+                    torch.distributed.all_reduce(step_loss)
+                step_loss_val = float(step_loss / world)
+                if not math.isfinite(step_loss_val):
+                    optimizer.zero_grad(set_to_none=True)
+                    model._discard_pending_ckpt_stats()
+                    raise FloatingPointError(f"nonfinite loss at step {step}")
 
                 scaler.unscale_(optimizer)
                 if device.type == "npu":
@@ -620,18 +631,14 @@ def train_with_expansion(
                     model._discard_pending_ckpt_stats()
                 else:
                     sync_and_flush_routing_stats(model, advance_pair_ttl=True)
+                    step_succeeded = True
 
-                if world > 1:
-                    torch.distributed.all_reduce(step_loss)
-                step_loss = float(step_loss / world)
-                if not math.isfinite(step_loss):
-                    raise FloatingPointError(f"nonfinite loss at step {step}")
-                loss_history.append(step_loss)
+                loss_history.append(step_loss_val)
                 last_step = step
                 if rank == 0 and train_cfg.log_every and step % train_cfg.log_every == 0:
-                    print(f"step={step} lr={lr:.8f} loss={step_loss:.6f}", flush=True)
+                    print(f"step={step} lr={lr:.8f} loss={step_loss_val:.6f}", flush=True)
 
-            if step in exp_set and model.unit_pool.num_pages < model.config.max_pages:
+            if step_succeeded and step in exp_set and model.unit_pool.num_pages < model.config.max_pages:
                 was_fsdp = is_fsdp(network)
                 if was_fsdp:
                     unwrap_fsdp_model(network, model, device)
@@ -780,6 +787,8 @@ def train_sft(
         raise ValueError("think_loss_weight must be finite and nonnegative")
     if sft_cfg.halt_loss_weight < 0.0 or not math.isfinite(sft_cfg.halt_loss_weight):
         raise ValueError("halt_loss_weight must be finite and nonnegative")
+    if sft_cfg.grad_clip < 0.0 or not math.isfinite(sft_cfg.grad_clip):
+        raise ValueError("grad_clip must be finite and nonnegative")
 
     rng = random.Random(sft_cfg.seed + rank)
     random.seed(sft_cfg.seed + rank)
@@ -910,6 +919,14 @@ def train_sft(
 
                 total_supervised += step_sup
 
+                if world > 1:
+                    torch.distributed.all_reduce(step_loss)
+                step_val = float(step_loss / world)
+                if not math.isfinite(step_val):
+                    optimizer.zero_grad(set_to_none=True)
+                    model._discard_pending_ckpt_stats()
+                    raise FloatingPointError(f"nonfinite SFT loss at step {step}")
+
                 scaler.unscale_(optimizer)
                 if device.type == "npu":
                     trainable = [p for p in (network if is_fsdp(network) else model).parameters() if p.requires_grad]
@@ -944,11 +961,6 @@ def train_sft(
                 else:
                     sync_and_flush_routing_stats(model, advance_pair_ttl=True)
 
-                if world > 1:
-                    torch.distributed.all_reduce(step_loss)
-                step_val = float(step_loss / world)
-                if not math.isfinite(step_val):
-                    raise FloatingPointError(f"nonfinite SFT loss at step {step}")
                 loss_history.append(step_val)
                 if rank == 0 and sft_cfg.log_every and step % sft_cfg.log_every == 0:
                     print(f"sft step={step} lr={lr:.8f} loss={step_val:.6f}", flush=True)

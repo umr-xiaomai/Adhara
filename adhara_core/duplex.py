@@ -488,8 +488,25 @@ class DuplexSession:
         self._pending_out_tokens: list[int] = []
         self._decoded_prefix: str = ""
         self._utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._last_bus_safety_version: int | None = None
         if isinstance(self.tts_sink, SentenceChunkedTextSink):
             self.tts_sink._buf.clear()
+
+    def abort_stale_buffers(self, *, reason: str = "inter_tick_safety_version_change") -> None:
+        """Purge any pre-danger buffered TTS/UTF-8/audio state across ticks when bus safety_version changes."""
+        self.speaking = False
+        self.assistant_prev_id = DUPLEX_SILENCE_ID
+        self.assistant_prev_audio = None
+        self._reset_decoder_buffer()
+        self.tts_sink.on_abort(reason)
+
+    def _flush_utf8_final(self) -> str:
+        """Finalize any trailing incomplete UTF-8 bytes cleanly on natural LISTEN/EOS end-of-turn."""
+        tail = self._utf8_decoder.decode(b"", final=True)
+        self._utf8_decoder.reset()
+        self._pending_out_tokens.clear()
+        self._decoded_prefix = ""
+        return tail
 
     def _decode_incremental_delta(self, tok_id: int) -> str:
         """Decode UTF-8 multi-byte token streams in O(1) memory using an incremental UTF-8 decoder."""
@@ -669,12 +686,14 @@ class DuplexSession:
         elif action == DuplexAction.LISTEN:
             def _commit_listen() -> list[str]:
                 flushed: list[str] = []
+                tail_utf8 = self._flush_utf8_final()
+                if tail_utf8 and self.speaking:
+                    flushed.extend(self.tts_sink.on_token(tail_utf8))
                 if self.speaking and isinstance(self.tts_sink, SentenceChunkedTextSink):
                     flushed.extend(self.tts_sink.flush_remaining())
                 self.speaking = False
                 self.assistant_prev_id = DUPLEX_SILENCE_ID
                 self.assistant_prev_audio = None
-                self._reset_decoder_buffer()
                 return flushed
 
             ok, res_flushed = _guarded_commit(_commit_listen)
@@ -700,23 +719,24 @@ class DuplexSession:
                 cand_audio = [int(torch.argmax(al[0, -1]).item()) for al in out["audio_logits"]]
 
             if next_id == EOS_ID:
-                def _commit_eos() -> list[str]:
+                def _commit_eos() -> tuple[list[str], list[int] | None]:
                     flushed: list[str] = []
+                    tail_utf8 = self._flush_utf8_final()
+                    if tail_utf8:
+                        flushed.extend(self.tts_sink.on_token(tail_utf8))
                     if isinstance(self.tts_sink, SentenceChunkedTextSink):
                         flushed.extend(self.tts_sink.flush_remaining())
                     self.speaking = False
                     self.assistant_prev_id = DUPLEX_SILENCE_ID
-                    self.assistant_prev_audio = None
-                    self._reset_decoder_buffer()
-                    return flushed
+                    self.assistant_prev_audio = cand_audio
+                    return flushed, cand_audio
 
-                ok, res_flushed = _guarded_commit(_commit_eos)
+                ok, res_pair = _guarded_commit(_commit_eos)
                 if ok:
+                    res_flushed, committed_audio = res_pair
                     tts_flushed.extend(res_flushed)
                     emitted_id = EOS_ID
-                    if cand_audio is not None:
-                        emitted_audio = cand_audio
-                        self.assistant_prev_audio = cand_audio
+                    emitted_audio = committed_audio
                 else:
                     _force_yield_abort("horizon_safety_hold")
             else:

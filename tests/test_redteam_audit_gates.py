@@ -927,4 +927,207 @@ def test_codex_r2_p0_d_p1_09_11_12_and_p2_regressions():
     assert r_ood["abstained"] is True and r_ood["reason"] in ("low_cosine", "low_raw_cosine")
 
 
+def test_codex_r3_p0_01_02_03_safety_replay_cross_tick_and_no_lock_callback():
+    """Exact Codex R3 P0-R3-01, P0-R3-02, P0-R3-03 counterexamples."""
+    import threading
+    import time
+    from adhara_core import SentenceChunkedTextSink
+
+    srg = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=301)
+    tok = ByteBPETokenizer(regex_version="v2")
+    srg.enable_duplex(tick_ms=80, world_state_dim=32)
+    brain = Adhara31WorldBrain(
+        srg_model=srg, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=301),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(safety_margin_mm=1.0), world_state_dim=32,
+    )
+    bus = WorldStateBus(state_dim=32, safety_margin_mm=1.0)
+
+    # P0-R3-01: safe(101) -> danger(99) -> replay safe(101) MUST NOT unlock; only safe(102) unlocks!
+    bus.publish(WorldStatePacket(frame_ts_ms=101, visual_frontend="sim", horizon_margin_mm=20.0))
+    bus.publish(WorldStatePacket(frame_ts_ms=99, visual_frontend="sim", horizon_margin_mm=0.2, abstention_triggered=True))
+    bus.publish(WorldStatePacket(frame_ts_ms=101, visual_frontend="sim", horizon_margin_mm=20.0))
+    assert bus.acknowledge_safe_clear(expected_version=bus.safety_version) is False
+    bus.publish(WorldStatePacket(frame_ts_ms=102, visual_frontend="sim", horizon_margin_mm=20.0))
+    assert bus.acknowledge_safe_clear(expected_version=bus.safety_version) is True
+
+    # P0-R3-02: Cross-tick danger -> clear lifecycle between Tick 1 (SPEAK buffering "A") and Tick 2 (LISTEN)
+    # MUST abort and purge pre-danger "A" instead of flushing it!
+    sink = SentenceChunkedTextSink(max_chunk_chars=50)
+    brain.duplex_session.tts_sink = sink
+    orig_fwd = srg.forward_duplex
+    a_tok = tok.encode("A", allow_special=False)[0]
+    tick_action = [DuplexAction.SPEAK]
+
+    def _mock_fwd(*args, **kwargs):
+        out = orig_fwd(*args, **kwargs)
+        out["control_logits"].zero_()
+        out["control_logits"][..., int(tick_action[0])] = 20.0
+        out["logits"].zero_()
+        out["logits"][..., a_tok] = 20.0
+        return out
+
+    srg.forward_duplex = _mock_fwd  # type: ignore[method-assign]
+    r1 = brain.step_duplex_from_bus(bus, steps_override=1)
+    assert r1.duplex.action == DuplexAction.SPEAK and "".join(sink._buf) == "A"
+    # Danger -> fresh safe -> clear between Tick 1 and Tick 2
+    bus.publish(WorldStatePacket(frame_ts_ms=200, visual_frontend="sim", horizon_margin_mm=0.1, abstention_triggered=True))
+    bus.publish(WorldStatePacket(frame_ts_ms=210, visual_frontend="sim", horizon_margin_mm=20.0))
+    assert bus.acknowledge_safe_clear(expected_version=bus.safety_version) is True
+    tick_action[0] = DuplexAction.LISTEN
+    r2 = brain.step_duplex_from_bus(bus, steps_override=1)
+    assert r2.duplex.tts_flushed == [], f"Pre-danger buffer leaked across ticks: {r2.duplex.tts_flushed}"
+    assert any("inter_tick" in ev for ev in sink.abort_events)
+
+    # P0-R3-03: BusAwareSink re-entering bus.is_safe_hold inside on_flush MUST NOT deadlock, AND
+    # slow TTS callback (40ms) MUST NOT block publish(danger)!
+    publish_ms = [999.0]
+
+    class _BusAwareSlowSink(SentenceChunkedTextSink):
+        def on_token(self, text: str) -> list[str]:
+            _ = bus.is_safe_hold  # Re-entering bus._lock must never deadlock!
+            t_bg = threading.Thread(
+                target=lambda: self._bg_danger(),
+                daemon=True,
+            )
+            t_bg.start()
+            time.sleep(0.04)
+            t_bg.join(timeout=1.0)
+            return super().on_token(text)
+
+        def _bg_danger(self) -> None:
+            t0 = time.perf_counter()
+            bus.publish(WorldStatePacket(frame_ts_ms=300, visual_frontend="sim", horizon_margin_mm=0.1, abstention_triggered=True))
+            publish_ms[0] = (time.perf_counter() - t0) * 1000.0
+
+    brain.duplex_session.tts_sink = _BusAwareSlowSink(max_chunk_chars=1)
+    tick_action[0] = DuplexAction.SPEAK
+    r3 = brain.step_duplex_from_bus(bus, steps_override=1)
+    srg.forward_duplex = orig_fwd  # type: ignore[method-assign]
+    assert publish_ms[0] < 20.0, f"publish(danger) blocked on slow TTS callback ({publish_ms[0]:.1f} ms)!"
+    assert r3.safe_hold is True and r3.duplex.action == DuplexAction.YIELD and r3.duplex.abort_tts is True
+
+
+def test_codex_r3_p0_04_wsv_image_path_and_sha256_dedup(tmp_path):
+    """Exact Codex R3 P0-R3-04: real before/after image paths AND renamed SHA-256 duplicates across train/eval MUST fail."""
+    from PIL import Image
+    from scripts import run_adhara31_mvp as mvp
+
+    img_a = tmp_path / "a.png"
+    img_b = tmp_path / "b.png"
+    img_a_dup = tmp_path / "a_renamed_copy.png"
+    Image.new("RGB", (32, 32), (10, 20, 30)).save(img_a)
+    Image.new("RGB", (32, 32), (40, 50, 60)).save(img_b)
+    img_a_dup.write_bytes(img_a.read_bytes())
+
+    srg = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=304)
+    tok = ByteBPETokenizer(regex_version="v2")
+    srg.enable_duplex(tick_ms=80, world_state_dim=32)
+    brain = Adhara31WorldBrain(
+        srg_model=srg, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=304),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(), world_state_dim=32,
+    )
+    ent = {"slot": 0, "track_id": "o1", "type_key": "mug", "change": "none", "bbox_before": [1, 1, 10, 10], "bbox_after": [1, 1, 10, 10], "present_before": True, "present_after": True}
+    pairs = [
+        {"pair_id": "P_TRAIN", "split": "train", "before": img_a, "after": img_b, "width": 32, "height": 32, "entities": [ent], "relations": []},
+        {"pair_id": "P_EVAL", "split": "eval", "before": img_a_dup, "after": img_b, "width": 32, "height": 32, "entities": [ent], "relations": []},
+    ]
+    with pytest.raises(ValueError, match="WSV train/eval split leakage detected"):
+        mvp.run_mvp2_jepa_wsv_heads(brain, pairs, epochs=1, lr=1e-3, device=torch.device("cpu"), seed=42, out_dir=tmp_path / "out")
+
+
+def test_codex_r3_p1_02_03_04_05_06_07_10_regressions():
+    """Verify locked-slot atomic migration, same-view dual gating, deconfounded KV-consistent fixed routing, and halt causality."""
+    import math
+    from adhara_core.trainer import ExpansionTrainConfig, train_with_expansion
+
+    # P1-R3-06: Locked entity dim-mismatch append raises BEFORE mutating/deleting original locked record!
+    srg = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=306)
+    srg.enable_episodic_memory()
+    mem = srg.episodic_memory
+    assert mem is not None
+    h_d = torch.randn(1, 3, srg.d_model)
+    v16 = torch.eye(16)[0]
+    mem.commit_entity_state("A", h_d, [11, 12], visual_prototype=v16)
+    mem.consolidate_to_locked()
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        mem.commit_entity_state("A", h_d, [21, 22], visual_prototype=torch.ones(32), append_visual_prototype=True)
+    assert mem.lookup_entity_span("A") == [11, 12]
+    assert mem.match_visual_prototype(v16, min_cosine=0.5, min_margin=0.0, centered=False)["entity_id"] == "A"
+
+    # P1-R3-07: Exact Codex 2D angle counterexample — cross-view stitching MUST be rejected under view_agg="max"!
+    mem.clear_writable()
+    def _ang(deg: float) -> torch.Tensor:
+        r = math.radians(deg)
+        return torch.tensor([math.cos(r), math.sin(r)], dtype=torch.float32)
+    mem.commit_entity_state("A", h_d, [10], visual_prototype=torch.stack([_ang(25.0), _ang(-60.0)]))
+    mem.commit_entity_state("B", h_d, [11], visual_prototype=_ang(40.0))
+    mem.commit_entity_state("C", h_d, [12], visual_prototype=_ang(55.0))
+    res_stitch = mem.match_visual_prototype(_ang(0.0), min_raw_cosine=0.8, min_cosine=0.65, min_margin=0.0, centered=True, view_agg="max")
+    assert res_stitch["matched"] is False and res_stitch["reason"] == "low_raw_cosine"
+    res_pen0 = mem.match_visual_prototype(_ang(25.0), min_cosine=0.0, min_margin=0.0, view_count_penalty=0.0)
+    res_pen1 = mem.match_visual_prototype(_ang(25.0), min_cosine=0.0, min_margin=0.0, view_count_penalty=0.1)
+    assert abs(res_pen0["raw_cosine"] - res_pen1["raw_cosine"]) < 1e-6
+
+    # P1-R3-05: Balanced 1A+1D fixed seq routing, rich zero-dup unit routing, AND exact KV-cache parity!
+    torch.manual_seed(305)
+    cfg_fix = SRGConfig.from_preset(
+        "tiny", vocab_size=320, d_model=64, d_routing=16, d_kv_latent=32, unit_rank=16,
+        prelude_steps=0, n_steps=3, coda_steps=0, n_attn_ops=2, n_delta_ops=2, top_k_seq_ops=2,
+        page_size=32, init_pages=2, max_pages=4, writable_slots=8, top_k_units=8, top_k_writable=2,
+    )
+    m_fix = AdharaSRG(cfg_fix)
+    m_fix.eval()
+    m_fix._fixed_seq_routing = True
+    m_fix._fixed_unit_routing = True
+    x_seq = torch.randint(8, 250, (1, 10))
+    with torch.no_grad():
+        full_out = m_fix(x_seq, update_stats=False, record_trace=True)
+        op_t = full_out["trace"]["seq_op_tensor"]  # (S, B, T, K_seq=2)
+        n_a = m_fix.sequence_ops.n_attn
+        assert bool((op_t[..., 0] < n_a).all()) and bool((op_t[..., 1] >= n_a).all()), "Fixed seq routing lost 1A+1D balance!"
+        u_t = full_out["trace"]["unit_tensor"]  # (S, B, T, 8)
+        for s_i in range(3):
+            for t_i in range(10):
+                row_ids = u_t[s_i, 0, t_i].tolist()
+                assert len(row_ids) == len(set(row_ids)), f"Duplicate fixed unit IDs: {row_ids}"
+        cache = None
+        inc_logits = []
+        for pos_i in range(10):
+            o_i = m_fix(x_seq[:, pos_i : pos_i + 1], kv_cache=cache, use_cache=True, update_stats=False)
+            cache = o_i["kv_cache"]
+            inc_logits.append(o_i["logits"])
+        inc_cat = torch.cat(inc_logits, dim=1)
+        assert float((full_out["logits"] - inc_cat).abs().max().item()) <= 1e-5
+
+    # P1-R3-03/04: NaN grad_clip rejected, and all-ignore (all-BOS) batch on expansion_steps=(1,) does NOT grow pages!
+    m_tr = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=307)
+    all_bos_stream = torch.full((64,), BOS_ID, dtype=torch.long)
+    with pytest.raises(ValueError, match="grad_clip"):
+        train_with_expansion(
+            m_tr, all_bos_stream,
+            ExpansionTrainConfig(steps=1, batch_size=1, seq_len=8, grad_clip=float("nan")),
+        )
+    p_before = m_tr.unit_pool.num_pages
+    train_with_expansion(
+        m_tr, all_bos_stream,
+        ExpansionTrainConfig(steps=1, batch_size=1, seq_len=8, expansion_steps=(1,)),
+    )
+    assert m_tr.unit_pool.num_pages == p_before
+
+    # P1-R3-10: Non-cache adaptive_halt with mor_token_exit=False must NOT alter token-0 depth when token-1 changes!
+    m_h = _make_clean_srg(prelude=0, n_steps=4, coda=0, seed=310)
+    m_h.config.mor_token_exit = False
+    m_h.config.halt_threshold = 0.5
+    m_h.eval()
+    xh_a = torch.tensor([[BOS_ID, 20, 21, 22]])
+    xh_b = torch.tensor([[BOS_ID, 20, 99, 100]])
+    with torch.no_grad():
+        la = m_h(xh_a, adaptive_halt=True, use_cache=False, update_stats=False)["logits"]
+        lb = m_h(xh_b, adaptive_halt=True, use_cache=False, update_stats=False)["logits"]
+    assert float((la[:, :2] - lb[:, :2]).abs().max().item()) <= 1e-5
+
+
+
 

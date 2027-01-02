@@ -860,12 +860,15 @@ class AdharaSRG(nn.Module):
         slot_overrides: dict[int, dict[str, torch.Tensor]] | None,
         fixed_op_ids: torch.Tensor | None = None,
         fixed_unit_ids: torch.Tensor | None = None,
+        fixed_unit_valid: torch.Tensor | None = None,
         fixed_members: torch.Tensor | None = None,
         has_doc_boundary: bool | None = None,
         need_cache: bool = True,
         key_cache: list[torch.Tensor] | None = None,
+        valid_trace: list[torch.Tensor] | None = None,
         x_anchor: torch.Tensor | None = None,
         step_idx: int = 0,
+        pos_offset: int = 0,
         active_token_mask: torch.Tensor | None = None,
         precomputed_keys: torch.Tensor | None = None,
         precomputed_keys_lowp: torch.Tensor | None = None,
@@ -888,6 +891,14 @@ class AdharaSRG(nn.Module):
                 routing_state.float() + self.step_route_embed[s_i].float(), p=2.0, dim=-1, eps=1e-6
             ).to(routing_state.dtype)
 
+        fix_seq_full = bool(getattr(self, "_fixed_seq_routing", False))
+        fix_seq_ids = bool(fix_seq_full or getattr(self, "_fixed_seq_ids_only", False))
+        unif_seq_g = bool(fix_seq_full or getattr(self, "_uniform_seq_gates", False))
+        seq_pair = (
+            self._build_fixed_seq_routing(x_cond.shape[0], x_cond.shape[1], step_idx, x_cond.device, pos_offset=pos_offset)
+            if (fix_seq_ids or unif_seq_g)
+            else (None, None)
+        )
         dx_seq, dr_seq, next_op_damp, new_step_cache, op_ids = self.sequence_ops.forward_step(
             x_cond,
             routing_state,
@@ -897,16 +908,8 @@ class AdharaSRG(nn.Module):
             step_cache=step_cache,
             ablate_transitions=ablate_transitions,
             update_balance=update_stats,
-            fixed_top_idx=(
-                self._build_fixed_seq_routing(x_cond.shape[0], x_cond.shape[1], step_idx, x_cond.device)[0]
-                if getattr(self, "_fixed_seq_routing", False) and fixed_op_ids is None
-                else fixed_op_ids
-            ),
-            fixed_gates=(
-                self._build_fixed_seq_routing(x_cond.shape[0], x_cond.shape[1], step_idx, x_cond.device)[1]
-                if getattr(self, "_fixed_seq_routing", False)
-                else None
-            ),
+            fixed_top_idx=(seq_pair[0] if (fix_seq_ids and fixed_op_ids is None) else fixed_op_ids),
+            fixed_gates=(seq_pair[1] if unif_seq_g else None),
             has_doc_boundary=has_doc_boundary,
             need_cache=need_cache,
         )
@@ -917,20 +920,24 @@ class AdharaSRG(nn.Module):
             routing_state = self.contextual.fuse(routing_state, source, dr_seq)
         x_for_pool = self.unit_in_norm(source)
         execution = []
+        fix_unit_full = bool(getattr(self, "_fixed_unit_routing", False))
+        fix_unit_ids = bool(fix_unit_full or getattr(self, "_fixed_unit_ids_only", False))
+        unif_unit_g = bool(fix_unit_full or getattr(self, "_uniform_unit_gates", False))
         fixed_u_pair = (
-            self._build_fixed_unit_routing(x_for_pool.shape[0], x_for_pool.shape[1], step_idx, x_for_pool.device)
-            if getattr(self, "_fixed_unit_routing", False)
+            self._build_fixed_unit_routing(x_for_pool.shape[0], x_for_pool.shape[1], step_idx, x_for_pool.device, pos_offset=pos_offset)
+            if (fix_unit_ids or unif_unit_g)
             else (None, None)
         )
-        dx_pool, dr_pool, next_unit_damp, unit_ids, _ = self.unit_pool.forward_step(
+        dx_pool, dr_pool, next_unit_damp, unit_ids, unit_gates = self.unit_pool.forward_step(
             x_for_pool,
             routing_state,
             unit_damping,
             ablate_transitions=ablate_transitions,
             update_stats=update_stats,
             slot_overrides=slot_overrides,
-            fixed_top_idx=(fixed_u_pair[0] if fixed_unit_ids is None else fixed_unit_ids),
-            fixed_gates=fixed_u_pair[1],
+            fixed_top_idx=(fixed_u_pair[0] if (fix_unit_ids and fixed_unit_ids is None) else fixed_unit_ids),
+            fixed_gates=(fixed_u_pair[1] if unif_unit_g else None),
+            fixed_valid_mask=fixed_unit_valid,
             fixed_members=fixed_members, member_trace=execution,
             key_cache=key_cache,
             active_token_mask=active_token_mask,
@@ -938,6 +945,8 @@ class AdharaSRG(nn.Module):
             precomputed_keys_lowp=precomputed_keys_lowp,
             packed_weights=packed_weights,
         )
+        if valid_trace is not None:
+            valid_trace.append((unit_gates.detach() > 0))
 
         # Scale steady residual core consistently with active routing depth for clean step extrapolation
         depth_ratio = math.sqrt(float(self.config.n_steps) / max(1.0, float(n_steps_active)))
@@ -995,12 +1004,17 @@ class AdharaSRG(nn.Module):
         oja_step = torch.zeros((total_slots, d_routing), device=device, dtype=torch.float32)
         k_eff_last = self.unit_pool.top_k
 
-        for r_det, op_ids, unit_ids in self._pending_ckpt_stats:
+        for rec in self._pending_ckpt_stats:
+            if len(rec) == 4:
+                r_det, op_ids, unit_ids, u_valid = rec
+            else:
+                r_det, op_ids, unit_ids = rec
+                u_valid = None
             indices = op_ids.reshape(-1)
             op_counts.scatter_add_(0, indices, torch.ones_like(indices, dtype=torch.float32))
             op_tokens.add_(float(max(1, op_ids.shape[0] * op_ids.shape[1])))
 
-            u_raw = self.unit_pool._collect_step_raw_stats(r_det, unit_ids, all_keys)
+            u_raw = self.unit_pool._collect_step_raw_stats(r_det, unit_ids, all_keys, valid_mask=u_valid)
             unit_counts.add_(u_raw["counts"])
             unit_tokens.add_(u_raw["n_tok"])
             var_sum.add_(u_raw["var_sum"])
@@ -1022,23 +1036,42 @@ class AdharaSRG(nn.Module):
 
     @torch.no_grad()
     def _build_fixed_seq_routing(
-        self, bsz: int, seq_len: int, step_idx: int, device: torch.device
+        self, bsz: int, seq_len: int, step_idx: int, device: torch.device, *, pos_offset: int = 0
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Deterministic input-independent periodic seq-op IDs + uniform gates for causal ablation."""
+        """Deterministic causal input-independent balanced 1A+1D seq-op IDs + uniform gates (KV-cache consistent)."""
+        n_a = int(self.sequence_ops.n_attn)
+        n_d = int(self.sequence_ops.n_delta)
         n_tot = int(self.sequence_ops.n_total)
         k_s = min(int(self.sequence_ops.top_k), max(1, n_tot))
-        pos = torch.arange(seq_len, device=device, dtype=torch.long)
-        offs = torch.arange(k_s, device=device, dtype=torch.long)
-        # Deterministic rotation across (step, pos) covering all n_tot ops with zero data dependence.
-        idx = ((pos.unsqueeze(-1) * k_s + int(step_idx) * k_s + offs.unsqueeze(0)) % max(1, n_tot)).unsqueeze(0).expand(bsz, -1, -1).contiguous()
+        pos = torch.arange(int(pos_offset), int(pos_offset) + seq_len, device=device, dtype=torch.long)
+        if n_a > 0 and n_d > 0 and k_s >= 2:
+            # Always preserve hybrid 1A+1D composition on every token while rotating across all A/D ops!
+            picked: list[torch.Tensor] = []
+            n_pick_a = min(n_a, k_s // 2)
+            n_pick_d = min(n_d, k_s - n_pick_a)
+            while n_pick_a + n_pick_d < k_s:
+                if n_pick_a < n_a:
+                    n_pick_a += 1
+                elif n_pick_d < n_d:
+                    n_pick_d += 1
+                else:
+                    break
+            for j in range(n_pick_a):
+                picked.append(((pos + int(step_idx) + j) % n_a).unsqueeze(-1))
+            for j in range(n_pick_d):
+                picked.append((n_a + ((pos + int(step_idx) * 3 + j) % n_d)).unsqueeze(-1))
+            idx = torch.cat(picked, dim=-1).unsqueeze(0).expand(bsz, -1, -1).contiguous()
+        else:
+            offs = torch.arange(k_s, device=device, dtype=torch.long)
+            idx = ((pos.unsqueeze(-1) + int(step_idx) + offs.unsqueeze(0)) % max(1, n_tot)).unsqueeze(0).expand(bsz, -1, -1).contiguous()
         gates = torch.full((bsz, seq_len, k_s), 1.0 / float(k_s), device=device, dtype=torch.float32)
         return idx, gates
 
     @torch.no_grad()
     def _build_fixed_unit_routing(
-        self, bsz: int, seq_len: int, step_idx: int, device: torch.device
+        self, bsz: int, seq_len: int, step_idx: int, device: torch.device, *, pos_offset: int = 0
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Deterministic input-independent split-quota periodic unit IDs + uniform gates covering all active units."""
+        """Deterministic causal input-independent deconfounded unit IDs + uniform gates (disjoint coprime stripes, KV-cache consistent)."""
         active = torch.cat([p.active_mask for p in self.unit_pool.pages], dim=0)
         writable = torch.cat([p.writable_mask for p in self.unit_pool.pages], dim=0)
         locked_ids = torch.nonzero(active & (~writable), as_tuple=False).squeeze(-1)
@@ -1052,16 +1085,28 @@ class AdharaSRG(nn.Module):
         rem = max(0, k_eff - k_l - k_w)
         if rem > 0 and n_w > k_w:
             k_w = min(n_w, k_w + rem)
-        pos = torch.arange(seq_len, device=device, dtype=torch.long)
+        pos = torch.arange(int(pos_offset), int(pos_offset) + seq_len, device=device, dtype=torch.long)
+        primes_p = (1, 3, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59)
+        primes_s = (5, 11, 17, 23, 29, 37, 43, 53, 61, 67, 71, 73, 79, 83, 89, 97)
         parts: list[torch.Tensor] = []
+
+        def _striped_picks(pool_ids: torch.Tensor, k_pick: int, seed_shift: int) -> torch.Tensor:
+            n_p = int(pool_ids.numel())
+            cols: list[torch.Tensor] = []
+            for j in range(k_pick):
+                lo = (j * n_p) // k_pick
+                hi = ((j + 1) * n_p) // k_pick
+                span = max(1, hi - lo)
+                pp = primes_p[(j + seed_shift) % len(primes_p)]
+                ps = primes_s[(j + seed_shift) % len(primes_s)]
+                rel = lo + ((pos * pp + int(step_idx) * ps + j) % span)
+                cols.append(pool_ids[rel].unsqueeze(-1))
+            return torch.cat(cols, dim=-1)
+
         if k_l > 0:
-            offs_l = torch.arange(k_l, device=device, dtype=torch.long)
-            rel_l = (pos.unsqueeze(-1) * k_l + int(step_idx) * max(1, k_l * 7) + offs_l.unsqueeze(0)) % n_l
-            parts.append(locked_ids[rel_l])
+            parts.append(_striped_picks(locked_ids, k_l, 0))
         if k_w > 0:
-            offs_w = torch.arange(k_w, device=device, dtype=torch.long)
-            rel_w = (pos.unsqueeze(-1) * k_w + int(step_idx) * max(1, k_w * 3) + offs_w.unsqueeze(0)) % n_w
-            parts.append(writable_ids[rel_w])
+            parts.append(_striped_picks(writable_ids, k_w, 5))
         idx = torch.cat(parts, dim=-1).unsqueeze(0).expand(bsz, -1, -1).contiguous()
         gates = torch.full((bsz, seq_len, idx.shape[-1]), 1.0 / float(idx.shape[-1]), device=device, dtype=torch.float32)
         return idx, gates
@@ -1266,9 +1311,8 @@ class AdharaSRG(nn.Module):
         use_mor = bool(
             adaptive_halt
             and not self.training
-            and self.config.mor_token_exit
             and ctx is None
-            and (not use_cache or bsz == 1)
+            and ((not use_cache) or (self.config.mor_token_exit and bsz == 1))
         )
         if use_mor:
             mor_active = torch.ones((bsz, seq_len), device=device, dtype=torch.bool)
@@ -1327,10 +1371,11 @@ class AdharaSRG(nn.Module):
                     seg_pkl = pkl_in if _has_keys else None
                     seg_pw = (ug_in, ve_in) if _has_packed else None
                     for offset, step in enumerate(range(_start, _end)):
-                        f_op, f_unit, f_member = (None, None, None) if is_initial_pass else _routes[offset]
+                        f_op, f_unit, f_member, f_valid = (None, None, None, None) if is_initial_pass else _routes[offset]
                         step_keys: list[torch.Tensor] | None = (
                             [] if (is_initial_pass and do_stats and self._pending_ckpt_keys is None) else None
                         )
+                        v_tr: list[torch.Tensor] = []
                         if self.step_attn_res is not None:
                             xc = self.step_attn_res.aggregate_step(hb, part, cur_ib, step)
                         xc_next, rc_next, od, ud, _, op_ids, unit_ids, dispatch, members, _ = self._run_step(
@@ -1347,12 +1392,15 @@ class AdharaSRG(nn.Module):
                             slot_overrides=None,
                             fixed_op_ids=f_op,
                             fixed_unit_ids=f_unit,
+                            fixed_unit_valid=f_valid,
                             fixed_members=f_member,
                             has_doc_boundary=has_doc_boundary,
                             need_cache=False,
                             key_cache=step_keys,
+                            valid_trace=v_tr,
                             x_anchor=(anc_in if self.input_inj_proj is not None else None),
                             step_idx=step,
+                            pos_offset=past_len,
                             precomputed_keys=seg_pk,
                             precomputed_keys_lowp=seg_pkl,
                             packed_weights=seg_pw,
@@ -1369,9 +1417,10 @@ class AdharaSRG(nn.Module):
                         if step_keys:
                             self._pending_ckpt_keys = step_keys[0]
                         if is_initial_pass:
-                            _routes.append((op_ids.detach(), unit_ids.detach(), members.detach()))
+                            u_val = v_tr[0] if v_tr else torch.ones_like(unit_ids, dtype=torch.bool)
+                            _routes.append((op_ids.detach(), unit_ids.detach(), members.detach(), u_val))
                             if do_stats:
-                                self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))
+                                self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach(), u_val))
                         rc, accum = advance(rc_next, accum, step)
                         if is_initial_pass and train_halt and (step + 1) >= min_halt_step and (step + 1) < n_steps:
                             with torch.no_grad():
@@ -1430,10 +1479,11 @@ class AdharaSRG(nn.Module):
                         _sr=step_route,
                         _s: int = s,
                     ) -> tuple[torch.Tensor, ...]:
-                        f_op, f_unit, f_member = _sr[0] if _sr else (None, None, None)
+                        f_op, f_unit, f_member, f_valid = _sr[0] if _sr else (None, None, None, None)
                         step_keys: list[torch.Tensor] | None = (
                             [] if (not _sr and do_stats and self._pending_ckpt_keys is None) else None
                         )
+                        v_tr: list[torch.Tensor] = []
                         res = self._run_step(
                             x_in,
                             r_in,
@@ -1448,23 +1498,28 @@ class AdharaSRG(nn.Module):
                             slot_overrides=None,
                             fixed_op_ids=f_op,
                             fixed_unit_ids=f_unit,
+                            fixed_unit_valid=f_valid,
                             fixed_members=f_member,
                             has_doc_boundary=has_doc_boundary,
                             need_cache=False,
                             key_cache=step_keys,
+                            valid_trace=v_tr,
                             x_anchor=(anc_in if self.input_inj_proj is not None else None),
                             step_idx=_s,
+                            pos_offset=past_len,
                         )
                         if step_keys:
                             self._pending_ckpt_keys = step_keys[0]
                         if not _sr:
-                            _sr.append((res[5].detach(), res[6].detach(), res[8].detach()))
+                            u_val = v_tr[0] if v_tr else torch.ones_like(res[6], dtype=torch.bool)
+                            _sr.append((res[5].detach(), res[6].detach(), res[8].detach(), u_val))
                         return res
 
                     anc_arg = x_anchor if x_anchor is not None else x.new_zeros(())
                     x_next, routing_state, op_damping, unit_damping, new_sc, op_ids, unit_ids, dispatch, members, probes = grad_checkpoint(
                         _one_step, x_step_in, routing_state, op_damping, unit_damping, anc_arg, use_reentrant=False
                     )
+                    step_unit_valid = step_route[0][3] if step_route else None
                     if self.step_attn_res is not None:
                         delta_x = x_next - x_step_in
                         ar_partial = delta_x if ar_in_block == 0 else (ar_partial + delta_x)
@@ -1479,6 +1534,7 @@ class AdharaSRG(nn.Module):
                     step_keys: list[torch.Tensor] | None = (
                         [] if (do_stats and self._pending_ckpt_keys is None and pre_keys is None) else None
                     )
+                    v_tr_plain: list[torch.Tensor] = []
                     x_next, r_next, next_od, next_ud, new_sc, op_ids, unit_ids, dispatch, members, probes = self._run_step(
                         x_step_in,
                         routing_state,
@@ -1494,13 +1550,16 @@ class AdharaSRG(nn.Module):
                         has_doc_boundary=has_doc_boundary,
                         need_cache=use_cache,
                         key_cache=step_keys,
+                        valid_trace=v_tr_plain,
                         x_anchor=x_anchor,
                         step_idx=s,
+                        pos_offset=past_len,
                         active_token_mask=(None if mor_all_active else mor_active),
                         precomputed_keys=pre_keys,
                         precomputed_keys_lowp=pre_keys_lowp,
                         packed_weights=packed_w,
                     )
+                    step_unit_valid = v_tr_plain[0] if v_tr_plain else None
                     if do_stats and self._pending_ckpt_keys is None:
                         if pre_keys is not None:
                             self._pending_ckpt_keys = pre_keys.detach()
@@ -1525,7 +1584,8 @@ class AdharaSRG(nn.Module):
                     else:
                         x, routing_state, op_damping, unit_damping = x_next, r_next, next_od, next_ud
                 if do_stats:
-                    self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))
+                    u_val = step_unit_valid if step_unit_valid is not None else torch.ones_like(unit_ids, dtype=torch.bool)
+                    self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach(), u_val))
                 if record_trace and return_hidden:
                     trace_routes.append(dispatch.detach().cpu())
                 if ctx is None:
@@ -1586,7 +1646,9 @@ class AdharaSRG(nn.Module):
                                     rem_c = prev_steps_cache[rem_s]
                                     next_steps_cache.append(rem_c if rem_c is not None else {})
                             break
-                    elif not use_cache:
+                    elif not use_cache and bsz == 1 and seq_len == 1:
+                        # Restrict mean-prob global early exit strictly to single-token requests so
+                        # future tokens or other batch items can never alter prefix compute depth (P1-R3-10).
                         if float(h_prob.mean().item()) >= float(self.config.halt_threshold):
                             break
 
