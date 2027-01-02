@@ -164,6 +164,20 @@ class SRGEpisodicMemoryBank(nn.Module):
                 },
             }
 
+    def export_atomic_snapshot(self) -> dict[str, Any]:
+        """Capture state_dict, spans, and entity/prototype metadata under one lock transaction (P1-R4-04)."""
+        with self._mem_lock:
+            return {
+                "state_dict": {k: v.detach().cpu().clone() for k, v in self.state_dict().items()},
+                "spans": {int(k): [int(t) for t in v] for k, v in self.slot_spans.items()},
+                "meta": {
+                    "entity_slot_map": {str(eid): int(sid) for eid, sid in self.entity_slot_map.items()},
+                    "visual_prototypes": {
+                        int(sid): vec.detach().cpu().float().clone() for sid, vec in self.visual_prototypes.items()
+                    },
+                },
+            }
+
     def load_metadata(self, meta: dict[str, Any] | None) -> None:
         """Restore dual-track entity index and visual prototypes (backward-compatible)."""
         with self._mem_lock:
@@ -314,11 +328,20 @@ class SRGEpisodicMemoryBank(nn.Module):
                 "evicted_entity_id": None,
                 "entity_id": eid,
             }
-        # Validate prototype BEFORE mutating any bank state so invalid inputs never leave partial writes.
+        # P1-R4-03: Validate & materialize ALL inputs (span ints, finite beta, max_views, prototype,
+        # and finite neural key) BEFORE acquiring lock or executing any destructive slot retirement!
+        span_ids = [int(t) for t in list(span_token_ids)[: self.max_span_tokens]]
+        beta_f = float(beta)
+        if not math.isfinite(beta_f):
+            raise ValueError(f"beta must be finite, got {beta!r}")
+        beta_clamped = max(1e-4, min(1.0, beta_f))
+        cap = max(1, int(max_visual_views))
         normed_proto = self._validate_and_norm_proto(visual_prototype) if visual_prototype is not None else None
 
         prop = self.propose_write(h_seq, token_mask=token_mask)
         key = prop["key"][0].to(device=self.keys.device, dtype=torch.float32)
+        if not torch.isfinite(key).all():
+            raise ValueError("non-finite neural key generated in commit_entity_state")
 
         with self._mem_lock:
             prev_sid = self.entity_slot_map.get(eid, -1)
@@ -383,15 +406,14 @@ class SRGEpisodicMemoryBank(nn.Module):
             self.keys.data[chosen_sid].copy_(key.to(self.keys.dtype))
             self.slot_occupied[chosen_sid] = True
             self.active_mask[chosen_sid] = True
-            self.slot_betas[chosen_sid] = max(1e-4, min(1.0, float(beta)))
-            self.slot_spans[chosen_sid] = [int(t) for t in list(span_token_ids)[: self.max_span_tokens]]
+            self.slot_betas[chosen_sid] = beta_clamped
+            self.slot_spans[chosen_sid] = span_ids
             self.entity_slot_map[eid] = chosen_sid
             if carried_proto is not None:
                 self.visual_prototypes[chosen_sid] = carried_proto
                 same_entity_update = True
             num_views = 0
             if normed_proto is not None:
-                cap = max(1, int(max_visual_views))
                 if append_visual_prototype and same_entity_update and chosen_sid in self.visual_prototypes:
                     old_v = self._proto_views_2d(self.visual_prototypes[chosen_sid])
                     combined = torch.cat([old_v, normed_proto], dim=0)[-cap:]
@@ -468,7 +490,7 @@ class SRGEpisodicMemoryBank(nn.Module):
                 "token_ids": [],
                 "candidates": [],
             }
-        q = F.normalize(raw_q, dim=-1, eps=1e-6)
+        q = F.normalize(raw_q, dim=-1, eps=1e-8)
         with self._mem_lock:
             rev_entity = {sid: eid for eid, sid in self.entity_slot_map.items()}
             valid_items: list[tuple[int, torch.Tensor]] = []
@@ -519,11 +541,11 @@ class SRGEpisodicMemoryBank(nn.Module):
         scored: list[tuple[float, int]] = []
         if centered and len(valid_items) >= 3:
             # Compute one mean vector per registered object so multi-view objects do not bias the bank centroid.
-            slot_means = torch.stack([F.normalize(views.mean(dim=0), dim=-1, eps=1e-6) for _, views in valid_items], dim=0)
+            slot_means = torch.stack([F.normalize(views.mean(dim=0), dim=-1, eps=1e-8) for _, views in valid_items], dim=0)
             centroid = slot_means.mean(dim=0, keepdim=True)
             q_c = q.unsqueeze(0) - centroid
             if float(q_c.norm(dim=-1).item()) > 1e-5:
-                q_n = F.normalize(q_c, dim=-1, eps=1e-6)[0]
+                q_n = F.normalize(q_c, dim=-1, eps=1e-8)[0]
                 tmp_scored: list[tuple[float, int]] = []
                 tmp_win: dict[int, int] = {}
                 valid_center = True
@@ -532,7 +554,7 @@ class SRGEpisodicMemoryBank(nn.Module):
                     if float(v_c.norm(dim=-1).min().item()) <= 1e-5:
                         valid_center = False
                         break
-                    v_n = F.normalize(v_c, dim=-1, eps=1e-6)
+                    v_n = F.normalize(v_c, dim=-1, eps=1e-8)
                     c_sims = torch.matmul(v_n, q_n)
                     # Same-view dual gating for view_agg="max" (P1-R3-07): winning centered view's
                     # OWN raw cosine is recorded so two separate views cannot stitch across thresholds.
@@ -573,16 +595,25 @@ class SRGEpisodicMemoryBank(nn.Module):
             else:
                 reason = "low_margin"
         top_list = scored[: max(1, int(top_k))]
-        candidates = [
-            {
-                "slot_id": sid,
-                "entity_id": rev_entity.get(sid),
-                "cosine": float(cos),
-                "raw_cosine": float(raw_by_sid[sid]),
-                "token_ids": list(span_snap.get(sid, ())),
-            }
-            for cos, sid in top_list
-        ]
+        candidates = []
+        for cos, sid in top_list:
+            w_idx = int(win_view_by_sid[sid])
+            w_raw = float(raw_sims_by_sid[sid][w_idx].item())
+            max_raw = float(raw_sims_by_sid[sid].max().item())
+            eff_raw = w_raw if view_agg == "max" else float(raw_by_sid[sid])
+            candidates.append(
+                {
+                    "slot_id": sid,
+                    "entity_id": rev_entity.get(sid),
+                    "cosine": float(cos),
+                    "penalized_score": float(cos),
+                    "raw_cosine": eff_raw,
+                    "winning_view_idx": w_idx,
+                    "winning_view_raw_cosine": w_raw,
+                    "max_raw_cosine": max_raw,
+                    "token_ids": list(span_snap.get(sid, ())),
+                }
+            )
         return {
             "matched": not abstained,
             "abstained": abstained,
@@ -590,7 +621,11 @@ class SRGEpisodicMemoryBank(nn.Module):
             "slot_id": -1 if abstained else best_sid,
             "entity_id": None if abstained else rev_entity.get(best_sid),
             "cosine": float(best_cos),
+            "penalized_score": float(best_cos),
             "raw_cosine": best_raw,
+            "winning_view_idx": int(best_view_idx),
+            "winning_view_raw_cosine": float(raw_sims_by_sid[best_sid][best_view_idx].item()),
+            "max_raw_cosine": float(raw_sims_by_sid[best_sid].max().item()),
             "margin": float(margin),
             "centered": use_centered,
             "token_ids": [] if abstained else list(span_snap.get(best_sid, ())),

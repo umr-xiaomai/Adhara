@@ -358,6 +358,8 @@ def _extract_wsv_batch(
     fa = fa.detach().cpu().float()
 
     slot_mask = torch.tensor([1.0 if ba is not None else 0.0 for ba in boxes_a], dtype=torch.float32)
+    present_before = torch.tensor([bb is not None for bb in boxes_b], dtype=torch.bool)
+    present_after = torch.tensor([ba is not None for ba in boxes_a], dtype=torch.bool)
     slot_geom = torch.tensor([compute_slot_geometry(bb, ba, w, h) for bb, ba in zip(boxes_b, boxes_a)], dtype=torch.float32)
 
     chg_map = {v: i for i, v in enumerate(label_maps["change"])}
@@ -415,6 +417,8 @@ def _extract_wsv_batch(
         "slot_before": fb,
         "slot_after": fa,
         "slot_mask": slot_mask,
+        "present_before": present_before,
+        "present_after": present_after,
         "slot_geom": slot_geom,
         "frm": torch.tensor(frm_l, dtype=torch.long),
         "to": torch.tensor(to_l, dtype=torch.long),
@@ -560,6 +564,17 @@ def run_mvp2_jepa_wsv_heads(
             f"WSV train/eval split leakage detected: overlap_pair_ids={sorted(overlap_ids)[:4]}, "
             f"overlap_image_paths={len(overlap_paths)}, overlap_image_sha256={len(overlap_hashes)}"
         )
+    input_split_audit = {
+        "train_unique_image_paths": len(tr_paths),
+        "eval_unique_image_paths": len(ev_paths),
+        "train_unique_image_sha256": len(tr_hashes),
+        "eval_unique_image_sha256": len(ev_hashes),
+        "overlap_pair_ids": 0,
+        "overlap_image_paths": 0,
+        "overlap_image_sha256": 0,
+        "train_images_manifest_sha256": hashlib.sha256("\n".join(sorted(tr_hashes)).encode("utf-8")).hexdigest(),
+        "eval_images_manifest_sha256": hashlib.sha256("\n".join(sorted(ev_hashes)).encode("utf-8")).hexdigest(),
+    }
 
     train_batches = [_extract_wsv_batch(p, brain.visual_frontend, brain.wsv_heads.label_maps) for p in train_pairs]
     eval_batches = [_extract_wsv_batch(p, brain.visual_frontend, brain.wsv_heads.label_maps) for p in eval_pairs]
@@ -586,64 +601,117 @@ def run_mvp2_jepa_wsv_heads(
         mask_only: bool = False,
         presence_only: bool = False,
         shuffle_vision: bool = False,
-    ) -> tuple[list[float], dict[str, dict[str, float]], float]:
+    ) -> tuple[list[float], dict[str, dict[str, float]], float, dict[str, Any] | None]:
         shuf_rng = random.Random(seed + 997)
+        chg_labels = list(brain.wsv_heads.label_maps["change"])
 
-        def _transform(b: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        def _apply_split_transform(split_list: list[dict[str, torch.Tensor]]) -> tuple[list[dict[str, torch.Tensor]], dict[str, Any] | None]:
             if not (zero_vision or zero_geom or mask_only or presence_only or shuffle_vision):
-                return b
-            out_b = dict(b)
-            if zero_vision or mask_only:
-                out_b["slot_before"] = torch.zeros_like(b["slot_before"])
-                out_b["slot_after"] = torch.zeros_like(b["slot_after"])
-            if presence_only:
-                # Retain ONLY scalar before/after presence indicators (zero vision & zero box coords).
-                pres_b = (b["slot_before"].abs().sum(dim=-1, keepdim=True) > 0).to(b["slot_before"].dtype)
-                pres_a = (b["slot_after"].abs().sum(dim=-1, keepdim=True) > 0).to(b["slot_after"].dtype)
-                sb = torch.zeros_like(b["slot_before"])
-                sa = torch.zeros_like(b["slot_after"])
-                sb[:, :1] = pres_b
-                sa[:, :1] = pres_a
-                out_b["slot_before"] = sb
-                out_b["slot_after"] = sa
-                out_b["slot_geom"] = torch.zeros_like(b["slot_geom"])
-                out_b["pair_dist"] = torch.zeros_like(b["pair_dist"])
-                out_b["pair_bbox_geom"] = torch.zeros_like(b["pair_bbox_geom"])
+                return split_list, None
+            out_list = [dict(b) for b in split_list]
+            shuf_audit: dict[str, Any] | None = None
             if shuffle_vision:
-                # Keep real geometry + masks intact; apply a presence-stratified fixed-point-free
-                # derangement across entities so visual features NEVER stay in place or violate masks (P1-R3-09).
-                n_e = int(b["slot_before"].shape[0])
-                if n_e > 1:
-                    pb = (b["slot_before"].abs().sum(dim=-1) > 0).tolist()
-                    pa = (b["slot_after"].abs().sum(dim=-1) > 0).tolist()
-                    strata: dict[tuple[bool, bool], list[int]] = {}
-                    for ei in range(n_e):
-                        strata.setdefault((bool(pb[ei]), bool(pa[ei])), []).append(ei)
-                    perm = list(range(n_e))
-                    for idxs in strata.values():
-                        if len(idxs) >= 2:
-                            order = list(idxs)
-                            shuf_rng.shuffle(order)
-                            # Cyclic shift guarantees zero fixed points within every stratum of size >= 2.
-                            shift = shuf_rng.randint(1, len(order) - 1)
-                            for pos_k, src_i in enumerate(order):
-                                perm[src_i] = order[(pos_k + shift) % len(order)]
-                    idx_t = torch.tensor(perm, device=b["slot_before"].device, dtype=torch.long)
-                    out_b["slot_before"] = b["slot_before"].index_select(0, idx_t)
-                    out_b["slot_after"] = b["slot_after"].index_select(0, idx_t)
-            if zero_geom:
-                out_b["slot_geom"] = torch.zeros_like(b["slot_geom"])
-                out_b["pair_dist"] = torch.zeros_like(b["pair_dist"])
-                out_b["pair_bbox_geom"] = torch.zeros_like(b["pair_bbox_geom"])
-                out_b["slot_mask"] = torch.ones_like(b["slot_mask"])
-            if mask_only:
-                out_b["slot_geom"] = torch.zeros_like(b["slot_geom"])
-                out_b["pair_dist"] = torch.zeros_like(b["pair_dist"])
-                out_b["pair_bbox_geom"] = torch.zeros_like(b["pair_bbox_geom"])
-            return out_b
+                # P1-R3-09: Split-wide cross-scene presence-stratified derangement using explicit
+                # bbox presence masks (NEVER crossing train/eval splits), eliminating per-scene singletons!
+                strata: dict[tuple[bool, bool], list[tuple[int, int]]] = {}
+                for b_idx, b in enumerate(split_list):
+                    pb_t = b.get("present_before")
+                    pa_t = b.get("present_after")
+                    if pb_t is None:
+                        pb_t = b["slot_before"].abs().sum(dim=-1) > 0
+                    if pa_t is None:
+                        pa_t = b["slot_after"].abs().sum(dim=-1) > 0
+                    pb_l = pb_t.tolist()
+                    pa_l = pa_t.tolist()
+                    for ei in range(int(b["slot_before"].shape[0])):
+                        strata.setdefault((bool(pb_l[ei]), bool(pa_l[ei])), []).append((b_idx, ei))
+                new_sb = [b["slot_before"].clone() for b in split_list]
+                new_sa = [b["slot_after"].clone() for b in split_list]
+                stratum_stats: dict[str, dict[str, int]] = {}
+                chg_total: dict[str, int] = {lbl: 0 for lbl in chg_labels}
+                chg_shuffled: dict[str, int] = {lbl: 0 for lbl in chg_labels}
+                total_entities = 0
+                total_shuffled = 0
+                total_fixed_points = 0
+                for skey, coords in strata.items():
+                    n_s = len(coords)
+                    total_entities += n_s
+                    if n_s >= 2:
+                        order = list(coords)
+                        shuf_rng.shuffle(order)
+                        shift = shuf_rng.randint(1, n_s - 1)
+                        for pos_k, (dst_b, dst_e) in enumerate(order):
+                            src_b, src_e = order[(pos_k + shift) % n_s]
+                            new_sb[dst_b][dst_e] = split_list[src_b]["slot_before"][src_e]
+                            new_sa[dst_b][dst_e] = split_list[src_b]["slot_after"][src_e]
+                            c_lbl = chg_labels[int(split_list[dst_b]["y_change"][dst_e].item())]
+                            chg_total[c_lbl] = chg_total.get(c_lbl, 0) + 1
+                            chg_shuffled[c_lbl] = chg_shuffled.get(c_lbl, 0) + 1
+                        total_shuffled += n_s
+                        stratum_stats[f"pb{int(skey[0])}_pa{int(skey[1])}"] = {"total": n_s, "shuffled": n_s, "fixed_points": 0}
+                    else:
+                        for dst_b, dst_e in coords:
+                            c_lbl = chg_labels[int(split_list[dst_b]["y_change"][dst_e].item())]
+                            chg_total[c_lbl] = chg_total.get(c_lbl, 0) + 1
+                        total_fixed_points += n_s
+                        stratum_stats[f"pb{int(skey[0])}_pa{int(skey[1])}"] = {"total": n_s, "shuffled": 0, "fixed_points": n_s}
+                for b_idx in range(len(out_list)):
+                    out_list[b_idx]["slot_before"] = new_sb[b_idx]
+                    out_list[b_idx]["slot_after"] = new_sa[b_idx]
+                shuf_audit = {
+                    "total_entities": total_entities,
+                    "shuffled_entities": total_shuffled,
+                    "fixed_points": total_fixed_points,
+                    "strata": stratum_stats,
+                    "per_change_coverage": {
+                        lbl: {
+                            "total": chg_total[lbl],
+                            "shuffled": chg_shuffled[lbl],
+                            "coverage": round(chg_shuffled[lbl] / max(1, chg_total[lbl]), 4),
+                        }
+                        for lbl in chg_labels
+                    },
+                }
+            for out_b in out_list:
+                if zero_vision or mask_only:
+                    out_b["slot_before"] = torch.zeros_like(out_b["slot_before"])
+                    out_b["slot_after"] = torch.zeros_like(out_b["slot_after"])
+                if presence_only:
+                    pb_t = out_b.get("present_before")
+                    pa_t = out_b.get("present_after")
+                    pres_b = (
+                        pb_t.unsqueeze(-1).to(out_b["slot_before"].dtype)
+                        if pb_t is not None
+                        else (out_b["slot_before"].abs().sum(dim=-1, keepdim=True) > 0).to(out_b["slot_before"].dtype)
+                    )
+                    pres_a = (
+                        pa_t.unsqueeze(-1).to(out_b["slot_after"].dtype)
+                        if pa_t is not None
+                        else (out_b["slot_after"].abs().sum(dim=-1, keepdim=True) > 0).to(out_b["slot_after"].dtype)
+                    )
+                    sb = torch.zeros_like(out_b["slot_before"])
+                    sa = torch.zeros_like(out_b["slot_after"])
+                    sb[:, :1] = pres_b
+                    sa[:, :1] = pres_a
+                    out_b["slot_before"] = sb
+                    out_b["slot_after"] = sa
+                    out_b["slot_geom"] = torch.zeros_like(out_b["slot_geom"])
+                    out_b["pair_dist"] = torch.zeros_like(out_b["pair_dist"])
+                    out_b["pair_bbox_geom"] = torch.zeros_like(out_b["pair_bbox_geom"])
+                if zero_geom:
+                    out_b["slot_geom"] = torch.zeros_like(out_b["slot_geom"])
+                    out_b["pair_dist"] = torch.zeros_like(out_b["pair_dist"])
+                    out_b["pair_bbox_geom"] = torch.zeros_like(out_b["pair_bbox_geom"])
+                    out_b["slot_mask"] = torch.ones_like(out_b["slot_mask"])
+                if mask_only:
+                    out_b["slot_geom"] = torch.zeros_like(out_b["slot_geom"])
+                    out_b["pair_dist"] = torch.zeros_like(out_b["pair_dist"])
+                    out_b["pair_bbox_geom"] = torch.zeros_like(out_b["pair_bbox_geom"])
+            return out_list, shuf_audit
 
-        tr_eff = [_transform(b) for b in tr_list]
-        ev_eff = [_transform(b) for b in ev_list]
+        tr_eff, tr_shuf_audit = _apply_split_transform(tr_list)
+        ev_eff, ev_shuf_audit = _apply_split_transform(ev_list)
+        shuf_report = {"train": tr_shuf_audit, "eval": ev_shuf_audit} if shuffle_vision else None
         all_g = torch.cat([b["slot_geom"] for b in tr_eff], dim=0)
         head_module.geom_mean.copy_(all_g.mean(dim=0).to(device))
         head_module.geom_std.copy_(all_g.std(dim=0, unbiased=False).clamp_min(1e-3).to(device))
@@ -711,9 +779,9 @@ def run_mvp2_jepa_wsv_heads(
         hm["attrs"] = {"contact_f1": af1[0], "support_f1": af1[1], "macro_f1": am, "support": attrs_support}
         if attrs_support > 0:
             f1s.append(am)
-        return hist_v, hm, round(sum(f1s) / max(1, len(f1s)), 4)
+        return hist_v, hm, round(sum(f1s) / max(1, len(f1s)), 4), shuf_report
 
-    loss_hist, head_metrics, full_mean_f1 = _train_and_eval_variant(
+    loss_hist, head_metrics, full_mean_f1, _ = _train_and_eval_variant(
         brain.wsv_heads, train_batches, eval_batches, zero_vision=False, zero_geom=False
     )
 
@@ -731,19 +799,19 @@ def run_mvp2_jepa_wsv_heads(
         m.load_state_dict({k: v.to(device) for k, v in init_sd.items()}, strict=True)
         return m
 
-    _, geom_only_heads, geom_only_f1 = _train_and_eval_variant(
+    _, geom_only_heads, geom_only_f1, _ = _train_and_eval_variant(
         _clone_fresh_heads(), train_batches, eval_batches, zero_vision=True, zero_geom=False
     )
-    _, vision_only_heads, vision_only_f1 = _train_and_eval_variant(
+    _, vision_only_heads, vision_only_f1, _ = _train_and_eval_variant(
         _clone_fresh_heads(), train_batches, eval_batches, zero_vision=False, zero_geom=True
     )
-    _, mask_only_heads, mask_only_f1 = _train_and_eval_variant(
+    _, mask_only_heads, mask_only_f1, _ = _train_and_eval_variant(
         _clone_fresh_heads(), train_batches, eval_batches, mask_only=True
     )
-    _, presence_only_heads, presence_only_f1 = _train_and_eval_variant(
+    _, presence_only_heads, presence_only_f1, _ = _train_and_eval_variant(
         _clone_fresh_heads(), train_batches, eval_batches, presence_only=True
     )
-    _, shuffled_vision_heads, shuffled_vision_f1 = _train_and_eval_variant(
+    _, shuffled_vision_heads, shuffled_vision_f1, shuffled_vision_audit = _train_and_eval_variant(
         _clone_fresh_heads(), train_batches, eval_batches, shuffle_vision=True
     )
 
@@ -757,6 +825,7 @@ def run_mvp2_jepa_wsv_heads(
         "eval_pairs": len(eval_batches),
         "train_pair_ids": train_pair_ids,
         "eval_pair_ids": eval_pair_ids,
+        "input_split_audit": input_split_audit,
         "init_weights_sha256": init_weights_sha256,
         "epochs": epochs,
         "feature_extract_sec": extract_sec,
@@ -769,7 +838,11 @@ def run_mvp2_jepa_wsv_heads(
             "vision_only_zero_geom": {"five_head_mean_macro_f1": vision_only_f1, "heads": vision_only_heads},
             "mask_only_zero_vision_and_geom": {"five_head_mean_macro_f1": mask_only_f1, "heads": mask_only_heads},
             "presence_only_before_after": {"five_head_mean_macro_f1": presence_only_f1, "heads": presence_only_heads},
-            "shuffled_vision_real_geom": {"five_head_mean_macro_f1": shuffled_vision_f1, "heads": shuffled_vision_heads},
+            "shuffled_vision_real_geom": {
+                "five_head_mean_macro_f1": shuffled_vision_f1,
+                "heads": shuffled_vision_heads,
+                "derangement_audit": shuffled_vision_audit,
+            },
         },
     }
 
@@ -797,6 +870,10 @@ def run_mvp3_t6_hard_occlusion_replay(
     with torch.no_grad():
         neural_only_bank.write_gate.bias.fill_(5.0)
     neural_only_overwrites = 0
+    neural_only_cross_entity_overwrites = 0
+    neural_only_writes = 0
+    adhara31_writes = 0
+    neural_slot_truth: dict[int, str] = {}
 
     init_entities: list[EntityState] = []
     cached_distractor_enc: dict[str, tuple[torch.Tensor, list[int]]] = {}
@@ -821,8 +898,15 @@ def run_mvp3_t6_hard_occlusion_replay(
             neural_only_collisions += 1
         neural_seen_keys.append((eid, key))
         n_res = neural_only_bank.commit_turn(h_seq, span_ids, allow_write=True)
+        neural_only_writes += 1
         if n_res.get("overwrote"):
             neural_only_overwrites += 1
+        n_sid = int(n_res.get("slot_id", -1))
+        if n_sid >= 0:
+            prev_owner = neural_slot_truth.get(n_sid)
+            if prev_owner is not None and prev_owner != eid:
+                neural_only_cross_entity_overwrites += 1
+            neural_slot_truth[n_sid] = eid
 
     pkt0 = WorldStatePacket(
         frame_ts_ms=1000,
@@ -830,8 +914,9 @@ def run_mvp3_t6_hard_occlusion_replay(
         entities=init_entities,
         horizon_margin_mm=12.0,
     )
-    # Count cross-entity evictions across ALL phases: initial registration + 500 distractors + checkpoints.
+    # Count cross-entity evictions across ALL phases with symmetric write counts (P1-R3-08).
     reg_tick = brain.step_world_tick(pkt0, commit_visible_entities=True, steps_override=2)
+    adhara31_writes += int(reg_tick.committed_entities)
     actual_cross_entity_overwrites = int(reg_tick.cross_entity_overwrites)
 
     # Pre-encode natural query hidden states once for real neural_only_bank.retrieve() Recall@1/@4.
@@ -860,13 +945,21 @@ def run_mvp3_t6_hard_occlusion_replay(
             cached_distractor_enc[d_summary] = brain._encode_text_hidden(d_summary)
         d_h, d_span = cached_distractor_enc[d_summary]
 
-        # Authoritative overwrite accounting from every single commit return dict!
+        # Authoritative symmetric overwrite accounting from every single commit return dict!
         e_res = mem.commit_entity_state(d_id, d_h, d_span, beta=1.0)
+        adhara31_writes += 1
         if e_res.get("cross_entity_overwrite"):
             actual_cross_entity_overwrites += 1
         n_res = neural_only_bank.commit_turn(d_h, d_span, allow_write=True)
+        neural_only_writes += 1
         if n_res.get("overwrote"):
             neural_only_overwrites += 1
+        n_sid = int(n_res.get("slot_id", -1))
+        if n_sid >= 0:
+            prev_owner = neural_slot_truth.get(n_sid)
+            if prev_owner is not None and prev_owner != d_id:
+                neural_only_cross_entity_overwrites += 1
+            neural_slot_truth[n_sid] = d_id
         frames_executed += 1
 
         if frame_idx in horizons:
@@ -888,7 +981,9 @@ def run_mvp3_t6_hard_occlusion_replay(
                 entities=occ_batch,
                 horizon_margin_mm=10.0,
             )
-            chk_tick = brain.step_world_tick(pkt_f, commit_visible_entities=True, steps_override=1)
+            # P1-R3-08: distractor d_id was already committed above; disable duplicate commit on checkpoint
+            # tick so Neural-only and Adhara3.1 execute strictly symmetric write counts (520 == 520)!
+            chk_tick = brain.step_world_tick(pkt_f, commit_visible_entities=False, steps_override=1)
             actual_cross_entity_overwrites += int(chk_tick.cross_entity_overwrites)
 
             # Evaluate all four distinct metrics genuinely:
@@ -945,11 +1040,16 @@ def run_mvp3_t6_hard_occlusion_replay(
 
     return {
         "tracked_entities": n_entities,
+        "unique_entities_total": n_entities + 8,
         "writable_capacity_slots": int(mem.n_writable),
+        "capacity_regime": "under_capacity_eviction" if int(mem.n_writable) < (n_entities + 8) else "over_capacity_retention",
         "neural_write_gate_bias_forced": 5.0,
         "frames_executed": frames_executed,
+        "neural_only_write_calls": neural_only_writes,
+        "adhara31_write_calls": adhara31_writes,
         "identical_template_neural_collisions_without_entity_map": neural_only_collisions,
         "neural_only_actual_overwrites": neural_only_overwrites,
+        "neural_only_cross_entity_overwrites": neural_only_cross_entity_overwrites,
         "adhara31_cross_entity_overwrites": actual_cross_entity_overwrites,
         "entity_slot_map_size": len(mem.entity_slot_map),
         "lookup_latency_ms_mean": round(sum(t_lookup) / max(1, len(t_lookup)), 4),

@@ -276,8 +276,17 @@ class SentenceChunkedTextSink(TTSStreamSink):
     def pending_text(self) -> str:
         return "".join(self._buf)
 
+    def _can_emit(self) -> bool:
+        guard = getattr(self, "_active_emit_guard", None)
+        if guard is None:
+            return True
+        return bool(guard())
+
     def on_token(self, text_delta: str) -> list[str]:
         if not text_delta:
+            return []
+        if not self._can_emit():
+            self._buf.clear()
             return []
         self._buf.append(text_delta)
         cur = "".join(self._buf)
@@ -290,6 +299,8 @@ class SentenceChunkedTextSink(TTSStreamSink):
             phrase = cur.strip()
             self._buf.clear()
             if phrase:
+                if not self._can_emit():
+                    return []
                 emitted.append(phrase)
                 self._record_phrase(phrase)
                 self.on_flush(phrase)
@@ -299,6 +310,8 @@ class SentenceChunkedTextSink(TTSStreamSink):
         phrase = "".join(self._buf).strip()
         self._buf.clear()
         if not phrase:
+            return []
+        if not self._can_emit():
             return []
         self._record_phrase(phrase)
         self.on_flush(phrase)
@@ -588,6 +601,7 @@ class DuplexSession:
         action_override: DuplexAction | None = None,
         safety_gate: Callable[[], bool] | None = None,
         safety_commit_guard: Callable[[Callable[[], Any]], tuple[bool, Any]] | None = None,
+        safety_emit_guard: Callable[[], bool] | None = None,
     ) -> DuplexTickResult:
         """Advance the full-duplex stream by one O(1) tick."""
         t0 = time.perf_counter()
@@ -674,12 +688,23 @@ class DuplexSession:
             self._reset_decoder_buffer()
             self.tts_sink.on_abort(reason)
 
-        def _guarded_commit(fn: Callable[[], Any]) -> tuple[bool, Any]:
-            if safety_commit_guard is not None:
-                return safety_commit_guard(fn)
-            if safety_gate is not None and safety_gate():
-                return False, None
-            return True, fn()
+        def _guarded_commit(fn: Callable[[], Any], *, payload: Any = None) -> tuple[bool, Any]:
+            eff_emit_guard = safety_emit_guard
+            if eff_emit_guard is None and safety_gate is not None:
+                eff_emit_guard = lambda: not bool(safety_gate())
+            prev_guard = getattr(self.tts_sink, "_active_emit_guard", None)
+            setattr(self.tts_sink, "_active_emit_guard", eff_emit_guard)
+            try:
+                if safety_commit_guard is not None:
+                    try:
+                        return safety_commit_guard(fn, payload)
+                    except TypeError:
+                        return safety_commit_guard(fn)
+                if safety_gate is not None and safety_gate():
+                    return False, None
+                return True, fn()
+            finally:
+                setattr(self.tts_sink, "_active_emit_guard", prev_guard)
 
         if action == DuplexAction.YIELD:
             _force_yield_abort("horizon_safety_hold" if safety_tripped else "user_barge_in")
@@ -687,16 +712,20 @@ class DuplexSession:
             def _commit_listen() -> list[str]:
                 flushed: list[str] = []
                 tail_utf8 = self._flush_utf8_final()
-                if tail_utf8 and self.speaking:
+                # P2-R4-01: Always finalize pending UTF-8 / TTS buffer on LISTEN even after BACKCHANNEL
+                # (where self.speaking is False) so stale text can never concatenate into the next SPEAK!
+                if tail_utf8:
                     flushed.extend(self.tts_sink.on_token(tail_utf8))
-                if self.speaking and isinstance(self.tts_sink, SentenceChunkedTextSink):
+                if isinstance(self.tts_sink, SentenceChunkedTextSink) and (
+                    self.speaking or bool(self.tts_sink.pending_text())
+                ):
                     flushed.extend(self.tts_sink.flush_remaining())
                 self.speaking = False
                 self.assistant_prev_id = DUPLEX_SILENCE_ID
                 self.assistant_prev_audio = None
                 return flushed
 
-            ok, res_flushed = _guarded_commit(_commit_listen)
+            ok, res_flushed = _guarded_commit(_commit_listen, payload=("LISTEN",))
             if ok:
                 tts_flushed.extend(res_flushed)
             else:
@@ -731,7 +760,10 @@ class DuplexSession:
                     self.assistant_prev_audio = cand_audio
                     return flushed, cand_audio
 
-                ok, res_pair = _guarded_commit(_commit_eos)
+                ok, res_pair = _guarded_commit(
+                    _commit_eos,
+                    payload=("EOS", tuple(cand_audio) if cand_audio is not None else ()),
+                )
                 if ok:
                     res_flushed, committed_audio = res_pair
                     tts_flushed.extend(res_flushed)
@@ -749,7 +781,10 @@ class DuplexSession:
                         self.assistant_prev_audio = cand_audio
                     return list(self.tts_sink.on_token(cand_text)) if cand_text else []
 
-                ok, res_flushed = _guarded_commit(_commit_speak)
+                ok, res_flushed = _guarded_commit(
+                    _commit_speak,
+                    payload=(action.name, next_id, cand_text, tuple(cand_audio) if cand_audio is not None else ()),
+                )
                 if ok:
                     emitted_id = next_id
                     emitted_text = cand_text

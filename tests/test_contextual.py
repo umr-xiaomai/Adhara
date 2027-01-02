@@ -302,7 +302,7 @@ def test_contextual_trace_records_actual_dispatch(monkeypatch):
     model.gradient_checkpointing = True
     out = model(ids, targets=ids, update_stats=True)
     assert len(model._pending_ckpt_stats) == model.config.n_steps
-    for (route, _, _), dispatch in zip(model._pending_ckpt_stats, selections, strict=True):
+    for (route, *_), dispatch in zip(model._pending_ckpt_stats, selections, strict=True):
         torch.testing.assert_close(route, dispatch)
     out["loss"].backward()
     assert len(model._pending_ckpt_stats) == model.config.n_steps

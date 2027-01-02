@@ -894,6 +894,7 @@ class AdharaSRG(nn.Module):
         fix_seq_full = bool(getattr(self, "_fixed_seq_routing", False))
         fix_seq_ids = bool(fix_seq_full or getattr(self, "_fixed_seq_ids_only", False))
         unif_seq_g = bool(fix_seq_full or getattr(self, "_uniform_seq_gates", False))
+        quota_seq = bool(getattr(self, "_quota_matched_seq_routing", False))
         seq_pair = (
             self._build_fixed_seq_routing(x_cond.shape[0], x_cond.shape[1], step_idx, x_cond.device, pos_offset=pos_offset)
             if (fix_seq_ids or unif_seq_g)
@@ -910,6 +911,7 @@ class AdharaSRG(nn.Module):
             update_balance=update_stats,
             fixed_top_idx=(seq_pair[0] if (fix_seq_ids and fixed_op_ids is None) else fixed_op_ids),
             fixed_gates=(seq_pair[1] if unif_seq_g else None),
+            exact_1a_1d=quota_seq,
             has_doc_boundary=has_doc_boundary,
             need_cache=need_cache,
         )
@@ -923,6 +925,7 @@ class AdharaSRG(nn.Module):
         fix_unit_full = bool(getattr(self, "_fixed_unit_routing", False))
         fix_unit_ids = bool(fix_unit_full or getattr(self, "_fixed_unit_ids_only", False))
         unif_unit_g = bool(fix_unit_full or getattr(self, "_uniform_unit_gates", False))
+        quota_unit = bool(getattr(self, "_quota_matched_unit_routing", False))
         fixed_u_pair = (
             self._build_fixed_unit_routing(x_for_pool.shape[0], x_for_pool.shape[1], step_idx, x_for_pool.device, pos_offset=pos_offset)
             if (fix_unit_ids or unif_unit_g)
@@ -938,6 +941,7 @@ class AdharaSRG(nn.Module):
             fixed_top_idx=(fixed_u_pair[0] if (fix_unit_ids and fixed_unit_ids is None) else fixed_unit_ids),
             fixed_gates=(fixed_u_pair[1] if unif_unit_g else None),
             fixed_valid_mask=fixed_unit_valid,
+            exact_quota_split=quota_unit,
             fixed_members=fixed_members, member_trace=execution,
             key_cache=key_cache,
             active_token_mask=active_token_mask,
@@ -1034,19 +1038,83 @@ class AdharaSRG(nn.Module):
             "k_eff": k_eff_last,
         }
 
+    _ROUTING_OVERRIDE_ATTRS: tuple[str, ...] = (
+        "_fixed_seq_routing",
+        "_fixed_unit_routing",
+        "_fixed_seq_ids_only",
+        "_fixed_unit_ids_only",
+        "_uniform_seq_gates",
+        "_uniform_unit_gates",
+        "_quota_matched_seq_routing",
+        "_quota_matched_unit_routing",
+    )
+
+    def export_routing_overrides(self) -> dict[str, bool]:
+        """Snapshot all runtime routing-override switches for exact checkpoint & FSDP persistence (P1-R3-05)."""
+        return {attr: bool(getattr(self, attr, False)) for attr in self._ROUTING_OVERRIDE_ATTRS}
+
+    def load_routing_overrides(self, overrides: dict[str, Any] | None) -> None:
+        """Restore saved routing-override switches cleanly across cold reload or FSDP unwrap."""
+        if not overrides:
+            return
+        for attr in self._ROUTING_OVERRIDE_ATTRS:
+            if attr in overrides:
+                setattr(self, attr, bool(overrides[attr]))
+
+    @staticmethod
+    def _det_hash31(pos: torch.Tensor, step_idx: int, salt: int) -> torch.Tensor:
+        """Overflow-free 31-bit deterministic causal integer mixer over (pos, step_idx, salt)."""
+        m = 0x7FFFFFFF
+        p = pos.to(torch.int64) & m
+        s = int(step_idx) & m
+        k = int(salt) & m
+        h = (((p * 73856093) ^ (s * 19349663) ^ (k * 83492791)) + ((p + 1) * (s + 3) * 26544357)) & m
+        h = (((h ^ (h >> 16)) * 45989) ^ ((h ^ (h >> 11)) * 65537)) & m
+        h = ((h ^ (h >> 15)) * 73856093) & m
+        return (h ^ (h >> 13)) & m
+
+    @classmethod
+    def _hash_uniform_k_subset(
+        cls,
+        pool_ids: torch.Tensor,
+        pos: torch.Tensor,
+        step_idx: int,
+        k_pick: int,
+        salt_base: int,
+    ) -> torch.Tensor:
+        """Exact deterministic without-replacement k-subset bijection via rank-shift decoding (zero phase/stripe lock)."""
+        n_p = int(pool_ids.numel())
+        seq_len = int(pos.numel())
+        k_eff = min(int(k_pick), n_p)
+        if k_eff <= 0:
+            return torch.empty((seq_len, 0), device=pool_ids.device, dtype=torch.long)
+        chosen_sorted: torch.Tensor | None = None
+        picked_cols: list[torch.Tensor] = []
+        for j in range(k_eff):
+            r = cls._det_hash31(pos, step_idx, salt_base + j * 1009) % (n_p - j)
+            val = r
+            if chosen_sorted is not None:
+                for col_i in range(j):
+                    val = val + (val >= chosen_sorted[:, col_i]).to(torch.int64)
+                chosen_sorted = torch.sort(torch.cat([chosen_sorted, val.unsqueeze(-1)], dim=-1), dim=-1).values
+            else:
+                chosen_sorted = val.unsqueeze(-1)
+            picked_cols.append(pool_ids[val].unsqueeze(-1))
+        return torch.cat(picked_cols, dim=-1)
+
     @torch.no_grad()
     def _build_fixed_seq_routing(
         self, bsz: int, seq_len: int, step_idx: int, device: torch.device, *, pos_offset: int = 0
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Deterministic causal input-independent balanced 1A+1D seq-op IDs + uniform gates (KV-cache consistent)."""
+        """Deterministic causal input-independent deconfounded 1A+1D seq-op IDs + uniform gates (zero A/D lock, KV-cache exact)."""
         n_a = int(self.sequence_ops.n_attn)
         n_d = int(self.sequence_ops.n_delta)
         n_tot = int(self.sequence_ops.n_total)
         k_s = min(int(self.sequence_ops.top_k), max(1, n_tot))
         pos = torch.arange(int(pos_offset), int(pos_offset) + seq_len, device=device, dtype=torch.long)
         if n_a > 0 and n_d > 0 and k_s >= 2:
-            # Always preserve hybrid 1A+1D composition on every token while rotating across all A/D ops!
-            picked: list[torch.Tensor] = []
+            # Independent salts for Attention vs Delta guarantee all n_a * n_d pairings (including A0+D1 & A1+D0)
+            # are visited uniformly with zero A==D parity lock (P1-R3-05).
             n_pick_a = min(n_a, k_s // 2)
             n_pick_d = min(n_d, k_s - n_pick_a)
             while n_pick_a + n_pick_d < k_s:
@@ -1056,22 +1124,22 @@ class AdharaSRG(nn.Module):
                     n_pick_d += 1
                 else:
                     break
-            for j in range(n_pick_a):
-                picked.append(((pos + int(step_idx) + j) % n_a).unsqueeze(-1))
-            for j in range(n_pick_d):
-                picked.append((n_a + ((pos + int(step_idx) * 3 + j) % n_d)).unsqueeze(-1))
-            idx = torch.cat(picked, dim=-1).unsqueeze(0).expand(bsz, -1, -1).contiguous()
+            a_pool = torch.arange(0, n_a, device=device, dtype=torch.long)
+            d_pool = torch.arange(n_a, n_a + n_d, device=device, dtype=torch.long)
+            a_sel = self._hash_uniform_k_subset(a_pool, pos, step_idx, n_pick_a, salt_base=101)
+            d_sel = self._hash_uniform_k_subset(d_pool, pos, step_idx, n_pick_d, salt_base=20021)
+            idx = torch.cat([a_sel, d_sel], dim=-1).unsqueeze(0).expand(bsz, -1, -1).contiguous()
         else:
-            offs = torch.arange(k_s, device=device, dtype=torch.long)
-            idx = ((pos.unsqueeze(-1) + int(step_idx) + offs.unsqueeze(0)) % max(1, n_tot)).unsqueeze(0).expand(bsz, -1, -1).contiguous()
-        gates = torch.full((bsz, seq_len, k_s), 1.0 / float(k_s), device=device, dtype=torch.float32)
+            all_pool = torch.arange(0, max(1, n_tot), device=device, dtype=torch.long)
+            idx = self._hash_uniform_k_subset(all_pool, pos, step_idx, k_s, salt_base=303).unsqueeze(0).expand(bsz, -1, -1).contiguous()
+        gates = torch.full((bsz, seq_len, idx.shape[-1]), 1.0 / float(idx.shape[-1]), device=device, dtype=torch.float32)
         return idx, gates
 
     @torch.no_grad()
     def _build_fixed_unit_routing(
         self, bsz: int, seq_len: int, step_idx: int, device: torch.device, *, pos_offset: int = 0
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Deterministic causal input-independent deconfounded unit IDs + uniform gates (disjoint coprime stripes, KV-cache consistent)."""
+        """Deterministic causal input-independent uniform k-subset unit IDs + uniform gates (zero periodicity or A/D parity lock)."""
         active = torch.cat([p.active_mask for p in self.unit_pool.pages], dim=0)
         writable = torch.cat([p.writable_mask for p in self.unit_pool.pages], dim=0)
         locked_ids = torch.nonzero(active & (~writable), as_tuple=False).squeeze(-1)
@@ -1086,27 +1154,11 @@ class AdharaSRG(nn.Module):
         if rem > 0 and n_w > k_w:
             k_w = min(n_w, k_w + rem)
         pos = torch.arange(int(pos_offset), int(pos_offset) + seq_len, device=device, dtype=torch.long)
-        primes_p = (1, 3, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59)
-        primes_s = (5, 11, 17, 23, 29, 37, 43, 53, 61, 67, 71, 73, 79, 83, 89, 97)
         parts: list[torch.Tensor] = []
-
-        def _striped_picks(pool_ids: torch.Tensor, k_pick: int, seed_shift: int) -> torch.Tensor:
-            n_p = int(pool_ids.numel())
-            cols: list[torch.Tensor] = []
-            for j in range(k_pick):
-                lo = (j * n_p) // k_pick
-                hi = ((j + 1) * n_p) // k_pick
-                span = max(1, hi - lo)
-                pp = primes_p[(j + seed_shift) % len(primes_p)]
-                ps = primes_s[(j + seed_shift) % len(primes_s)]
-                rel = lo + ((pos * pp + int(step_idx) * ps + j) % span)
-                cols.append(pool_ids[rel].unsqueeze(-1))
-            return torch.cat(cols, dim=-1)
-
         if k_l > 0:
-            parts.append(_striped_picks(locked_ids, k_l, 0))
+            parts.append(self._hash_uniform_k_subset(locked_ids, pos, step_idx, k_l, salt_base=50051))
         if k_w > 0:
-            parts.append(_striped_picks(writable_ids, k_w, 5))
+            parts.append(self._hash_uniform_k_subset(writable_ids, pos, step_idx, k_w, salt_base=90073))
         idx = torch.cat(parts, dim=-1).unsqueeze(0).expand(bsz, -1, -1).contiguous()
         gates = torch.full((bsz, seq_len, idx.shape[-1]), 1.0 / float(idx.shape[-1]), device=device, dtype=torch.float32)
         return idx, gates
@@ -1274,19 +1326,30 @@ class AdharaSRG(nn.Module):
 
         emissions = []
 
-        def advance(delta, accum, step):
+        def advance(delta, accum, step, active_mask: torch.Tensor | None = None):
             if self.aligned is None:
                 return delta, accum
             emission = F.normalize(delta.float(), dim=-1, eps=1e-6)
             if return_hidden and not use_ckpt:
                 emissions.append(emission)
             # Component 0 abstains, leaving the ordinary residual logits alone.
-            accum = accum + weights[..., step + 1:step + 2] * emission
+            # P1-R3-10: Freeze readout accumulation and transition strictly on active_mask so already-halted
+            # tokens are 100% invariant to when other tokens in the sequence/batch halt!
+            cand_accum = accum + weights[..., step + 1:step + 2] * emission
+            if active_mask is not None:
+                m3 = active_mask.unsqueeze(-1)
+                accum = torch.where(m3, cand_accum, accum)
+            else:
+                accum = cand_accum
             if step + 1 == n_steps:
-                return emission.to(delta.dtype), accum
-            # Isolate propagation from direct readout in the causal audit.
-            feedback = torch.zeros_like(emission) if ablate_feedback else emission
-            return self.aligned.transition(feedback, basis).to(delta.dtype), accum
+                next_r = emission.to(delta.dtype)
+            else:
+                # Isolate propagation from direct readout in the causal audit.
+                feedback = torch.zeros_like(emission) if ablate_feedback else emission
+                next_r = self.aligned.transition(feedback, basis).to(delta.dtype)
+            if active_mask is not None:
+                next_r = torch.where(active_mask.unsqueeze(-1), next_r, delta)
+            return next_r, accum
 
         prev_steps_cache: list[dict[str, Any] | None] = (
             kv_cache.get("steps", [None] * n_steps) if kv_cache is not None else [None] * n_steps
@@ -1589,7 +1652,7 @@ class AdharaSRG(nn.Module):
                 if record_trace and return_hidden:
                     trace_routes.append(dispatch.detach().cpu())
                 if ctx is None:
-                    routing_state, readout = advance(routing_state, readout, s)
+                    routing_state, readout = advance(routing_state, readout, s, active_mask=mor_active)
                 else:
                     old = prev_ctx[0][s] if prev_ctx and s < len(prev_ctx[0]) else None
                     extra = {}
@@ -1646,9 +1709,9 @@ class AdharaSRG(nn.Module):
                                     rem_c = prev_steps_cache[rem_s]
                                     next_steps_cache.append(rem_c if rem_c is not None else {})
                             break
-                    elif not use_cache and bsz == 1 and seq_len == 1:
-                        # Restrict mean-prob global early exit strictly to single-token requests so
-                        # future tokens or other batch items can never alter prefix compute depth (P1-R3-10).
+                    elif ctx is None and (not use_cache) and bsz == 1 and seq_len == 1:
+                        # Restrict mean-prob global early exit strictly to single-token non-contextual requests so
+                        # future tokens, prefix lengths, or batch items never alter prefix compute depth (P1-R3-10).
                         if float(h_prob.mean().item()) >= float(self.config.halt_threshold):
                             break
 
@@ -2569,17 +2632,28 @@ class AdharaSRG(nn.Module):
         target.mkdir(parents=True, exist_ok=True)
         self.config.save(target / "config.json")
         tokenizer.save(target / "tokenizer.json")
+        sd = self.state_dict()
+        ep_spans = None
+        ep_meta = None
+        if self.episodic_memory is not None:
+            # P1-R4-04: Capture episodic tensor buffers, spans, and entity/prototype metadata under one lock.
+            snap = self.episodic_memory.export_atomic_snapshot()
+            for k_ep, v_ep in snap["state_dict"].items():
+                sd[f"episodic_memory.{k_ep}"] = v_ep
+            ep_spans = snap["spans"]
+            ep_meta = snap["meta"]
         payload = {
             "format": "adhara_srg_v4" if len(self.unit_pool.bifurcation_children) else "adhara_srg_v3",
             "num_children": len(self.unit_pool.bifurcation_children),
             "online_write_trained": self.online_write_trained,
             "num_pages": self.unit_pool.num_pages,
             "int8_frozen_pages": [p.is_int8_frozen for p in self.unit_pool.pages],
-            "state_dict": self.state_dict(),
+            "routing_overrides": self.export_routing_overrides(),
+            "state_dict": sd,
         }
-        if self.episodic_memory is not None:
-            payload["episodic_spans"] = self.episodic_memory.export_spans()
-            payload["episodic_meta"] = self.episodic_memory.export_metadata()
+        if ep_spans is not None:
+            payload["episodic_spans"] = ep_spans
+            payload["episodic_meta"] = ep_meta
         torch.save(payload, target / "model.pt")
         return target
 
@@ -2625,6 +2699,7 @@ class AdharaSRG(nn.Module):
         elif payload.get("num_children", 0):
             raise ValueError("v3 checkpoints cannot contain local members")
         model.load_state_dict(payload["state_dict"], strict=True)
+        model.load_routing_overrides(payload.get("routing_overrides"))
         if model.episodic_memory is not None and "episodic_spans" in payload:
             model.episodic_memory.load_spans(payload["episodic_spans"])
         if model.episodic_memory is not None and "episodic_meta" in payload:

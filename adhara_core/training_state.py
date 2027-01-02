@@ -74,10 +74,11 @@ def wrap(model, device, parallelism: str = "ddp", *, param_dtype: torch.dtype | 
 
 
 def clip_grad_norm(network, model, max_norm: float) -> torch.Tensor:
+    eff_max = float("inf") if float(max_norm) <= 0.0 else float(max_norm)
     if is_fsdp(network):
-        return network.clip_grad_norm_(max_norm)
+        return network.clip_grad_norm_(eff_max)
     trainable = [p for p in model.parameters() if p.requires_grad]
-    return torch.nn.utils.clip_grad_norm_(trainable, max_norm)
+    return torch.nn.utils.clip_grad_norm_(trainable, eff_max)
 
 
 def full_state_dict(network, model, *, rank0_only: bool = True) -> dict[str, torch.Tensor]:
@@ -105,17 +106,18 @@ def unwrap_fsdp_model(network, model, device):
     cfg = model.config
     grad_ckpt = model.gradient_checkpointing
     was_training = model.training
-    ep_spans = model.episodic_memory.export_spans() if model.episodic_memory is not None else None
-    ep_meta = model.episodic_memory.export_metadata() if model.episodic_memory is not None else None
+    defer_stats = bool(getattr(model, "_defer_stats_to_step", False))
+    routing_overrides = model.export_routing_overrides()
+    ep_snap = model.episodic_memory.export_atomic_snapshot() if model.episodic_memory is not None else None
     fresh = AdharaSRG(cfg)
     OfflineUpdater._restore_full_snapshot(fresh, meta)
-    if fresh.episodic_memory is not None:
-        if ep_spans is not None:
-            fresh.episodic_memory.load_spans(ep_spans)
-        if ep_meta is not None:
-            fresh.episodic_memory.load_metadata(ep_meta)
+    if fresh.episodic_memory is not None and ep_snap is not None:
+        fresh.episodic_memory.load_spans(ep_snap["spans"])
+        fresh.episodic_memory.load_metadata(ep_snap["meta"])
     fresh.online_write_trained = meta["writer"]
     fresh.gradient_checkpointing = grad_ckpt
+    fresh._defer_stats_to_step = defer_stats
+    fresh.load_routing_overrides(routing_overrides)
     fresh.to(device)
     fresh.train(was_training)
     model.__dict__.clear()
@@ -346,6 +348,16 @@ def save_training(config, model, optimizer, scaler, rng, stream, step, losses, e
     if rank == 0:
         path = Path(config.checkpoint_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        ep_spans = None
+        ep_meta = None
+        if model.episodic_memory is not None:
+            # P1-R4-04: Capture episodic buffers, spans, and metadata under a single lock transaction.
+            snap = model.episodic_memory.export_atomic_snapshot()
+            if not fsdp_mode:
+                for k_ep, v_ep in snap["state_dict"].items():
+                    state_dict[f"episodic_memory.{k_ep}"] = v_ep
+            ep_spans = snap["spans"]
+            ep_meta = snap["meta"]
         payload = dict(format="srg_training_v1", config=model.config.to_dict(), settings=_settings(config),
                        world_size=world,
                        global_batch_sequences=world * int(config.batch_size) * int(config.grad_accum),
@@ -354,11 +366,12 @@ def save_training(config, model, optimizer, scaler, rng, stream, step, losses, e
                        optimizer_names=opt_names,
                        fsdp=fsdp_mode,
                        int8_frozen_pages=[p.is_int8_frozen for p in model.unit_pool.pages],
+                       routing_overrides=model.export_routing_overrides(),
                        writer=model.online_write_trained, optimizer=optim_state,
                        scaler=scaler.state_dict(), step=step, ranks=ranks, losses=losses, events=events)
-        if model.episodic_memory is not None:
-            payload["episodic_spans"] = model.episodic_memory.export_spans()
-            payload["episodic_meta"] = model.episodic_memory.export_metadata()
+        if ep_spans is not None:
+            payload["episodic_spans"] = ep_spans
+            payload["episodic_meta"] = ep_meta
         with tempfile.TemporaryDirectory(dir=path.parent) as folder:
             target = Path(folder) / "state.pt"
             with target.open("wb") as output:
@@ -384,6 +397,7 @@ def load_training(config, model, stream):
                 num_pages=payload["num_pages"],
                 num_children=payload.get("num_children", 0),
                 int8_frozen_pages=payload.get("int8_frozen_pages", [False] * int(payload["num_pages"])),
+                routing_overrides=payload.get("routing_overrides"),
                 state_dict=payload["state_dict"],
                 writer=payload.get("online_write_trained") is True,
             )
@@ -398,6 +412,7 @@ def load_training(config, model, stream):
         if SRGConfig.from_dict(state["config"]).to_dict() != model.config.to_dict():
             raise ValueError("incompatible model config for portable resume")
         OfflineUpdater._restore_full_snapshot(model, state)
+        model.load_routing_overrides(state.get("routing_overrides"))
         if model.episodic_memory is not None:
             if "episodic_spans" in state:
                 model.episodic_memory.load_spans(state["episodic_spans"])
@@ -426,6 +441,7 @@ def load_training(config, model, stream):
         elif local["cursor"] != _cursor(stream):
             raise ValueError("training data changed")
         OfflineUpdater._restore_full_snapshot(model, state)
+        model.load_routing_overrides(state.get("routing_overrides"))
         if model.episodic_memory is not None:
             if "episodic_spans" in state:
                 model.episodic_memory.load_spans(state["episodic_spans"])

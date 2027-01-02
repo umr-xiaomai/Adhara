@@ -444,6 +444,14 @@ def train_with_expansion(
         raise ValueError("halt_loss_weight must be finite and nonnegative")
     if train_cfg.grad_clip < 0.0 or not math.isfinite(train_cfg.grad_clip):
         raise ValueError("grad_clip must be finite and nonnegative")
+    if train_cfg.lr <= 0.0 or not math.isfinite(train_cfg.lr):
+        raise ValueError("lr must be finite and positive")
+    if train_cfg.min_lr < 0.0 or not math.isfinite(train_cfg.min_lr):
+        raise ValueError("min_lr must be finite and nonnegative")
+    if train_cfg.weight_decay < 0.0 or not math.isfinite(train_cfg.weight_decay):
+        raise ValueError("weight_decay must be finite and nonnegative")
+    if train_cfg.warmup_steps < 0:
+        raise ValueError("warmup_steps must be nonnegative")
     if train_cfg.checkpoint_every < 0 or (train_cfg.checkpoint_every and not train_cfg.checkpoint_path):
         raise ValueError("invalid checkpoint interval or missing path")
     if train_cfg.stop_after is not None and not 0 < train_cfg.stop_after <= train_cfg.steps:
@@ -531,6 +539,8 @@ def train_with_expansion(
                 train_cfg.lr_schedule,
                 train_cfg.decay_steps,
             )
+            if (not math.isfinite(lr)) or lr < 0.0:
+                raise ValueError(f"scheduled lr must be finite and nonnegative, got {lr!r}")
             for group in optimizer.param_groups:
                 group["lr"] = lr
 
@@ -789,6 +799,14 @@ def train_sft(
         raise ValueError("halt_loss_weight must be finite and nonnegative")
     if sft_cfg.grad_clip < 0.0 or not math.isfinite(sft_cfg.grad_clip):
         raise ValueError("grad_clip must be finite and nonnegative")
+    if sft_cfg.lr <= 0.0 or not math.isfinite(sft_cfg.lr):
+        raise ValueError("lr must be finite and positive")
+    if sft_cfg.min_lr < 0.0 or not math.isfinite(sft_cfg.min_lr):
+        raise ValueError("min_lr must be finite and nonnegative")
+    if sft_cfg.weight_decay < 0.0 or not math.isfinite(sft_cfg.weight_decay):
+        raise ValueError("weight_decay must be finite and nonnegative")
+    if sft_cfg.warmup_steps < 0:
+        raise ValueError("warmup_steps must be nonnegative")
 
     rng = random.Random(sft_cfg.seed + rank)
     random.seed(sft_cfg.seed + rank)
@@ -833,6 +851,8 @@ def train_sft(
                 sft_cfg.lr_schedule,
                 sft_cfg.decay_steps,
             )
+            if (not math.isfinite(lr)) or lr < 0.0:
+                raise ValueError(f"scheduled lr must be finite and nonnegative, got {lr!r}")
             for group in optimizer.param_groups:
                 group["lr"] = lr
 

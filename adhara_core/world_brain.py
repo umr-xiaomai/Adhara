@@ -413,6 +413,13 @@ class DeterministicPatchFrontend(nn.Module):
     def feat_dim(self) -> int:
         return self._feat_dim
 
+    @property
+    def proto_dim(self) -> int:
+        return self._feat_dim
+
+    def extract_prototype_feature(self, feat: torch.Tensor) -> torch.Tensor:
+        return feat.detach().float()
+
     @torch.no_grad()
     def _grid(self, rgb: torch.Tensor) -> torch.Tensor:
         dev = self.conv1.weight.device
@@ -518,6 +525,17 @@ class VJEPA2VisualFrontend:
     @property
     def feat_dim(self) -> int:
         return self._feat_dim
+
+    @property
+    def proto_dim(self) -> int:
+        return self._hidden_size
+
+    def extract_prototype_feature(self, feat: torch.Tensor) -> torch.Tensor:
+        """Project hybrid ``2D`` ``[roi, crop]`` features into the canonical ``D``-dim crop prototype space."""
+        t = feat.detach().float()
+        if self.mode == "hybrid" and t.shape[-1] == 2 * self._hidden_size:
+            return F.normalize(t[..., self._hidden_size :], dim=-1, eps=1e-8)
+        return t
 
     def _prep_frames(self, frames_rgb: Sequence[torch.Tensor]) -> torch.Tensor:
         resized = [
@@ -935,7 +953,8 @@ class WorldStateBus:
         self._safety_latched: bool = False
         self._safety_latch_reason: str | None = None
         self._dropped_stale_count: int = 0
-        self._staged_outputs: deque[tuple[int, Any]] = deque(maxlen=256)
+        self._next_stage_ticket: int = 1
+        self._staged_outputs: deque[tuple[int, int, Any]] = deque(maxlen=256)
 
     def _is_packet_dangerous(self, packet: WorldStatePacket) -> tuple[bool, str | None]:
         margin = float(packet.horizon_margin_mm)
@@ -950,22 +969,18 @@ class WorldStateBus:
         packet: WorldStatePacket,
         roi_features: dict[str, torch.Tensor] | None = None,
     ) -> int:
-        # Check danger & latch IMMEDIATELY before any slow GPU->CPU ROI tensor copy so safety
-        # latching is never delayed by feature transfer overhead.
-        pkt_copy = copy.deepcopy(packet)
-        is_danger, danger_reason = self._is_packet_dangerous(pkt_copy)
-        if is_danger and not pkt_copy.abstention_triggered:
-            pkt_copy.abstention_triggered = True
-            pkt_copy.abstention_reason = danger_reason
-        vec = pkt_copy.to_state_vector(self.state_dim).clone()
-        pkt_ts = int(pkt_copy.frame_ts_ms)
+        # P0-R3-01: Inspect ONLY scalar safety/timestamp fields FIRST before any slow deepcopy,
+        # state-vector construction, or GPU->CPU ROI transfer.
+        is_danger, danger_reason = self._is_packet_dangerous(packet)
+        pkt_ts = int(packet.frame_ts_ms)
         if is_danger:
+            # Latch danger & bump safety_version IMMEDIATELY under lock (O(1) scalar transaction)
+            # before deepcopy / to_state_vector / ROI copy so braking can never be delayed or failed
+            # by slow feature construction.
             with self._lock:
                 self._safety_latched = True
                 self._safety_latch_reason = danger_reason or "horizon_safety_hold"
                 self._last_danger_ts_ms = max(self._last_danger_ts_ms, pkt_ts)
-                # Freeze high-water timestamp across BOTH latest danger and any previously seen safe frame
-                # so replaying an older/equal safe frame (e.g. safe(101) after danger(99)) can NEVER clear!
                 self._danger_clear_ts_watermark = max(
                     self._danger_clear_ts_watermark,
                     self._last_danger_ts_ms,
@@ -976,33 +991,42 @@ class WorldStateBus:
                 self._last_danger_seq = self._seq
                 self._staged_outputs.clear()
                 seq_assigned = self._seq
-                updated_pkt = self._packet is None or pkt_ts >= self._last_frame_ts_ms
-                if updated_pkt:
-                    self._packet = pkt_copy
-                    self._roi_features = {}
-                    self._state_vec = vec
+                should_update_pkt = self._packet is None or pkt_ts >= self._last_frame_ts_ms
+                if should_update_pkt:
                     self._last_frame_ts_ms = pkt_ts
                 self._abstention = True
                 self._abstention_reason = self._safety_latch_reason
-            if roi_features and updated_pkt:
-                feats_cpu = {str(k): v.detach().cpu().float().clone() for k, v in roi_features.items()}
+            if should_update_pkt:
+                pkt_copy = copy.deepcopy(packet)
+                if not pkt_copy.abstention_triggered:
+                    pkt_copy.abstention_triggered = True
+                    pkt_copy.abstention_reason = danger_reason
+                vec = pkt_copy.to_state_vector(self.state_dim).clone()
+                feats_cpu = (
+                    {str(k): v.detach().cpu().float().clone() for k, v in roi_features.items()}
+                    if roi_features
+                    else {}
+                )
                 with self._lock:
                     if self._seq == seq_assigned:
+                        self._packet = pkt_copy
+                        self._state_vec = vec
                         self._roi_features = feats_cpu
             return seq_assigned
 
-        # Record starting safety version BEFORE any slow ROI copy so an in-flight safe publish
-        # that started prior to a danger event is rejected if danger arrives mid-copy (P0-R3-01).
+        # P0-R3-01: Capture starting safety version at the VERY ENTRY of safe publish BEFORE
+        # deepcopy, to_state_vector(), and ROI tensor copy so any safe frame already in-flight
+        # prior to a concurrent danger event is deterministically rejected on commit!
         with self._lock:
             pub_start_ver = self._safety_version
+        pkt_copy = copy.deepcopy(packet)
+        vec = pkt_copy.to_state_vector(self.state_dim).clone()
         feats_cpu = (
             {str(k): v.detach().cpu().float().clone() for k, v in roi_features.items()}
             if roi_features
             else {}
         )
         with self._lock:
-            # Reject if safety version changed mid-copy, OR timestamp is <= latest frame (idempotent
-            # drop prevents replaying safe(101) from clearing danger(99)!), OR <= danger watermark.
             if (
                 self._safety_version != pub_start_ver
                 or (self._packet is not None and pkt_ts <= self._last_frame_ts_ms)
@@ -1025,6 +1049,9 @@ class WorldStateBus:
         with self._lock:
             if expected_version is not None and int(expected_version) != self._safety_version:
                 return False
+            # P2-R4-02: Idempotent no-op when already clear (do not spuriously bump safety_version).
+            if not self._safety_latched and not self._abstention:
+                return True
             if self._packet is not None and self._packet.abstention_triggered:
                 return False
             if self._last_danger_seq > 0 and self._last_safe_seq <= self._last_danger_seq:
@@ -1038,35 +1065,80 @@ class WorldStateBus:
             self._safety_version += 1
             return True
 
+    def is_version_valid(self, expected_safety_version: int) -> bool:
+        """O(1) lock-minimal atomic check that no safety hold or version change has invalidated ``expected_safety_version``."""
+        with self._lock:
+            return (
+                not self._safety_latched
+                and not self._abstention
+                and self._safety_version == int(expected_safety_version)
+            )
+
+    def stage_output_ticket(self, expected_safety_version: int, payload: Any) -> int:
+        """Non-blocking, O(1) per-producer ticketed staging (returns positive ticket_id, or 0 if invalidated)."""
+        with self._lock:
+            if self._safety_latched or self._abstention or self._safety_version != int(expected_safety_version):
+                return 0
+            tid = self._next_stage_ticket
+            self._next_stage_ticket += 1
+            self._staged_outputs.append((int(expected_safety_version), tid, payload))
+            return tid
+
     def stage_output(self, expected_safety_version: int, payload: Any) -> bool:
         """Non-blocking, O(1) lock-guarded version check + bounded staging (ZERO external callbacks under lock!)."""
-        with self._lock:
-            if self._safety_latched or self._abstention or self._safety_version != int(expected_safety_version):
-                return False
-            self._staged_outputs.append((int(expected_safety_version), payload))
-            return True
+        return self.stage_output_ticket(expected_safety_version, payload) > 0
 
-    def drain_staged_outputs(self, expected_safety_version: int) -> tuple[bool, list[Any]]:
-        """Atomically pop staged outputs for ``expected_safety_version`` if safety version is still clean."""
+    def drain_staged_outputs(
+        self, expected_safety_version: int, *, ticket_id: int | None = None
+    ) -> tuple[bool, list[Any]]:
+        """Atomically pop staged outputs for ``expected_safety_version`` (optionally scoped to one ``ticket_id``).
+
+        Never deletes staged items belonging to a newer clean ``safety_version`` (P0-R4-01).
+        """
+        exp_v = int(expected_safety_version)
         with self._lock:
-            if self._safety_latched or self._abstention or self._safety_version != int(expected_safety_version):
-                self._staged_outputs.clear()
+            if self._safety_latched or self._abstention or self._safety_version != exp_v:
+                # Prune ONLY obsolete entries older than current safety_version; never wipe newer clean items!
+                cur_v = self._safety_version
+                if self._safety_latched or self._abstention:
+                    self._staged_outputs.clear()
+                else:
+                    kept = deque(
+                        (item for item in self._staged_outputs if item[0] >= cur_v and item[0] != exp_v),
+                        maxlen=self._staged_outputs.maxlen,
+                    )
+                    self._staged_outputs = kept
                 return False, []
             out: list[Any] = []
-            while self._staged_outputs and self._staged_outputs[0][0] == int(expected_safety_version):
-                out.append(self._staged_outputs.popleft()[1])
+            remaining: deque[tuple[int, int, Any]] = deque(maxlen=self._staged_outputs.maxlen)
+            for item_v, item_tid, payload in self._staged_outputs:
+                if item_v == exp_v and (ticket_id is None or item_tid == int(ticket_id)):
+                    out.append(payload)
+                else:
+                    remaining.append((item_v, item_tid, payload))
+            self._staged_outputs = remaining
             return True, out
 
     def try_commit_output(
-        self, expected_safety_version: int, commit_fn: Callable[[], Any]
+        self,
+        expected_safety_version: int,
+        commit_fn: Callable[[], Any],
+        *,
+        staged_payload: Any = None,
     ) -> tuple[bool, Any]:
-        """Verify safety latch + version WITHOUT running external callbacks under bus._lock (eliminates deadlock/blocking)."""
-        if not self.stage_output(expected_safety_version, "commit_ticket"):
+        """Stage an immutable versioned output record and commit OUTSIDE bus._lock (zero deadlock/blocking)."""
+        payload_rec = (
+            staged_payload
+            if staged_payload is not None
+            else {"kind": "duplex_output", "safety_version": int(expected_safety_version)}
+        )
+        tid = self.stage_output_ticket(expected_safety_version, payload_rec)
+        if tid <= 0:
             return False, None
-        # Execute user/TTS commit OUTSIDE bus._lock so slow sinks or BusAwareSink callbacks
-        # can NEVER deadlock or delay System-0a publish(danger)!
+        # Execute user/TTS commit OUTSIDE bus._lock; sinks receive an active emit_guard checking
+        # bus.is_version_valid(expected_safety_version) immediately prior to external on_flush().
         res = commit_fn()
-        ok, _ = self.drain_staged_outputs(expected_safety_version)
+        ok, _ = self.drain_staged_outputs(expected_safety_version, ticket_id=tid)
         if not ok:
             return False, None
         return True, res
@@ -1074,18 +1146,24 @@ class WorldStateBus:
     def snapshot_state_only(
         self,
     ) -> tuple[WorldStatePacket | None, torch.Tensor, int, int, bool]:
-        """Fast lock-minimal snapshot for System-1 chat without cloning unused ROI feature dicts."""
+        """Fast lock-minimal snapshot for System-1 chat (ZERO deepcopy or ROI cloning under bus._lock; P2-R4-03)."""
         with self._lock:
-            pkt_out = copy.deepcopy(self._packet) if self._packet is not None else None
+            pkt_ref = self._packet
             vec_out = self._state_vec.clone()
-            hold = bool(self._safety_latched or self._abstention)
-            if self._safety_latched:
-                if pkt_out is not None and not pkt_out.abstention_triggered:
-                    pkt_out.abstention_triggered = True
-                    pkt_out.abstention_reason = self._safety_latch_reason or "sticky_safety_latch"
-                if vec_out.numel() > 1:
-                    vec_out[1] = 1.0
-            return pkt_out, vec_out, self._seq, self._safety_version, hold
+            seq = self._seq
+            ver = self._safety_version
+            latched = self._safety_latched
+            latch_reason = self._safety_latch_reason
+            hold = bool(latched or self._abstention)
+        # Perform packet deepcopy OUTSIDE bus._lock (self._packet is never mutated in-place after publish).
+        pkt_out = copy.deepcopy(pkt_ref) if pkt_ref is not None else None
+        if latched:
+            if pkt_out is not None and not pkt_out.abstention_triggered:
+                pkt_out.abstention_triggered = True
+                pkt_out.abstention_reason = latch_reason or "sticky_safety_latch"
+            if vec_out.numel() > 1:
+                vec_out[1] = 1.0
+        return pkt_out, vec_out, seq, ver, hold
 
     def snapshot_with_version(
         self,
@@ -1169,23 +1247,42 @@ class Adhara31WorldBrain:
         self.tts_sink = SentenceChunkedTextSink()
         self.duplex_session = DuplexSession(self.srg, self.tokenizer, tts_sink=self.tts_sink)
         self._pending_user_tokens: deque[int] = deque(maxlen=512)
+        self._pending_raw_user_texts: deque[str] = deque(maxlen=64)
         self.step_counter = 0
 
     def reset_session(self) -> None:
         """Reset both duplex KV/audio state and pending user-token FIFO cleanly."""
         self.duplex_session.reset()
         self._pending_user_tokens.clear()
+        self._pending_raw_user_texts.clear()
+
+    def _defer_user_text_fast(self, user_text: str) -> None:
+        """O(1) zero-tokenization deferral used on emergency safety YIELD ticks (P2-R4-04)."""
+        if user_text:
+            self._pending_raw_user_texts.append(str(user_text))
 
     def _enqueue_user_text(self, user_text: str) -> None:
         """Append incoming user tokens up to queue capacity without silently evicting unread head tokens."""
-        if not user_text:
-            return
+        while self._pending_raw_user_texts:
+            raw = self._pending_raw_user_texts.popleft()
+            self._enqueue_single_text(raw)
+        if user_text:
+            self._enqueue_single_text(user_text)
+
+    def _enqueue_single_text(self, user_text: str) -> None:
         cap = self._pending_user_tokens.maxlen
         encoded = self.tokenizer.encode(user_text, allow_special=False)
         for tok_id in encoded:
             if cap is not None and len(self._pending_user_tokens) >= cap:
                 break
             self._pending_user_tokens.append(int(tok_id))
+
+    def _project_visual_prototype(self, visual_feature: torch.Tensor) -> torch.Tensor:
+        """Normalize frontend-specific ROI vectors (e.g. V-JEPA 2 hybrid 2D) into canonical prototype dim."""
+        proj = getattr(self.visual_frontend, "extract_prototype_feature", None)
+        if callable(proj):
+            return proj(visual_feature)
+        return visual_feature
 
     def _next_user_token_id(self, user_text: str) -> int:
         """Enqueue multi-token user utterances into a bounded FIFO and stream 1 token per 80 ms tick."""
@@ -1225,11 +1322,12 @@ class Adhara31WorldBrain:
         h_seq, span_ids = self._encode_text_hidden(summary)
         # Single atomic lock transaction: commit entity slot AND attach visual prototype together
         # so concurrent writers can never swap slots between calls (P1-11).
+        proto = self._project_visual_prototype(visual_feature)
         res = self.srg.episodic_memory.commit_entity_state(
             track_id,
             h_seq,
             span_ids,
-            visual_prototype=visual_feature,
+            visual_prototype=proto,
             append_visual_prototype=bool(append_view),
             max_visual_views=int(max_views),
             beta=1.0,
@@ -1271,7 +1369,7 @@ class Adhara31WorldBrain:
         assert self.srg.episodic_memory is not None
         return self.srg.episodic_memory.add_entity_visual_view(
             str(track_id),
-            visual_feature,
+            self._project_visual_prototype(visual_feature),
             max_views=int(max_views),
         )
 
@@ -1291,7 +1389,7 @@ class Adhara31WorldBrain:
         """Match an unseen/OOD visual crop vector against registered 1-shot prototypes."""
         assert self.srg.episodic_memory is not None
         match = self.srg.episodic_memory.match_visual_prototype(
-            visual_feature,
+            self._project_visual_prototype(visual_feature),
             top_k=top_k,
             min_cosine=min_cosine,
             min_margin=min_margin,
@@ -1465,11 +1563,11 @@ class Adhara31WorldBrain:
         # Red Line #3: Execute immediate safety YIELD BEFORE any OOD lookup or memory lock wait
         # so emergency braking is NEVER delayed by GPU sync or _mem_lock contention (P0-R3-03).
         if safe_hold and safety_reflex_shortcircuit:
-            self._enqueue_user_text(user_text)
             sys0_done = time.perf_counter()
             duplex_res = self.duplex_session.force_safety_yield(
                 reason=packet.abstention_reason or "horizon_1mm_abstention",
             )
+            self._defer_user_text_fast(user_text)
             # Optional read-only OOD visual prototype lookup AFTER safety YIELD completes,
             # without mutating the caller's packet in-place (P2-R3-02).
             if roi_features is not None:
@@ -1494,26 +1592,35 @@ class Adhara31WorldBrain:
             )
 
         # Normal (non-hold) read-only OOD lookup + Track A/B deterministic entity state persistence
+        # without mutating the caller's packet entities in-place (P2-R3-02).
         for ent in packet.entities:
             feat = roi_features.get(ent.track_id) if roi_features is not None else None
+            resolved_note = ent.note
             if ent.unknown_ood and feat is not None:
                 m = self.identify_object(feat, min_cosine=ood_min_cosine, min_margin=ood_min_margin)
                 ood_matches[ent.track_id] = m
                 if m["matched"]:
-                    ent.unknown_ood = False
-                    ent.note = m["decoded_text"]
+                    resolved_note = m["decoded_text"]
 
             # Never wipe a previously stored host/pose OR allocate a new empty occluded record
             # (which could evict valid tracked entities) when an entity is occluded without host info.
             if commit_visible_entities and (ent.present_after or ent.host_id or ent.occluded):
                 if ent.occluded and not ent.host_id:
                     continue
-                h_seq, span_ids = self._encode_text_hidden(ent.to_summary_text())
+                summary_txt = ent.to_summary_text()
+                if resolved_note and resolved_note != ent.note:
+                    summary_txt = f"{summary_txt} | note={resolved_note}"
+                h_seq, span_ids = self._encode_text_hidden(summary_txt)
+                proto_feat = (
+                    self._project_visual_prototype(feat)
+                    if (feat is not None and ent.present_after)
+                    else None
+                )
                 res = self.srg.episodic_memory.commit_entity_state(
                     ent.track_id,
                     h_seq,
                     span_ids,
-                    visual_prototype=feat if (feat is not None and ent.present_after) else None,
+                    visual_prototype=proto_feat,
                     append_visual_prototype=True,
                     beta=1.0,
                 )
@@ -1586,10 +1693,10 @@ class Adhara31WorldBrain:
             or float(pkt.horizon_margin_mm) <= float(self.horizon_guard.safety_margin_mm)
         )
         if safe_hold and safety_reflex_shortcircuit:
-            self._enqueue_user_text(user_text)
             duplex_res = self.duplex_session.force_safety_yield(
                 reason=bus.abstention_reason or pkt.abstention_reason or "horizon_1mm_abstention",
             )
+            self._defer_user_text_fast(user_text)
             self.step_counter += 1
             return WorldBrainTickResult(
                 packet=pkt,
@@ -1604,13 +1711,16 @@ class Adhara31WorldBrain:
             )
         user_tok_id = self._next_user_token_id(user_text)
 
-        # Atomic versioned safety gate + non-blocking commit guard (external TTS sinks NEVER run
-        # inside bus._lock, eliminating self-deadlock and System-0a danger blocking; P0-R3-02/03).
+        # Atomic versioned safety gate + non-blocking commit guard + pre-flush emit guard so external
+        # TTS on_flush() NEVER fires after danger latches AND never blocks System-0a (P0-R4-01).
         def _bus_tripped() -> bool:
-            return bool(bus.is_safe_hold or bus.safety_version != pre_safety_ver)
+            return not bus.is_version_valid(pre_safety_ver)
 
-        def _commit_guard(fn: Callable[[], Any]) -> tuple[bool, Any]:
-            return bus.try_commit_output(pre_safety_ver, fn)
+        def _bus_emit_valid() -> bool:
+            return bus.is_version_valid(pre_safety_ver)
+
+        def _commit_guard(fn: Callable[[], Any], payload: Any = None) -> tuple[bool, Any]:
+            return bus.try_commit_output(pre_safety_ver, fn, staged_payload=payload)
 
         duplex_res = self.duplex_session.step(
             user_token_id=user_tok_id,
@@ -1620,6 +1730,7 @@ class Adhara31WorldBrain:
             steps_override=steps_override,
             safety_gate=_bus_tripped,
             safety_commit_guard=_commit_guard,
+            safety_emit_guard=_bus_emit_valid,
         )
         tripped_mid_tick = bool(safe_hold or bus.is_safe_hold or bus.safety_version != pre_safety_ver)
         if tripped_mid_tick and duplex_res.action != DuplexAction.YIELD:

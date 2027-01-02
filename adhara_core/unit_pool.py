@@ -1181,6 +1181,7 @@ class PagedUnitPool(nn.Module):
         fixed_top_idx: torch.Tensor | None = None,
         fixed_gates: torch.Tensor | None = None,
         fixed_valid_mask: torch.Tensor | None = None,
+        exact_quota_split: bool = False,
         fixed_members: torch.Tensor | None = None,
         member_trace: list | None = None,
         key_cache: list[torch.Tensor] | None = None,
@@ -1258,8 +1259,9 @@ class PagedUnitPool(nn.Module):
                         eff_damping,
                     )
                     # Anti-starvation twin tie-breaking: pure raw_cos at step 0 (progress=0 -> zero shock),
-                    # smoothly incorporating balance_bias so skewed half-space twins never starve dead.
-                    bal_scale = (self.pair_balance_weight * self.routing_temp) * pair_progress
+                    # ramping smoothly during [0, 0.5] and holding constant on [0.5, 1.0] so progress ticks
+                    # across the 0.50 -> 0.51 unlock boundary never induce artificial winner flips (P1-R3-01).
+                    bal_scale = (self.pair_balance_weight * self.routing_temp) * (pair_progress * 2.0).clamp(0.0, 1.0)
                     twin_score = raw_cos + (bal_scale * all_bias).view(1, 1, total_slots)
                     paired_twin_score = twin_score.index_select(-1, pair_idx)
                     idx_arange = torch.arange(total_slots, device=device)
@@ -1311,33 +1313,48 @@ class PagedUnitPool(nn.Module):
                 k_w = min(self.top_k_writable, n_writable_act, max(0, k_eff - 1))
 
                 if k_w > 0 and n_locked_act > 0:
-                    w_scores = scores.index_select(-1, writable_indices)
-                    w_floor_scores = (
-                        w_scores.masked_fill(soft_mask.index_select(-1, writable_indices), float("-inf"))
-                        if soft_mask is not None
-                        else w_scores
-                    )
-                    w_vals, rel_w = torch.topk(w_floor_scores, k=k_w, dim=-1)
-                    w_valid = torch.isfinite(w_vals)
-                    top_w = writable_indices[rel_w]
-                    row_max = torch.where(
-                        torch.isfinite(scores), scores, torch.full_like(scores, -1e9)
-                    ).max(dim=-1, keepdim=True).values
-                    rank_scores = scores.clone()
-                    boosted = row_max + 1e5 + w_vals.clamp(-1e4, 1e4)
-                    orig_w = scores.gather(-1, top_w)
-                    rank_scores.scatter_(-1, top_w, torch.where(w_valid, boosted, orig_w))
-                    top_rank, top_idx = torch.topk(rank_scores, k=k_eff, dim=-1)
-                    valid_sel = torch.isfinite(top_rank)
+                    if exact_quota_split:
+                        # Strict quota-matched dynamic routing (exact k_l locked + k_w writable, P1-R3-05).
+                        locked_indices = torch.nonzero(all_active & (~all_writable), as_tuple=False).squeeze(-1)
+                        k_l = min(k_eff - k_w, int(locked_indices.numel()))
+                        l_scores = scores.index_select(-1, locked_indices)
+                        w_scores = scores.index_select(-1, writable_indices)
+                        l_vals, rel_l = torch.topk(l_scores, k=k_l, dim=-1)
+                        w_vals, rel_w = torch.topk(w_scores, k=k_w, dim=-1)
+                        top_idx = torch.cat([locked_indices[rel_l], writable_indices[rel_w]], dim=-1)
+                        top_rank = torch.cat([l_vals, w_vals], dim=-1)
+                        valid_sel = torch.isfinite(top_rank)
+                    else:
+                        w_scores = scores.index_select(-1, writable_indices)
+                        w_floor_scores = (
+                            w_scores.masked_fill(soft_mask.index_select(-1, writable_indices), float("-inf"))
+                            if soft_mask is not None
+                            else w_scores
+                        )
+                        w_vals, rel_w = torch.topk(w_floor_scores, k=k_w, dim=-1)
+                        w_valid = torch.isfinite(w_vals)
+                        top_w = writable_indices[rel_w]
+                        row_max = torch.where(
+                            torch.isfinite(scores), scores, torch.full_like(scores, -1e9)
+                        ).max(dim=-1, keepdim=True).values
+                        rank_scores = scores.clone()
+                        boosted = row_max + 1e5 + w_vals.clamp(-1e4, 1e4)
+                        orig_w = scores.gather(-1, top_w)
+                        rank_scores.scatter_(-1, top_w, torch.where(w_valid, boosted, orig_w))
+                        top_rank, top_idx = torch.topk(rank_scores, k=k_eff, dim=-1)
+                        valid_sel = torch.isfinite(top_rank)
                 else:
                     top_rank, top_idx = torch.topk(scores, k=k_eff, dim=-1)
                     valid_sel = torch.isfinite(top_rank)
 
         # Decoupled local sigmoid gates (invariant to total page count), with C^0 continuous
-        # losing-twin gate ramp (0 at progress=0.5 -> 1 at progress=1.0) and exact 0.0 mask
-        # on any -inf padding slot when fewer than k_eff finite units exist for a token.
+        # losing-twin gate ramp across the unlock phase (progress 0.5 -> 1.0, for fixed winner)
+        # and exact 0.0 mask on any invalid / -inf padding slot across BOTH dynamic and fixed gates (P1-R3-02).
         if fixed_gates is not None:
-            norm_gates = fixed_gates.to(device=device, dtype=torch.float32)
+            raw_fixed = fixed_gates.to(device=device, dtype=torch.float32)
+            raw_fixed = torch.where(valid_sel, raw_fixed, torch.zeros_like(raw_fixed))
+            denom = raw_fixed.sum(dim=-1, keepdim=True)
+            norm_gates = torch.where(denom > 0.0, raw_fixed / denom.clamp(min=1e-6), torch.zeros_like(raw_fixed))
         else:
             top_raw = torch.gather(raw_cos, dim=-1, index=top_idx)
             raw_gates = torch.sigmoid(top_raw / self.routing_temp)
@@ -1371,7 +1388,9 @@ class PagedUnitPool(nn.Module):
             dx, dr = reference_dispatch(
                 self, x_flat, members.reshape_as(top_idx_flat), gates_flat, ablate_transitions, slot_overrides, seq_len)
             if update_stats:
-                self._update_balance_and_variance_axes(routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active)
+                self._update_balance_and_variance_axes(
+                    routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active, valid_mask=valid_sel.detach()
+                )
             return dx.view(bsz, seq_len, -1), dr.view(bsz, seq_len, -1), next_damping, top_idx, norm_gates
         if self.config.fast_dispatch and slot_overrides is None:
             if active_token_mask is not None:
@@ -1400,7 +1419,9 @@ class PagedUnitPool(nn.Module):
                     x_flat, members.reshape_as(top_idx_flat), gates_flat, ablate_transitions, packed_weights=packed_weights
                 )
             if update_stats:
-                self._update_balance_and_variance_axes(routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active)
+                self._update_balance_and_variance_axes(
+                    routing_state.detach(), top_idx.detach(), all_keys.detach(), n_active, valid_mask=valid_sel.detach()
+                )
             return (dx.view(bsz, seq_len, -1), dr.view(bsz, seq_len, -1), next_damping, top_idx, norm_gates)
 
         k_sel = top_idx_flat.shape[-1]

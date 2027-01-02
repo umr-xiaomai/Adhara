@@ -1134,6 +1134,7 @@ class SequenceOpPool(nn.Module):
         update_balance: bool = False,
         fixed_top_idx: torch.Tensor | None = None,
         fixed_gates: torch.Tensor | None = None,
+        exact_1a_1d: bool = False,
         has_doc_boundary: bool | None = None,
         need_cache: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any], torch.Tensor]:
@@ -1169,7 +1170,21 @@ class SequenceOpPool(nn.Module):
                     + self.balance_bias.view(1, 1, self.n_total)
                     - self.revisit_damping * op_damping.float()
                 )
-                _, top_idx = torch.topk(scores, k=self.top_k, dim=-1)
+                if exact_1a_1d and self.n_attn > 0 and self.n_delta > 0 and self.top_k >= 2:
+                    n_pick_a = min(self.n_attn, self.top_k // 2)
+                    n_pick_d = min(self.n_delta, self.top_k - n_pick_a)
+                    while n_pick_a + n_pick_d < self.top_k:
+                        if n_pick_a < self.n_attn:
+                            n_pick_a += 1
+                        elif n_pick_d < self.n_delta:
+                            n_pick_d += 1
+                        else:
+                            break
+                    _, top_a = torch.topk(scores[..., : self.n_attn], k=n_pick_a, dim=-1)
+                    _, top_d = torch.topk(scores[..., self.n_attn :], k=n_pick_d, dim=-1)
+                    top_idx = torch.cat([top_a, top_d + self.n_attn], dim=-1)
+                else:
+                    _, top_idx = torch.topk(scores, k=self.top_k, dim=-1)
 
         if fixed_gates is not None:
             norm_gates = fixed_gates.to(device=x.device, dtype=torch.float32)
