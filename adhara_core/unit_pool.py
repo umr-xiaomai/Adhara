@@ -148,6 +148,8 @@ class UnitPage(nn.Module):
             writable_mask[act - w_cnt : act] = True
         self.register_buffer("writable_mask", writable_mask)
         self.register_buffer("paired_global_id", torch.full((self.page_size,), -1, dtype=torch.long))
+        self.register_buffer("pair_ttl", torch.zeros(self.page_size, dtype=torch.int32))
+        self.register_buffer("pair_max_ttl", torch.zeros(self.page_size, dtype=torch.int32))
 
         self._reset_weights()
         self.span = SpanRows(config) if config and config.span_top_k else None
@@ -185,6 +187,26 @@ class UnitPage(nn.Module):
             if cur.dtype in (torch.float16, torch.bfloat16):
                 setattr(self, name, old.to(device=cur.device, dtype=torch.float32))
         return self
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        # Backward compatibility: legacy checkpoints without pair_ttl / pair_max_ttl default to 0 (cosine-only unbinding).
+        for buf_name in ("pair_ttl", "pair_max_ttl"):
+            key = f"{prefix}{buf_name}"
+            if key in missing_keys:
+                missing_keys.remove(key)
+                getattr(self, buf_name).zero_()
 
     @staticmethod
     def _quantize_per_unit(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -320,9 +342,13 @@ class PagedUnitPool(nn.Module):
         self.revisit_damping = float(config.revisit_damping)
         self.balance_lr = float(config.balance_lr)
         self.pair_cos_threshold = float(config.pair_cos_threshold)
+        self.pair_weight_cos_threshold = float(config.pair_weight_cos_threshold)
+        self.pair_unbind_steps = int(config.pair_unbind_steps)
+        self.pair_balance_weight = float(config.pair_balance_weight)
         self.split_epsilon = float(config.split_epsilon)
         self.axis_lr = float(config.axis_lr)
         self.n_steps = int(config.n_steps)
+        self.register_buffer("pair_flush_step", torch.zeros(1, dtype=torch.int64))
 
         pages: list[UnitPage] = []
         remaining_writable = int(config.writable_slots)
@@ -360,6 +386,24 @@ class PagedUnitPool(nn.Module):
         self.bifurcation_children = BifurcationChildren(config, pages[0].k_in)
         self._span_index = {}
         self._meta_cache: tuple[Any, ...] | None = None
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        key = f"{prefix}pair_flush_step"
+        if key in missing_keys:
+            missing_keys.remove(key)
+            self.pair_flush_step.zero_()
 
     def split_bifurcation(self, source_member_id, direction, threshold):
         """Return the negative ID of a new local member. Root IDs are nonnegative."""
@@ -635,6 +679,81 @@ class PagedUnitPool(nn.Module):
             self._meta_cache = (stamp, (all_active, all_pairs, all_writable, writable_indices, counts_meta))
         return all_keys, all_bias, all_active, all_pairs, all_writable, writable_indices, counts_meta
 
+    @torch.no_grad()
+    def flush_diverged_pairs(self, *, all_keys: torch.Tensor | None = None) -> int:
+        """Unbind paired twins whose keys or output weights specialized, or whose TTL expired.
+
+        Safe to call outside autograd (including under FSDP when unsharded ``all_keys`` are
+        provided or local parameter shards are 1D/empty), preventing long-term pair lock-in
+        and parent starvation across consecutive SSE expansions.
+        """
+        all_pairs = torch.cat([p.paired_global_id for p in self.pages], dim=0)
+        total = int(all_pairs.shape[0])
+        valid = torch.nonzero((all_pairs >= 0) & (all_pairs < total), as_tuple=False).flatten()
+        if valid.numel() == 0:
+            return 0
+        keys_ok = all_keys is not None and all_keys.ndim == 2 and all_keys.shape == (total, self.d_routing)
+        if not keys_ok:
+            if all(p.k_in.ndim == 2 and p.k_in.shape == (self.page_size, self.d_routing) for p in self.pages):
+                all_keys = torch.cat(
+                    [F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.pages], dim=0
+                )
+                keys_ok = True
+            else:
+                all_keys = None
+        all_ttl = torch.cat([p.pair_ttl for p in self.pages], dim=0)
+        all_max_ttl = torch.cat([p.pair_max_ttl for p in self.pages], dim=0)
+
+        unbound = 0
+        for a in valid.tolist():
+            b = int(all_pairs[a].item())
+            if b < 0 or b >= total or int(all_pairs[b].item()) != a:
+                p_a, l_a = divmod(a, self.page_size)
+                self.pages[p_a].paired_global_id[l_a] = -1
+                self.pages[p_a].pair_ttl[l_a] = 0
+                self.pages[p_a].pair_max_ttl[l_a] = 0
+                unbound += 1
+                continue
+            if b <= a:
+                continue
+            max_t = max(int(all_max_ttl[a].item()), int(all_max_ttl[b].item()))
+            cur_t = min(int(all_ttl[a].item()), int(all_ttl[b].item()))
+            cos_k = float((all_keys[a] * all_keys[b]).sum().item()) if (keys_ok and all_keys is not None) else 1.0
+            should_unbind = (keys_ok and cos_k <= self.pair_cos_threshold) or (max_t > 0 and cur_t <= 0)
+            if not should_unbind and max_t > 0 and self.pair_weight_cos_threshold < 1.0:
+                p_a, l_a = divmod(a, self.page_size)
+                p_b, l_b = divmod(b, self.page_size)
+                pg_a, pg_b = self.pages[p_a], self.pages[p_b]
+                v_ready = (
+                    not pg_a.is_int8_frozen
+                    and not pg_b.is_int8_frozen
+                    and pg_a.V is not None
+                    and pg_b.V is not None
+                    and pg_a.V.ndim == 3
+                    and pg_b.V.ndim == 3
+                    and pg_a.V.shape[0] == self.page_size
+                    and pg_b.V.shape[0] == self.page_size
+                )
+                if v_ready:
+                    va = pg_a.V.data[l_a].float().reshape(-1)
+                    vb = pg_b.V.data[l_b].float().reshape(-1)
+                    cos_v = float(F.cosine_similarity(va, vb, dim=0, eps=1e-6).item())
+                    if cos_v <= self.pair_weight_cos_threshold:
+                        should_unbind = True
+            if should_unbind:
+                p_a, l_a = divmod(a, self.page_size)
+                p_b, l_b = divmod(b, self.page_size)
+                self.pages[p_a].paired_global_id[l_a] = -1
+                self.pages[p_a].pair_ttl[l_a] = 0
+                self.pages[p_a].pair_max_ttl[l_a] = 0
+                self.pages[p_b].paired_global_id[l_b] = -1
+                self.pages[p_b].pair_ttl[l_b] = 0
+                self.pages[p_b].pair_max_ttl[l_b] = 0
+                unbound += 1
+        if unbound > 0:
+            self._meta_cache = None
+        return unbound
+
     def _resolve_exclusion_pairs(
         self,
         all_keys: torch.Tensor,
@@ -659,7 +778,11 @@ class PagedUnitPool(nn.Module):
                 p_a, l_a = divmod(a_t, self.page_size)
                 p_b, l_b = divmod(b, self.page_size)
                 self.pages[p_a].paired_global_id[l_a] = -1
+                self.pages[p_a].pair_ttl[l_a] = 0
+                self.pages[p_a].pair_max_ttl[l_a] = 0
                 self.pages[p_b].paired_global_id[l_b] = -1
+                self.pages[p_b].pair_ttl[l_b] = 0
+                self.pages[p_b].pair_max_ttl[l_b] = 0
         return pairs
 
     def _selected_weights(self, gid, dtype, *, need_e: bool = True):
@@ -1096,39 +1219,59 @@ class PagedUnitPool(nn.Module):
                     k_ov = F.normalize(ov["k"].float(), p=2.0, dim=-1, eps=1e-6)
                     raw_cos[:, :, gid] = torch.einsum("btd,bd->bt", routing_state.float(), k_ov)
 
-        # 100% Vectorized Paired Exclusion & coupled revisit damping (O(1) kernels for any page count)
+        # 100% Vectorized Paired Exclusion with continuous TTL gate annealing & read-only forward semantics
         has_pair = (all_pairs >= 0) & (all_pairs < total_slots)
         active_pair: torch.Tensor | None = None
         pair_idx: torch.Tensor | None = None
+        pair_progress: torch.Tensor | None = None
+        loses_pair: torch.Tensor | None = None
         eff_damping = unit_damping.float()
+        n_writable_act, n_locked_act, paired = counts_meta
+        with torch.no_grad():
+            if paired:
+                pair_idx = all_pairs.clamp(0, total_slots - 1)
+                cos_pairs = (all_keys * all_keys.index_select(0, pair_idx)).sum(dim=-1)
+                all_ttl = torch.cat([p.pair_ttl for p in self.pages], dim=0)
+                all_max_ttl = torch.cat([p.pair_max_ttl for p in self.pages], dim=0)
+                ttl_sym = torch.minimum(all_ttl, all_ttl.index_select(0, pair_idx))
+                max_ttl_sym = torch.maximum(all_max_ttl, all_max_ttl.index_select(0, pair_idx))
+                ttl_alive = (max_ttl_sym <= 0) | (ttl_sym > 0)
+                active_pair = has_pair & (cos_pairs > self.pair_cos_threshold) & ttl_alive
+                if bool(active_pair.any()):
+                    pair_progress = torch.where(
+                        max_ttl_sym > 0,
+                        (1.0 - ttl_sym.float() / max_ttl_sym.clamp(min=1).float()).clamp(0.0, 1.0),
+                        torch.zeros_like(cos_pairs),
+                    )
+                    paired_damp = eff_damping.index_select(-1, pair_idx)
+                    max_damp = torch.maximum(eff_damping, paired_damp)
+                    # Full damping coupling at progress=0 (exact Step-0 zero-shock), relaxing smoothly to 0.
+                    coupled_damp = eff_damping + (1.0 - pair_progress.view(1, 1, total_slots)) * (max_damp - eff_damping)
+                    eff_damping = torch.where(
+                        active_pair.view(1, 1, total_slots),
+                        coupled_damp,
+                        eff_damping,
+                    )
+                    # Anti-starvation twin tie-breaking: pure raw_cos at step 0 (progress=0 -> zero shock),
+                    # smoothly incorporating balance_bias so skewed half-space twins never starve dead.
+                    bal_scale = (self.pair_balance_weight * self.routing_temp) * pair_progress
+                    twin_score = raw_cos + (bal_scale * all_bias).view(1, 1, total_slots)
+                    paired_twin_score = twin_score.index_select(-1, pair_idx)
+                    idx_arange = torch.arange(total_slots, device=device)
+                    loses_pair = active_pair.view(1, 1, total_slots) & (
+                        (twin_score < paired_twin_score)
+                        | ((twin_score == paired_twin_score) & (idx_arange > pair_idx).view(1, 1, total_slots))
+                    )
+                else:
+                    active_pair = None
+
         if fixed_top_idx is not None:
             top_idx = fixed_top_idx
-            n_active = counts_meta[0] + counts_meta[1] if update_stats else total_slots
+            n_active = n_writable_act + n_locked_act if update_stats else total_slots
         else:
-            grad_on = torch.is_grad_enabled()
             with torch.no_grad():
                 active_writable_mask = all_active & all_writable
                 active_locked_mask = all_active & (~all_writable)
-                n_writable_act, n_locked_act, paired = counts_meta
-                if paired:
-                    pair_idx = all_pairs.clamp(0, total_slots - 1)
-                    cos_pairs = (all_keys * all_keys.index_select(0, pair_idx)).sum(dim=-1)
-                    active_pair = has_pair & (cos_pairs > self.pair_cos_threshold)
-                    diverged = has_pair & (~active_pair)
-                    if bool(diverged.any()) and not grad_on and (self.training or not self.config.max_bifurcation_children):
-                        for p_idx, pg in enumerate(self.pages):
-                            lo = p_idx * self.page_size
-                            hi = lo + self.page_size
-                            pg.paired_global_id.masked_fill_(diverged[lo:hi], -1)
-                    if bool(active_pair.any()):
-                        paired_damp = eff_damping.index_select(-1, pair_idx)
-                        eff_damping = torch.where(
-                            active_pair.view(1, 1, total_slots),
-                            torch.maximum(eff_damping, paired_damp),
-                            eff_damping,
-                        )
-                    else:
-                        active_pair = None
 
                 scores = (
                     raw_cos / self.routing_temp
@@ -1137,13 +1280,16 @@ class PagedUnitPool(nn.Module):
                 )
                 scores = scores.masked_fill(~all_active.view(1, 1, total_slots), float("-inf"))
 
-                if active_pair is not None and pair_idx is not None:
-                    paired_cos = raw_cos.index_select(-1, pair_idx)
-                    idx_arange = torch.arange(total_slots, device=device)
-                    loses_pair = active_pair.view(1, 1, total_slots) & (
-                        (raw_cos < paired_cos) | ((raw_cos == paired_cos) & (idx_arange > pair_idx).view(1, 1, total_slots))
-                    )
-                    scores = scores.masked_fill(loses_pair, float("-inf"))
+                if active_pair is not None and loses_pair is not None and pair_progress is not None:
+                    # Hard -inf exclusion during first half of TTL (exact Step-0 zero-shock & initial specialization),
+                    # then smooth linear score-penalty decay + continuous gate ramp (0 -> 1) across second half.
+                    hard_phase = (pair_progress < 0.5).view(1, 1, total_slots)
+                    scores = scores.masked_fill(loses_pair & hard_phase, float("-inf"))
+                    soft_mask = loses_pair & (~hard_phase)
+                    if bool(soft_mask.any()):
+                        ramp = ((pair_progress - 0.5) * 2.0).clamp(0.0, 1.0)
+                        soft_pen = (12.0 * (1.0 - ramp)).view(1, 1, total_slots)
+                        scores = torch.where(soft_mask, scores - soft_pen, scores)
 
                 # Dual-State Guaranteed Read Quota: reserve top_k_writable slots inside the fixed Top-K budget
                 # so live writable-slot memories are never drowned out as foundation pages scale up.
@@ -1164,9 +1310,16 @@ class PagedUnitPool(nn.Module):
                 else:
                     _, top_idx = torch.topk(scores, k=k_eff, dim=-1)
 
-        # Decoupled local sigmoid gates (invariant to total page count)
+        # Decoupled local sigmoid gates (invariant to total page count), with C^0 continuous
+        # losing-twin gate ramp (0 at progress=0.5 -> 1 at progress=1.0) eliminating any midpoint jump.
         top_raw = torch.gather(raw_cos, dim=-1, index=top_idx)
         raw_gates = torch.sigmoid(top_raw / self.routing_temp)
+        if active_pair is not None and loses_pair is not None and pair_progress is not None:
+            top_loses = torch.gather(loses_pair, dim=-1, index=top_idx)
+            if bool(top_loses.any()):
+                top_prog = pair_progress.index_select(0, top_idx.reshape(-1)).view_as(top_idx)
+                loser_scale = ((top_prog - 0.5) * 2.0).clamp(0.0, 1.0)
+                raw_gates = torch.where(top_loses, raw_gates * loser_scale, raw_gates)
         norm_gates = raw_gates / (raw_gates.sum(dim=-1, keepdim=True) + 1e-6)
 
         next_damping = self.revisit_decay * eff_damping
@@ -1342,43 +1495,84 @@ class PagedUnitPool(nn.Module):
         )
 
     @torch.no_grad()
-    def _update_balance_and_variance_axes(
+    def _collect_step_raw_stats(
         self,
         routing_state: torch.Tensor,
         top_idx: torch.Tensor,
         all_keys: torch.Tensor,
-        n_active: int,
-    ) -> None:
-        """Vectorized lock-gated load-balance bias and 1-step Oja orthogonal variance axis update."""
+    ) -> dict[str, Any]:
+        """Collect raw additive hit counts, perpendicular variance sums, and Oja increments."""
         bsz, seq_len, k_eff = top_idx.shape
-        n_tok = bsz * seq_len
+        n_tok = max(1, bsz * seq_len)
         total_slots = all_keys.shape[0]
         device = routing_state.device
 
         flat_idx = top_idx.reshape(-1)
-        counts = torch.zeros(total_slots, device=device)
+        counts = torch.zeros(total_slots, device=device, dtype=torch.float32)
         counts.scatter_add_(0, flat_idx, torch.ones_like(flat_idx, dtype=torch.float32))
-        rates = counts / float(max(1, n_tok))
-        target_rate = float(k_eff) / float(max(1, n_active))
 
-        r_rep = routing_state.float().reshape(n_tok, 1, self.d_routing).expand(n_tok, k_eff, self.d_routing).reshape(-1, self.d_routing)
+        r_rep = (
+            routing_state.float()
+            .reshape(bsz * seq_len, 1, self.d_routing)
+            .expand(bsz * seq_len, k_eff, self.d_routing)
+            .reshape(-1, self.d_routing)
+        )
         k_hit = all_keys.index_select(0, flat_idx)
         r_perp = r_rep - (r_rep * k_hit).sum(dim=-1, keepdim=True) * k_hit
         perp_sq = r_perp.pow(2).sum(dim=-1)
 
         var_sum = torch.zeros(total_slots, device=device, dtype=torch.float32)
         var_sum.index_add_(0, flat_idx, perp_sq)
-        hit_mask = counts > 0
-        mean_var = torch.where(hit_mask, var_sum / counts.clamp(min=1.0), torch.zeros_like(var_sum))
 
         all_axes = torch.cat([p.variance_axis.float() for p in self.pages], dim=0)
         d_hit = all_axes.index_select(0, flat_idx)
         proj = (r_perp * d_hit).sum(dim=-1, keepdim=True)
         oja_step = torch.zeros((total_slots, self.d_routing), device=device, dtype=torch.float32)
         oja_step.index_add_(0, flat_idx, proj * r_perp)
+        return {
+            "counts": counts,
+            "n_tok": float(n_tok),
+            "var_sum": var_sum,
+            "oja_step": oja_step,
+            "k_eff": int(k_eff),
+        }
+
+    @torch.no_grad()
+    def apply_raw_stats(
+        self,
+        counts: torch.Tensor,
+        n_tok: float,
+        var_sum: torch.Tensor,
+        oja_step: torch.Tensor,
+        all_keys: torch.Tensor,
+        k_eff: int,
+    ) -> None:
+        """Apply one exact EMA, split-quota sign balance update, and Oja axis normalization."""
+        total_slots = all_keys.shape[0]
+        rates = counts / float(max(1.0, n_tok))
+        hit_mask = counts > 0
+        mean_var = torch.where(hit_mask, var_sum / counts.clamp(min=1.0), torch.zeros_like(var_sum))
+        all_axes = torch.cat([p.variance_axis.float() for p in self.pages], dim=0)
+
+        active = torch.cat([p.active_mask for p in self.pages], dim=0)
+        writable = torch.cat([p.writable_mask for p in self.pages], dim=0)
+        n_writable_act = int((active & writable).sum().item())
+        n_locked_act = int((active & (~writable)).sum().item())
+        k_w = min(self.top_k_writable, n_writable_act, max(0, int(k_eff) - 1))
+        k_l = min(int(k_eff) - k_w, n_locked_act)
+        if k_w > 0 and k_l > 0:
+            t_w = float(k_w) / float(max(1, n_writable_act))
+            t_l = float(k_l) / float(max(1, n_locked_act))
+            target_rates = torch.where(
+                writable,
+                torch.full((total_slots,), t_w, device=counts.device, dtype=torch.float32),
+                torch.full((total_slots,), t_l, device=counts.device, dtype=torch.float32),
+            )
+        else:
+            t_all = float(k_eff) / float(max(1, n_writable_act + n_locked_act))
+            target_rates = torch.full((total_slots,), t_all, device=counts.device, dtype=torch.float32)
 
         if self.config.fast_dispatch:
-            # One set of elementwise kernels, even when SSE has added many pages.
             def collect(name):
                 return torch.cat([getattr(page, name) for page in self.pages])
 
@@ -1386,19 +1580,18 @@ class PagedUnitPool(nn.Module):
                 for page, chunk in zip(self.pages, result.split(self.page_size)):
                     getattr(page, name).copy_(chunk)
 
-            active = collect("active_mask")
             occupied = active.view(-1, self.page_size).any(1).repeat_interleave(self.page_size)
             old_usage = collect("usage_ema")
             usage = torch.where(occupied, old_usage * 0.98 + 0.02 * rates, old_usage)
             publish("usage_ema", usage)
-            unlock = (1 - collect("lock_factor")).clamp(0, 1)
-            offset = self.balance_lr * unlock * torch.sign(target_rate - usage)
+            unlock = (1.0 - collect("lock_factor")).clamp(0.0, 1.0)
+            offset = self.balance_lr * unlock * torch.sign(target_rates - usage)
             bias = collect("balance_bias")
             publish("balance_bias", torch.where(occupied, (bias + offset.masked_fill(~active, 0)).clamp(-2.5, 2.5), bias))
             hit = hit_mask & active
             var = collect("variance_ema")
             publish("variance_ema", torch.where(hit, 0.95 * var + 0.05 * mean_var, var))
-            axis = all_axes + self.axis_lr * (oja_step / counts.clamp_min(1)[:, None])
+            axis = all_axes + self.axis_lr * (oja_step / counts.clamp_min(1.0)[:, None])
             axis = axis - (axis * all_keys).sum(-1, keepdim=True) * all_keys
             publish("variance_axis", torch.where(hit[:, None], F.normalize(axis, dim=-1, eps=1e-6), all_axes))
             return
@@ -1412,7 +1605,7 @@ class PagedUnitPool(nn.Module):
             p_rates = rates[lo:hi]
             page.usage_ema.mul_(0.98).add_(0.02 * p_rates)
             unlock = (1.0 - page.lock_factor).clamp(0.0, 1.0)
-            delta_b = self.balance_lr * unlock * torch.sign(target_rate - page.usage_ema)
+            delta_b = self.balance_lr * unlock * torch.sign(target_rates[lo:hi] - page.usage_ema)
             page.balance_bias.add_(torch.where(act, delta_b, torch.zeros_like(delta_b)))
             page.balance_bias.clamp_(-2.5, 2.5)
 
@@ -1427,6 +1620,58 @@ class PagedUnitPool(nn.Module):
                 new_axis = new_axis - (new_axis * p_k).sum(dim=-1, keepdim=True) * p_k
                 new_axis = F.normalize(new_axis, p=2.0, dim=-1, eps=1e-6)
                 page.variance_axis.copy_(torch.where(p_hit.unsqueeze(-1), new_axis, page.variance_axis))
+
+    @torch.no_grad()
+    def _update_balance_and_variance_axes(
+        self,
+        routing_state: torch.Tensor,
+        top_idx: torch.Tensor,
+        all_keys: torch.Tensor,
+        n_active: int,
+    ) -> None:
+        """Vectorized lock-gated load-balance bias and 1-step Oja orthogonal variance axis update."""
+        del n_active
+        raw = self._collect_step_raw_stats(routing_state, top_idx, all_keys)
+        self.apply_raw_stats(
+            raw["counts"],
+            raw["n_tok"],
+            raw["var_sum"],
+            raw["oja_step"],
+            all_keys,
+            raw["k_eff"],
+        )
+
+    @torch.no_grad()
+    def step_pair_unbinding(
+        self,
+        *,
+        all_keys: torch.Tensor | None = None,
+        flush_period: int = 4,
+    ) -> int:
+        """Advance SSE pair TTLs by exactly one successful optimizer step and flush diverged pairs.
+
+        Decoupling TTL countdown from routing depth and gradient accumulation ensures identical
+        twin specialization lifetimes across 1/2/3/4 GPUs, elastic resumes, and variable depths.
+        """
+        any_paired = False
+        any_expired = False
+        for page in self.pages:
+            paired = page.paired_global_id >= 0
+            if not bool(paired.any()):
+                continue
+            any_paired = True
+            has_ttl = paired & (page.pair_ttl > 0)
+            if bool(has_ttl.any()):
+                page.pair_ttl.sub_(has_ttl.to(torch.int32))
+                if bool((has_ttl & (page.pair_ttl <= 0)).any()):
+                    any_expired = True
+        if not any_paired:
+            return 0
+        self.pair_flush_step.add_(1)
+        period = max(1, int(flush_period))
+        if any_expired or (int(self.pair_flush_step.item()) % period == 0):
+            return self.flush_diverged_pairs(all_keys=all_keys)
+        return 0
 
     def _allocate_empty_slots(self, count: int, *, protected: set[int]) -> list[int]:
         """Allocate a bounded prefix. Never recycle a source of this operation."""
@@ -1484,6 +1729,7 @@ class PagedUnitPool(nn.Module):
         epsilon: float | None = None,
         target_writable: bool = False,
         increment_parent_lock: float = 0.0,
+        max_parent_lock: float = 1.0,
         steer_direction: torch.Tensor | dict[int, torch.Tensor] | None = None,
         protected_ids: set[int] | None = None,
     ) -> list[tuple[int, int]]:
@@ -1497,6 +1743,7 @@ class PagedUnitPool(nn.Module):
         """
         if not parent_global_ids:
             return []
+        self.flush_diverged_pairs()
         eps = self.split_epsilon if epsilon is None else float(epsilon)
         valid_parents: list[int] = []
         seen: set[int] = set()
@@ -1537,12 +1784,16 @@ class PagedUnitPool(nn.Module):
             if steer_vec is not None:
                 d_raw = steer_vec.to(device=k_p.device, dtype=torch.float32)
                 d_p = d_raw - (d_raw * k_p).sum() * k_p
+                if float(d_p.norm().item()) < 1e-5:
+                    raise ValueError(
+                        f"steer_direction for parent_gid={parent_gid} is degenerate or collinear with parent key (orthogonal norm < 1e-5)"
+                    )
             else:
                 d_p = p_page.variance_axis[pl_idx].float()
                 d_p = d_p - (d_p * k_p).sum() * k_p
-            if float(d_p.norm().item()) < 1e-5:
-                d_p = torch.randn_like(k_p)
-                d_p = d_p - (d_p * k_p).sum() * k_p
+                if float(d_p.norm().item()) < 1e-5:
+                    d_p = torch.randn_like(k_p)
+                    d_p = d_p - (d_p * k_p).sum() * k_p
             d_p = F.normalize(d_p, p=2.0, dim=-1, eps=1e-6)
 
             if steer_vec is not None:
@@ -1573,11 +1824,23 @@ class PagedUnitPool(nn.Module):
             c_page.writable_mask[cl_idx] = bool(target_writable)
             c_page.lock_factor[cl_idx] = 0.0
             if increment_parent_lock > 0.0:
-                p_page.lock_factor[pl_idx] = min(1.0, float(p_page.lock_factor[pl_idx].item()) + increment_parent_lock)
+                p_page.lock_factor[pl_idx] = min(
+                    float(max_parent_lock),
+                    float(p_page.lock_factor[pl_idx].item()) + increment_parent_lock,
+                )
 
             p_page.paired_global_id[pl_idx] = child_gid
             c_page.paired_global_id[cl_idx] = parent_gid
+            # Directed surgical overrides (steer_direction != None) retain cosine-gated mutual exclusion
+            # (ttl=0) so old/new facts never co-activate; capacity-growth SSE uses exact optimizer-step TTL.
+            init_ttl = int(self.pair_unbind_steps) if (self.pair_unbind_steps > 0 and steer_vec is None) else 0
+            p_page.pair_ttl[pl_idx] = init_ttl
+            c_page.pair_ttl[cl_idx] = init_ttl
+            p_page.pair_max_ttl[pl_idx] = init_ttl
+            c_page.pair_max_ttl[cl_idx] = init_ttl
             pairs.append((parent_gid, child_gid))
+        if pairs:
+            self._meta_cache = None
         return pairs
 
     @torch.no_grad()
@@ -1586,13 +1849,18 @@ class PagedUnitPool(nn.Module):
         *,
         n_split: int | None = None,
         epsilon: float | None = None,
-        increment_parent_lock: float = 0.35,
+        increment_parent_lock: float = 0.25,
+        max_parent_lock: float = 0.85,
         exclude_writable: bool = True,
+        exclude_frozen: bool = True,
     ) -> dict[str, Any]:
         """Expand capacity by splitting the highest-variance parent units via SSE."""
+        self.flush_diverged_pairs()
         target = self.page_size if n_split is None else max(1, int(n_split))
         candidates: list[tuple[float, int]] = []
         for p_idx, page in enumerate(self.pages):
+            if exclude_frozen and page.is_int8_frozen:
+                continue
             for l_idx in range(self.page_size):
                 if not bool(page.active_mask[l_idx].item()):
                     continue
@@ -1609,6 +1877,7 @@ class PagedUnitPool(nn.Module):
             epsilon=epsilon,
             target_writable=False,
             increment_parent_lock=increment_parent_lock,
+            max_parent_lock=max_parent_lock,
         )
         return {
             "split_count": len(pairs),
@@ -1893,6 +2162,8 @@ class PagedUnitPool(nn.Module):
                 axis = axis - (axis * new_k).sum() * new_k
                 d_page.variance_axis[dl_idx].copy_(F.normalize(axis, dim=-1))
                 d_page.paired_global_id[dl_idx] = -1
+                d_page.pair_ttl[dl_idx] = 0
+                d_page.pair_max_ttl[dl_idx] = 0
                 replenished.append(dst_gid)
 
         return {
@@ -1926,7 +2197,11 @@ class PagedUnitPool(nn.Module):
                     if pair >= 0:
                         sp, sl = divmod(pair, self.page_size)
                         self.pages[sp].paired_global_id[sl] = -1
+                        self.pages[sp].pair_ttl[sl] = 0
+                        self.pages[sp].pair_max_ttl[sl] = 0
                     page.paired_global_id[l_idx] = -1
+                    page.pair_ttl[l_idx] = 0
+                    page.pair_max_ttl[l_idx] = 0
                     page.active_mask[l_idx] = False
                     recycled += 1
         return recycled

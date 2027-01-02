@@ -120,7 +120,10 @@ class SRGConfig:
     revisit_decay: float = 0.50
     revisit_damping: float = 1.50
     balance_lr: float = 0.01
-    pair_cos_threshold: float = 0.85
+    pair_cos_threshold: float = 0.95
+    pair_weight_cos_threshold: float = 0.96
+    pair_unbind_steps: int = 1000
+    pair_balance_weight: float = 0.25
     split_epsilon: float = 0.02
     axis_lr: float = 0.05
 
@@ -229,6 +232,14 @@ class SRGConfig:
             raise ValueError(f"unknown kernel_backend {self.kernel_backend!r}")
         if self.packed_step_cache_max_mb < 0:
             raise ValueError("packed_step_cache_max_mb must be non-negative")
+        if not (0.0 < float(self.pair_cos_threshold) <= 1.0):
+            raise ValueError(f"pair_cos_threshold must be in (0, 1], got {self.pair_cos_threshold}")
+        if not (0.0 < float(self.pair_weight_cos_threshold) <= 1.0):
+            raise ValueError(f"pair_weight_cos_threshold must be in (0, 1], got {self.pair_weight_cos_threshold}")
+        if self.pair_unbind_steps < 0:
+            raise ValueError("pair_unbind_steps must be non-negative")
+        if float(self.pair_balance_weight) < 0.0:
+            raise ValueError("pair_balance_weight must be non-negative")
         if self.episodic_memory_enabled:
             if self.episodic_slots < 2 or not 1 <= self.episodic_writable_slots <= self.episodic_slots:
                 raise ValueError("invalid episodic_slots / episodic_writable_slots")

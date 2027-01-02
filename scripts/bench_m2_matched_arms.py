@@ -37,6 +37,7 @@ from adhara_core import (
     sync_optimizer_after_expansion,
 )
 from adhara_core.device_utils import resolve_device
+from adhara_core.trainer import _build_param_groups
 
 
 SCALE_SPECS: dict[str, dict[str, Any]] = {
@@ -64,6 +65,9 @@ SCALE_SPECS: dict[str, dict[str, Any]] = {
         "moe_experts": 32,
         "moe_rank": 16,
         "moe_top_k": 28,
+        "moe_sparse_experts": 16,
+        "moe_sparse_rank": 224,
+        "moe_sparse_top_k": 2,
     },
     "small": {
         "vocab_size": 8192,
@@ -87,6 +91,9 @@ SCALE_SPECS: dict[str, dict[str, Any]] = {
         "moe_experts": 28,
         "moe_rank": 64,
         "moe_top_k": 24,
+        "moe_sparse_experts": 16,
+        "moe_sparse_rank": 768,
+        "moe_sparse_top_k": 2,
     },
     "m2_150m": {
         "vocab_size": 49152,
@@ -110,11 +117,15 @@ SCALE_SPECS: dict[str, dict[str, Any]] = {
         "moe_experts": 32,
         "moe_rank": 128,
         "moe_top_k": 24,
+        "moe_sparse_experts": 16,
+        "moe_sparse_rank": 1536,
+        "moe_sparse_top_k": 2,
     },
 }
 
 PRIMARY_ARMS: tuple[str, ...] = ("dense_transformer", "layered_moe", "srg_v44_static", "srg_v44_sse")
 ABLATION_ARMS: tuple[str, ...] = (
+    "layered_moe_sparse",
     "ablate_attn_res",
     "ablate_step_cond",
     "ablate_seq_1a1d",
@@ -170,6 +181,7 @@ def _make_srg_config(spec: dict[str, Any], arm: str, vocab_size: int) -> SRGConf
         step_conditioning=step_cond,
         attn_res_enabled=attn_res,
         attn_res_block_size=2,
+        z_loss_weight=0.0,
         mtp_steps=mtp_steps,
         mtp_loss_weight=0.3 if mtp_steps > 0 else 0.0,
         rope_partial_factor=0.5,
@@ -203,20 +215,24 @@ def build_arm_model(arm: str, scale: str, vocab_size: int) -> tuple[nn.Module, d
         total = model.parameter_count()
         return model, {"total_params": total, "active_params_est": total}
 
-    if arm == "layered_moe":
+    if arm in ("layered_moe", "layered_moe_sparse"):
+        is_sparse = arm == "layered_moe_sparse"
+        n_exp = int(spec["moe_sparse_experts"] if is_sparse else spec["moe_experts"])
+        e_rank = int(spec["moe_sparse_rank"] if is_sparse else spec["moe_rank"])
+        e_topk = int(spec["moe_sparse_top_k"] if is_sparse else spec["moe_top_k"])
         model = BaselineLayeredMoE(
             vocab_size=vocab_size,
             d_model=int(spec["d_model"]),
             n_layers=int(spec["moe_layers"]),
             n_heads=int(spec["n_heads"]),
-            experts_per_layer=int(spec["moe_experts"]),
-            expert_rank=int(spec["moe_rank"]),
-            top_k=int(spec["moe_top_k"]),
+            experts_per_layer=n_exp,
+            expert_rank=e_rank,
+            top_k=e_topk,
         )
         total = model.parameter_count()
         d = int(spec["d_model"])
-        inactive_experts = max(0, int(spec["moe_experts"]) - int(spec["moe_top_k"]))
-        inactive_ffn = int(spec["moe_layers"]) * inactive_experts * (3 * d * int(spec["moe_rank"]))
+        inactive_experts = max(0, n_exp - e_topk)
+        inactive_ffn = int(spec["moe_layers"]) * inactive_experts * (3 * d * e_rank)
         return model, {"total_params": total, "active_params_est": max(1, total - inactive_ffn)}
 
     cfg = _make_srg_config(spec, arm, vocab_size)
@@ -259,7 +275,10 @@ def _make_batch_stream(
             return train_batches, val_batches
 
         total_tokens = sum(train_shards.sizes)
-        needed_tokens = (n_train_batches + n_val_batches) * batch_size * seq_len + 1
+        # Reserve one full (seq_len + 1) gap between train and val when sharing one shard directory
+        # so the last training target token is never shared with the first validation input token.
+        gap_batches = 1
+        needed_tokens = (n_train_batches + gap_batches + n_val_batches) * batch_size * seq_len + 1
         if total_tokens < needed_tokens:
             raise ValueError(
                 f"packed_dir has {total_tokens:,} tokens, fewer than the {needed_tokens:,} needed for "
@@ -267,10 +286,13 @@ def _make_batch_stream(
                 f"supply a separate --val-packed-dir or larger shard set"
             )
         train_batches = [train_shards.batch(batch_size, seq_len, "cpu") for _ in range(n_train_batches)]
+        _ = train_shards.batch(batch_size, seq_len, "cpu")
         val_batches = [train_shards.batch(batch_size, seq_len, "cpu") for _ in range(n_val_batches)]
         return train_batches, val_batches
 
-    if corpus_path is not None and corpus_path.is_file():
+    if corpus_path is not None:
+        if not corpus_path.is_file():
+            raise FileNotFoundError(f"--corpus file not found: {corpus_path}")
         tok = ByteBPETokenizer(regex_version="v2")
         raw = corpus_path.read_text(encoding="utf-8", errors="ignore")
         ids = [BOS_ID] + [int(t) % vocab_size for t in tok.encode(raw, allow_special=False)]
@@ -355,6 +377,103 @@ def evaluate_ce(
     return mean_ce, math.exp(min(20.0, mean_ce))
 
 
+def _analytical_flops_ledger(
+    model: nn.Module,
+    *,
+    seq_len: int,
+    grad_ckpt: bool = False,
+) -> dict[str, float]:
+    """Explicit analytical FLOPs breakdown (bsz=1) including causal SDPA and DeltaNet state updates.
+
+    Provides an operator-transparent ledger alongside ``FlopCounterMode`` so causal attention
+    matrix multiplications (``QK^T`` + ``AV``) and recurrent state updates are never omitted.
+    """
+    t = int(seq_len)
+    if isinstance(model, BaselineDenseTransformer):
+        d = int(model.tok_emb.embedding_dim)
+        v = int(model.vocab_size)
+        n_layers = len(model.layers)
+        ff = int(model.layers[0].mlp.up.out_features)
+        lin_per_tok = 2 * (n_layers * (4 * d * d + 3 * d * ff) + d * v)
+        lin_flops = t * lin_per_tok
+        # Causal triangle has T*(T+1)/2 pairs; QK^T + AV = 2 matmuls * 2 FLOPs/MAC * d.
+        sdpa_flops = n_layers * 2 * t * (t + 1) * d
+        delta_flops = 0
+    elif isinstance(model, BaselineLayeredMoE):
+        d = int(model.tok_emb.embedding_dim)
+        v = int(model.vocab_size)
+        n_layers = len(model.layers)
+        mlp0 = model.layers[0].mlp
+        n_exp = int(mlp0.n_experts)
+        e_rank = int(mlp0.U.shape[1])
+        top_k = int(mlp0.top_k)
+        lin_per_tok = 2 * (n_layers * (4 * d * d + d * n_exp + top_k * 3 * d * e_rank) + d * v)
+        lin_flops = t * lin_per_tok
+        sdpa_flops = n_layers * 2 * t * (t + 1) * d
+        delta_flops = 0
+    elif isinstance(model, AdharaSRG):
+        cfg = model.config
+        d = int(cfg.d_model)
+        dr = int(cfg.d_routing)
+        dkv = int(cfg.d_kv_latent)
+        v = int(cfg.vocab_size)
+        n_steps = int(cfg.n_steps)
+        n_pre = len(model.prelude_ops) if model.prelude_ops is not None else 0
+        n_coda = len(model.coda_ops) if model.coda_ops is not None else 0
+        fixed_ops = list(model.prelude_ops or ()) + list(model.coda_ops or ())
+        n_fixed_attn = sum(1 for op in fixed_ops if op.use_attn)
+        n_fixed_delta = len(fixed_ops) - n_fixed_attn
+
+        # Fixed sandwich ops (Linear + causal SDPA / DeltaNet)
+        fixed_lin = 0
+        for op in fixed_ops:
+            fixed_lin += 3 * d * int(cfg.residual_ff_dim)
+            if op.use_attn:
+                fixed_lin += d * dkv + d * d + 2 * dkv * d + d * d
+            else:
+                fixed_lin += 3 * d * d + 2 * d * int(cfg.delta_heads) + d * d
+        # Recurrent SRG core per step (active sequence ops + unit pool + residual core + routing GEMMs)
+        avg_seq_lin = (
+            (int(cfg.n_attn_ops) * (d * d + 2 * dkv * d + d * d + d * dr)
+             + int(cfg.n_delta_ops) * (3 * d * d + 2 * d * int(cfg.delta_heads) + d * d + d * dr))
+            / max(1, int(cfg.n_attn_ops) + int(cfg.n_delta_ops))
+        )
+        per_step_lin = (
+            d * dkv  # shared latent down
+            + dr * (int(cfg.n_attn_ops) + int(cfg.n_delta_ops))
+            + int(cfg.top_k_seq_ops) * avg_seq_lin
+            + dr * model.unit_pool.total_slots
+            + model.unit_pool.top_k * (3 * d * int(cfg.unit_rank) + dr * int(cfg.unit_rank))
+            + 3 * d * int(cfg.residual_ff_dim)
+            + (d * d if model.input_inj_proj is not None else 0)
+        )
+        lin_per_tok = 2 * (d * dr + fixed_lin + n_steps * per_step_lin + d * v)
+        lin_flops = t * lin_per_tok
+
+        # Expected active attention vs delta ops inside the recurrent core
+        total_seq = max(1, int(cfg.n_attn_ops) + int(cfg.n_delta_ops))
+        exp_attn_per_step = float(cfg.top_k_seq_ops) * float(cfg.n_attn_ops) / float(total_seq)
+        exp_delta_per_step = float(cfg.top_k_seq_ops) * float(cfg.n_delta_ops) / float(total_seq)
+        sdpa_flops = int(round((n_fixed_attn + n_steps * exp_attn_per_step) * 2 * t * (t + 1) * d))
+        delta_hd = max(1, d // max(1, int(cfg.delta_heads)))
+        # Per-token Gated DeltaNet state read/update: 3 matrix-vector products (2 FLOPs/MAC) per head.
+        delta_flops = int(
+            round((n_fixed_delta + n_steps * exp_delta_per_step) * t * int(cfg.delta_heads) * 6 * delta_hd * delta_hd)
+        )
+    else:
+        lin_flops = sdpa_flops = delta_flops = 0
+
+    total_fwd = lin_flops + sdpa_flops + delta_flops
+    train_mult = 4.0 if grad_ckpt else 3.0
+    return {
+        "linear_fwd_gflops": round(lin_flops / 1e9, 4),
+        "sdpa_causal_fwd_gflops": round(sdpa_flops / 1e9, 4),
+        "delta_recurrence_fwd_gflops": round(delta_flops / 1e9, 4),
+        "total_analytical_fwd_gflops": round(total_fwd / 1e9, 4),
+        "est_train_gflops": round((total_fwd * train_mult) / 1e9, 4),
+    }
+
+
 def _profile_arm_gflops(
     model: nn.Module,
     sample_batch: tuple[torch.Tensor, torch.Tensor],
@@ -422,7 +541,7 @@ def run_arm(
     else:
         anatomy_ok = None
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.1, betas=(0.9, 0.95))
+    opt = torch.optim.AdamW(_build_param_groups(model, 0.1), lr=lr, betas=(0.9, 0.95))
     ctx = torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16) if (use_bf16 and device.type == "cuda") else nullcontext()
 
     sse_step = max(2, steps // 2) if arm == "srg_v44_sse" else -1
@@ -468,6 +587,10 @@ def run_arm(
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
+        if isinstance(model, AdharaSRG):
+            if model.gradient_checkpointing:
+                model._flush_pending_ckpt_stats()
+            model.unit_pool.step_pair_unbinding()
         tokens_seen += int(x_d.numel())
 
     if device.type == "cuda":
@@ -475,6 +598,11 @@ def run_arm(
     elapsed = max(1e-6, time.perf_counter() - t0)
     val_ce, val_ppl = evaluate_ce(model, val_batches, device=device, use_bf16=use_bf16)
     eval_gflops, train_gflops = _profile_arm_gflops(model, val_batches[0], device=device)
+    analytical_flops = _analytical_flops_ledger(
+        model,
+        seq_len=int(val_batches[0][0].shape[1]),
+        grad_ckpt=bool(grad_ckpt and isinstance(model, AdharaSRG)),
+    )
     peak_vram_gib = (
         float(torch.cuda.max_memory_allocated(device)) / float(1024**3) if device.type == "cuda" else 0.0
     )
@@ -486,11 +614,13 @@ def run_arm(
     return {
         "arm": arm,
         "scale": scale,
+        "z_loss_weight": float(model.config.z_loss_weight) if isinstance(model, AdharaSRG) else 0.0,
         "init_total_params": param_info["total_params"],
         "final_total_params": final_total,
         "active_params_est": param_info["active_params_est"],
         "eval_fwd_gflops": eval_gflops,
         "train_step_gflops": train_gflops,
+        "analytical_flops": analytical_flops,
         "anatomy_passed": anatomy_ok,
         "steps": steps,
         "tokens_seen": tokens_seen,

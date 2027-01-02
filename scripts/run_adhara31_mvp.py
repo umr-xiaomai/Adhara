@@ -266,8 +266,18 @@ def _generate_procedural_wsv_pairs(num_pairs: int = 32, seed: int = 42) -> list[
     return pairs
 
 
-def _load_manifest_pairs(manifest_path: Path, *, max_pairs: int = 0) -> tuple[list[dict[str, Any]], list[str]]:
-    """Load real WorldForge / StarLife-WSV manifest.jsonl pairs with deterministic split handling."""
+def _load_manifest_pairs(
+    manifest_path: Path,
+    *,
+    max_pairs: int = 0,
+    mask_from_gt_change: bool = False,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Load real WorldForge / StarLife-WSV manifest.jsonl pairs with leak-free detector boxes.
+
+    By default ``mask_from_gt_change=False`` strictly uses observable detector bounding boxes and
+    explicit ``present_before``/``present_after`` flags, NEVER using ground-truth ``change`` labels
+    to null out ``bbox_before`` or ``bbox_after``.
+    """
     root = manifest_path.parent
     raw_rows = [json.loads(line) for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     if max_pairs > 0:
@@ -291,10 +301,15 @@ def _load_manifest_pairs(manifest_path: Path, *, max_pairs: int = 0) -> tuple[li
             chg = changes.get(slot, "none")
             bb = ent.get("bbox_before", ent.get("bbox"))
             ba = ent.get("bbox_after", ent.get("bbox"))
-            if chg == "appeared":
+            if ent.get("present_before") is False:
                 bb = None
-            if chg == "disappeared" or ent.get("present_after") is False:
+            if ent.get("present_after") is False:
                 ba = None
+            if mask_from_gt_change:
+                if chg == "appeared":
+                    bb = None
+                if chg == "disappeared":
+                    ba = None
             entities_meta.append(
                 {
                     "slot": slot,
@@ -516,73 +531,119 @@ def run_mvp2_jepa_wsv_heads(
 
     extract_sec = round(time.perf_counter() - t0, 2)
 
-    # Fit slot_geom_norm strictly on train split (zero leakage)
-    all_geom = torch.cat([b["slot_geom"] for b in train_batches], dim=0)
-    brain.wsv_heads.geom_mean.copy_(all_geom.mean(dim=0).to(device))
-    brain.wsv_heads.geom_std.copy_(all_geom.std(dim=0, unbiased=False).clamp_min(1e-3).to(device))
+    def _train_and_eval_variant(
+        head_module: WSVFiveHeadModule,
+        tr_list: list[dict[str, torch.Tensor]],
+        ev_list: list[dict[str, torch.Tensor]],
+        *,
+        zero_vision: bool = False,
+        zero_geom: bool = False,
+    ) -> tuple[list[float], dict[str, dict[str, float]], float]:
+        def _transform(b: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            if not zero_vision and not zero_geom:
+                return b
+            out_b = dict(b)
+            if zero_vision:
+                out_b["slot_before"] = torch.zeros_like(b["slot_before"])
+                out_b["slot_after"] = torch.zeros_like(b["slot_after"])
+            if zero_geom:
+                out_b["slot_geom"] = torch.zeros_like(b["slot_geom"])
+                out_b["pair_dist"] = torch.zeros_like(b["pair_dist"])
+                out_b["pair_bbox_geom"] = torch.zeros_like(b["pair_bbox_geom"])
+            return out_b
 
-    torch.manual_seed(seed)
-    rng = random.Random(seed)
-    opt = torch.optim.AdamW(brain.wsv_heads.parameters(), lr=lr, weight_decay=1e-3)
-    brain.wsv_heads.train()
-    loss_hist: list[float] = []
-    for _ in range(max(1, int(epochs))):
-        order = list(range(len(train_batches)))
-        rng.shuffle(order)
-        ep_loss = 0.0
-        for idx in order:
-            opt.zero_grad(set_to_none=True)
-            loss, _ = brain.wsv_heads.compute_loss(train_batches[idx])
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(brain.wsv_heads.parameters(), 1.0)
-            opt.step()
-            ep_loss += float(loss.detach().cpu().item())
-        loss_hist.append(round(ep_loss / max(1, len(order)), 4))
+        tr_eff = [_transform(b) for b in tr_list]
+        ev_eff = [_transform(b) for b in ev_list]
+        all_g = torch.cat([b["slot_geom"] for b in tr_eff], dim=0)
+        head_module.geom_mean.copy_(all_g.mean(dim=0).to(device))
+        head_module.geom_std.copy_(all_g.std(dim=0, unbiased=False).clamp_min(1e-3).to(device))
 
-    brain.wsv_heads.eval()
-    y_true: dict[str, list[int]] = {k: [] for k in ("change", "type", "relation", "rel_pos")}
-    y_pred: dict[str, list[int]] = {k: [] for k in ("change", "type", "relation", "rel_pos")}
-    attr_tp = [0, 0]
-    attr_fp = [0, 0]
-    attr_fn = [0, 0]
-    with torch.no_grad():
-        for b in eval_batches:
-            pred = brain.wsv_heads.predict_deterministic(b)
-            for head in ("change", "type", "relation", "rel_pos"):
-                gt = b["y_" + head].tolist()
-                pr = pred[head + "_ids"]
-                for g_i, p_i in zip(gt, pr):
-                    if g_i >= 0:
-                        y_true[head].append(int(g_i))
-                        y_pred[head].append(int(p_i))
-            if b["y_attrs"].shape[0] > 0:
-                gt_a = b["y_attrs"].tolist()
-                for row_i, (gt_c, gt_s) in enumerate(gt_a):
-                    for a_i, (g_val, p_val) in enumerate(
-                        ((gt_c > 0.5, pred["attrs_contact"][row_i]), (gt_s > 0.5, pred["attrs_support"][row_i]))
-                    ):
-                        if p_val and g_val:
-                            attr_tp[a_i] += 1
-                        elif p_val and not g_val:
-                            attr_fp[a_i] += 1
-                        elif (not p_val) and g_val:
-                            attr_fn[a_i] += 1
+        torch.manual_seed(seed)
+        rng_v = random.Random(seed)
+        opt_v = torch.optim.AdamW(head_module.parameters(), lr=lr, weight_decay=1e-3)
+        head_module.train()
+        hist_v: list[float] = []
+        for _ in range(max(1, int(epochs))):
+            order = list(range(len(tr_eff)))
+            rng_v.shuffle(order)
+            ep_loss = 0.0
+            for idx in order:
+                opt_v.zero_grad(set_to_none=True)
+                loss, _ = head_module.compute_loss(tr_eff[idx])
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(head_module.parameters(), 1.0)
+                opt_v.step()
+                ep_loss += float(loss.detach().cpu().item())
+            hist_v.append(round(ep_loss / max(1, len(order)), 4))
 
-    head_metrics: dict[str, dict[str, float]] = {}
-    f1_list: list[float] = []
-    for head in ("change", "type", "relation", "rel_pos"):
-        acc, mf1 = _macro_f1(y_true[head], y_pred[head], len(brain.wsv_heads.label_maps[head]))
-        head_metrics[head] = {"accuracy": acc, "macro_f1": mf1, "support": len(y_true[head])}
-        if y_true[head]:
-            f1_list.append(mf1)
+        head_module.eval()
+        y_true_v: dict[str, list[int]] = {k: [] for k in ("change", "type", "relation", "rel_pos")}
+        y_pred_v: dict[str, list[int]] = {k: [] for k in ("change", "type", "relation", "rel_pos")}
+        attr_tp_v = [0, 0]
+        attr_fp_v = [0, 0]
+        attr_fn_v = [0, 0]
+        with torch.no_grad():
+            for b in ev_eff:
+                pred = head_module.predict_deterministic(b)
+                for head in ("change", "type", "relation", "rel_pos"):
+                    gt = b["y_" + head].tolist()
+                    pr = pred[head + "_ids"]
+                    for g_i, p_i in zip(gt, pr):
+                        if g_i >= 0:
+                            y_true_v[head].append(int(g_i))
+                            y_pred_v[head].append(int(p_i))
+                if b["y_attrs"].shape[0] > 0:
+                    gt_a = b["y_attrs"].tolist()
+                    for row_i, (gt_c, gt_s) in enumerate(gt_a):
+                        for a_i, (g_val, p_val) in enumerate(
+                            ((gt_c > 0.5, pred["attrs_contact"][row_i]), (gt_s > 0.5, pred["attrs_support"][row_i]))
+                        ):
+                            if p_val and g_val:
+                                attr_tp_v[a_i] += 1
+                            elif p_val and not g_val:
+                                attr_fp_v[a_i] += 1
+                            elif (not p_val) and g_val:
+                                attr_fn_v[a_i] += 1
 
-    attr_f1 = [
-        round((2.0 * attr_tp[i]) / max(1, 2 * attr_tp[i] + attr_fp[i] + attr_fn[i]), 4)
-        for i in range(2)
-    ]
-    attrs_mean = round(sum(attr_f1) / 2.0, 4)
-    head_metrics["attrs"] = {"contact_f1": attr_f1[0], "support_f1": attr_f1[1], "macro_f1": attrs_mean}
-    f1_list.append(attrs_mean)
+        hm: dict[str, dict[str, float]] = {}
+        f1s: list[float] = []
+        for head in ("change", "type", "relation", "rel_pos"):
+            acc, mf1 = _macro_f1(y_true_v[head], y_pred_v[head], len(head_module.label_maps[head]))
+            hm[head] = {"accuracy": acc, "macro_f1": mf1, "support": len(y_true_v[head])}
+            if y_true_v[head]:
+                f1s.append(mf1)
+        af1 = [
+            round((2.0 * attr_tp_v[i]) / max(1, 2 * attr_tp_v[i] + attr_fp_v[i] + attr_fn_v[i]), 4)
+            for i in range(2)
+        ]
+        am = round(sum(af1) / 2.0, 4)
+        hm["attrs"] = {"contact_f1": af1[0], "support_f1": af1[1], "macro_f1": am}
+        f1s.append(am)
+        return hist_v, hm, round(sum(f1s) / max(1, len(f1s)), 4)
+
+    loss_hist, head_metrics, full_mean_f1 = _train_and_eval_variant(
+        brain.wsv_heads, train_batches, eval_batches, zero_vision=False, zero_geom=False
+    )
+
+    # Counterfactual ablations separating visual feature signal from bounding-box geometry/mask signal.
+    def _clone_fresh_heads() -> WSVFiveHeadModule:
+        torch.manual_seed(seed)
+        return WSVFiveHeadModule(
+            brain.wsv_heads.feat_dim,
+            type_labels=brain.wsv_heads.label_maps["type"],
+            change_labels=brain.wsv_heads.label_maps["change"],
+            relation_labels=brain.wsv_heads.label_maps["relation"],
+            rel_pos_labels=brain.wsv_heads.label_maps["rel_pos"],
+            hidden=int(brain.wsv_heads.hidden),
+            dropout=0.1,
+        ).to(device)
+
+    _, geom_only_heads, geom_only_f1 = _train_and_eval_variant(
+        _clone_fresh_heads(), train_batches, eval_batches, zero_vision=True, zero_geom=False
+    )
+    _, vision_only_heads, vision_only_f1 = _train_and_eval_variant(
+        _clone_fresh_heads(), train_batches, eval_batches, zero_vision=False, zero_geom=True
+    )
 
     save_wsv_heads(
         brain.wsv_heads,
@@ -597,7 +658,11 @@ def run_mvp2_jepa_wsv_heads(
         "initial_train_loss": loss_hist[0],
         "final_train_loss": loss_hist[-1],
         "heads": head_metrics,
-        "five_head_mean_macro_f1": round(sum(f1_list) / max(1, len(f1_list)), 4),
+        "five_head_mean_macro_f1": full_mean_f1,
+        "counterfactual_ablations": {
+            "geom_only_zero_vision": {"five_head_mean_macro_f1": geom_only_f1, "heads": geom_only_heads},
+            "vision_only_zero_geom": {"five_head_mean_macro_f1": vision_only_f1, "heads": vision_only_heads},
+        },
     }
 
 
@@ -982,6 +1047,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--srg-checkpoint", type=Path, default=None, help="Optional pretrained Adhara-SRG checkpoint dir")
     p.add_argument("--srg-preset", default="tiny", help="Preset if --srg-checkpoint is not given")
     p.add_argument("--wsv-manifest", type=Path, default=None, help="Optional WorldForge/WSV manifest.jsonl")
+    p.add_argument("--allow-gt-change-mask", action="store_true", help="Legacy diagnostic only: null boxes from GT change label")
     p.add_argument("--wsv-max-pairs", type=int, default=0)
     p.add_argument("--wsv-epochs", type=int, default=20)
     p.add_argument("--wsv-lr", type=float, default=5e-4)
@@ -1022,7 +1088,11 @@ def run_mvp(args: argparse.Namespace) -> dict[str, Any]:
 
     # 2. Load WSV pair dataset (real manifest or procedural scenes)
     if args.wsv_manifest is not None:
-        pairs, type_labels = _load_manifest_pairs(Path(args.wsv_manifest), max_pairs=args.wsv_max_pairs)
+        pairs, type_labels = _load_manifest_pairs(
+            Path(args.wsv_manifest),
+            max_pairs=args.wsv_max_pairs,
+            mask_from_gt_change=bool(getattr(args, "allow_gt_change_mask", False)),
+        )
         wsv_source = str(args.wsv_manifest)
     else:
         pairs = _generate_procedural_wsv_pairs(num_pairs=32, seed=args.seed)

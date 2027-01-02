@@ -149,8 +149,12 @@ def grow(arm, model, opt, tracker, args, seed, step) -> tuple[dict, object]:
         pairs = pool.grow_page(n_split=args.n_split, increment_parent_lock=PARENT_LOCK)["pairs"]
     elif arm in ("surprise", "surprise_axis"):
         chosen = ranked["surprise"][:count]
-        steer = {g: tracker.sig[g] for g in chosen} if arm == "surprise" else None
-        pairs = pool.split_expand(chosen, steer_direction=steer, increment_parent_lock=PARENT_LOCK)
+        steer = (
+            {g: tracker.sig[g] for g in chosen if float(tracker.sig[g].norm().item()) > 1e-5}
+            if arm == "surprise"
+            else None
+        )
+        pairs = pool.split_expand(chosen, steer_direction=(steer or None), increment_parent_lock=PARENT_LOCK)
     else:
         chosen = random.Random(f"{seed}/{step}").sample(parents, count)
         pairs = pool.split_expand(chosen, increment_parent_lock=PARENT_LOCK)

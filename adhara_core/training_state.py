@@ -105,8 +105,15 @@ def unwrap_fsdp_model(network, model, device):
     cfg = model.config
     grad_ckpt = model.gradient_checkpointing
     was_training = model.training
+    ep_spans = model.episodic_memory.export_spans() if model.episodic_memory is not None else None
+    ep_meta = model.episodic_memory.export_metadata() if model.episodic_memory is not None else None
     fresh = AdharaSRG(cfg)
     OfflineUpdater._restore_full_snapshot(fresh, meta)
+    if fresh.episodic_memory is not None:
+        if ep_spans is not None:
+            fresh.episodic_memory.load_spans(ep_spans)
+        if ep_meta is not None:
+            fresh.episodic_memory.load_metadata(ep_meta)
     fresh.online_write_trained = meta["writer"]
     fresh.gradient_checkpointing = grad_ckpt
     fresh.to(device)
@@ -118,14 +125,50 @@ def unwrap_fsdp_model(network, model, device):
 
 @torch.no_grad()
 def sync_routing(model, complete=False):
-    _, world = layout()
+    rank, world = layout()
     if world == 1:
         return
     if complete:
-        # Resize before tensor collectives. Only the leader needs to make cuts.
-        n = torch.tensor(len(model.unit_pool.bifurcation_children), device=model.tok_emb.weight.device)
-        dist.broadcast(n, 0)
-        model.unit_pool.prepare_children(int(n))
+        # Synchronize page count, INT8 freeze states, and bifurcation children BEFORE tensor broadcasts
+        # so multi-GPU SSE growth or freezing can never deadlock on mismatched state_dict lengths.
+        from .unit_pool import UnitPage
+
+        dev = model.tok_emb.weight.device
+        dtype = model.tok_emb.weight.dtype
+        meta_obj = (
+            [
+                model.unit_pool.num_pages,
+                [p.is_int8_frozen for p in model.unit_pool.pages],
+                len(model.unit_pool.bifurcation_children),
+            ]
+            if rank == 0
+            else [None, None, None]
+        )
+        dist.broadcast_object_list(meta_obj, src=0)
+        target_pages, target_frozen, target_children = int(meta_obj[0]), list(meta_obj[1]), int(meta_obj[2])
+        cfg = model.config
+        while len(model.unit_pool.pages) > target_pages:
+            model.unit_pool.pages.pop(-1)
+        while len(model.unit_pool.pages) < target_pages:
+            model.unit_pool.pages.append(
+                UnitPage(
+                    cfg.page_size,
+                    cfg.d_model,
+                    cfg.d_routing,
+                    cfg.unit_rank,
+                    cfg.n_steps,
+                    active_count=0,
+                    writable_count=0,
+                    config=cfg,
+                ).to(device=dev, dtype=dtype)
+            )
+        for page, should_freeze in zip(model.unit_pool.pages, target_frozen):
+            if should_freeze and not page.is_int8_frozen:
+                page.freeze_page_int8()
+            elif not should_freeze and page.is_int8_frozen:
+                page.unfreeze_page(dtype=dtype)
+        model.unit_pool.prepare_children(target_children)
+        model.unit_pool._meta_cache = None
         for tensor in model.state_dict().values():
             if tensor.numel():
                 dist.broadcast(tensor, 0)
@@ -133,12 +176,83 @@ def sync_routing(model, complete=False):
     stats = [model.sequence_ops.usage_ema, model.sequence_ops.balance_bias]
     for page in model.unit_pool.pages:
         stats.extend((page.usage_ema, page.balance_bias, page.variance_ema, page.variance_axis))
-    # Coalesce statistics so a page does not add collective launches.
+    # Coalesce floating-point statistics so a page does not add collective launches.
     packed = torch.cat([v.flatten() for v in stats])
     dist.all_reduce(packed)
     packed.div_(world)
     for v, shared in zip(stats, packed.split([v.numel() for v in stats])):
         v.copy_(shared.view_as(v))
+    # Synchronize discrete twin-unbinding state (MIN: -1 < valid_gid, and smaller TTL wins).
+    pair_ids = torch.cat([p.paired_global_id for p in model.unit_pool.pages])
+    pair_ttls = torch.cat([p.pair_ttl for p in model.unit_pool.pages])
+    dist.all_reduce(pair_ids, op=dist.ReduceOp.MIN)
+    dist.all_reduce(pair_ttls, op=dist.ReduceOp.MIN)
+    dist.all_reduce(model.unit_pool.pair_flush_step, op=dist.ReduceOp.MAX)
+    offset = 0
+    for page in model.unit_pool.pages:
+        n = page.page_size
+        page.paired_global_id.copy_(pair_ids[offset : offset + n])
+        page.pair_ttl.copy_(pair_ttls[offset : offset + n])
+        page.pair_max_ttl.masked_fill_(page.paired_global_id < 0, 0)
+        offset += n
+
+
+@torch.no_grad()
+def sync_and_flush_routing_stats(model, *, advance_pair_ttl: bool = True) -> int:
+    """All-reduce raw additive routing counts/Oja sums across ranks before applying one exact update.
+
+    Eliminates post-sign averaging bias (``avg(sign(rho - u_r)) != sign(rho - avg(u_r))``) and
+    Oja unit-vector cancellation under multi-GPU training, while advancing SSE pair TTL exactly
+    once per successful optimizer step.
+    """
+    _, world = layout()
+    raw = model._extract_pending_raw_stats()
+    cached_keys: torch.Tensor | None = None
+    if raw is not None:
+        cached_keys = raw["all_keys"]
+        op_counts = raw["op_counts"]
+        op_tokens = raw["op_tokens"]
+        unit_counts = raw["unit_counts"]
+        unit_tokens = raw["unit_tokens"]
+        var_sum = raw["var_sum"]
+        oja_step = raw["oja_step"]
+        if world > 1:
+            parts = [op_counts, op_tokens, unit_counts, unit_tokens, var_sum, oja_step.flatten()]
+            packed = torch.cat(parts)
+            dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+            op_counts, op_tokens, unit_counts, unit_tokens, var_sum, oja_flat = packed.split(
+                [p.numel() for p in parts]
+            )
+            oja_step = oja_flat.view_as(oja_step)
+        op_rate = op_counts / op_tokens.clamp(min=1.0)
+        model.sequence_ops.apply_balance_update(op_rate)
+        model.unit_pool.apply_raw_stats(
+            unit_counts,
+            float(unit_tokens.item()),
+            var_sum,
+            oja_step,
+            cached_keys,
+            int(raw["k_eff"]),
+        )
+
+    unbound = 0
+    if advance_pair_ttl:
+        unbound = model.unit_pool.step_pair_unbinding(all_keys=cached_keys)
+        if world > 1:
+            pair_ids = torch.cat([p.paired_global_id for p in model.unit_pool.pages])
+            pair_ttls = torch.cat([p.pair_ttl for p in model.unit_pool.pages])
+            dist.all_reduce(pair_ids, op=dist.ReduceOp.MIN)
+            dist.all_reduce(pair_ttls, op=dist.ReduceOp.MIN)
+            dist.all_reduce(model.unit_pool.pair_flush_step, op=dist.ReduceOp.MAX)
+            offset = 0
+            for page in model.unit_pool.pages:
+                n = page.page_size
+                page.paired_global_id.copy_(pair_ids[offset : offset + n])
+                page.pair_ttl.copy_(pair_ttls[offset : offset + n])
+                page.pair_max_ttl.masked_fill_(page.paired_global_id < 0, 0)
+                offset += n
+            model.unit_pool._meta_cache = None
+    return unbound
 
 
 def rebuild_after_bifurcation(model, optimizer, splits):
@@ -242,6 +356,9 @@ def save_training(config, model, optimizer, scaler, rng, stream, step, losses, e
                        int8_frozen_pages=[p.is_int8_frozen for p in model.unit_pool.pages],
                        writer=model.online_write_trained, optimizer=optim_state,
                        scaler=scaler.state_dict(), step=step, ranks=ranks, losses=losses, events=events)
+        if model.episodic_memory is not None:
+            payload["episodic_spans"] = model.episodic_memory.export_spans()
+            payload["episodic_meta"] = model.episodic_memory.export_metadata()
         with tempfile.TemporaryDirectory(dir=path.parent) as folder:
             target = Path(folder) / "state.pt"
             with target.open("wb") as output:
@@ -277,6 +394,11 @@ def load_training(config, model, stream):
         if SRGConfig.from_dict(state["config"]).to_dict() != model.config.to_dict():
             raise ValueError("incompatible model config for portable resume")
         OfflineUpdater._restore_full_snapshot(model, state)
+        if model.episodic_memory is not None:
+            if "episodic_spans" in state:
+                model.episodic_memory.load_spans(state["episodic_spans"])
+            if "episodic_meta" in state:
+                model.episodic_memory.load_metadata(state["episodic_meta"])
         model.online_write_trained = bool(state.get("writer", False))
         if isinstance(stream, TokenShards) and state.get("ranks"):
             stream.load_state_dict(state["ranks"][0]["cursor"])
@@ -300,11 +422,23 @@ def load_training(config, model, stream):
         elif local["cursor"] != _cursor(stream):
             raise ValueError("training data changed")
         OfflineUpdater._restore_full_snapshot(model, state)
+        if model.episodic_memory is not None:
+            if "episodic_spans" in state:
+                model.episodic_memory.load_spans(state["episodic_spans"])
+            if "episodic_meta" in state:
+                model.episodic_memory.load_metadata(state["episodic_meta"])
         model.online_write_trained = state["writer"]
         return state
 
     # Elastic multi-GPU resume (e.g. 2 <-> 3 <-> 4 GPUs across 24h Slurm jobs):
     # preserve full AdamW moments and exact global batch geometry without fixing world_size.
+    saved_is_fsdp = bool(state.get("fsdp", False))
+    cur_is_fsdp = bool(config.parallelism in ("fsdp_zero2", "fsdp_zero3") and world > 1)
+    if saved_is_fsdp != cur_is_fsdp:
+        raise ValueError(
+            f"cross-parallelism elastic resume between DDP (fsdp={saved_is_fsdp}) and FSDP (fsdp={cur_is_fsdp}) "
+            f"is unsupported; use --resume-weights-only or match parallelism family"
+        )
     saved_world = int(state.get("world_size", len(state["ranks"])))
     saved_global = int(
         state.get(
@@ -319,9 +453,22 @@ def load_training(config, model, stream):
             f"saved={saved_global}, current={cur_global} "
             f"(world={world} * batch_size={config.batch_size} * grad_accum={config.grad_accum})"
         )
-    elastic_ignore = {"batch_size", "grad_accum", "parallelism", "deterministic"}
+    elastic_ignore = {"batch_size", "grad_accum", "deterministic"}
+    if saved_is_fsdp == cur_is_fsdp:
+        elastic_ignore.add("parallelism")
     if saved_settings.get("lr_schedule") == "wsd" and cur_settings.get("lr_schedule") == "wsd":
-        # WSD allows extending or triggering decay when resuming from the stable plateau.
+        # WSD allows extending or triggering decay when resuming from the stable plateau,
+        # but forbids jumping back from an already-started decay phase onto the plateau.
+        saved_decay = int(saved_settings.get("decay_steps", 0))
+        saved_steps = int(saved_settings.get("steps", 0))
+        saved_step = int(state["step"])
+        if saved_decay > 0 and saved_step >= (saved_steps - saved_decay):
+            cur_decay_start = int(config.steps) - int(config.decay_steps)
+            if int(config.decay_steps) <= 0 or cur_decay_start > saved_step:
+                raise ValueError(
+                    f"cannot resume WSD checkpoint at step {saved_step} (already in decay >= {saved_steps - saved_decay}) "
+                    f"back onto a stable plateau (new decay start {cur_decay_start})"
+                )
         elastic_ignore.update({"steps", "decay_steps"})
     for key in set(saved_settings) | set(cur_settings):
         if key in elastic_ignore:
@@ -337,6 +484,11 @@ def load_training(config, model, stream):
     elif ref_rank["cursor"] != _cursor(stream):
         raise ValueError("training data changed")
     OfflineUpdater._restore_full_snapshot(model, state)
+    if model.episodic_memory is not None:
+        if "episodic_spans" in state:
+            model.episodic_memory.load_spans(state["episodic_spans"])
+        if "episodic_meta" in state:
+            model.episodic_memory.load_metadata(state["episodic_meta"])
     model.online_write_trained = state["writer"]
     state["_elastic"] = True
     return state

@@ -63,13 +63,16 @@ def test_sse_near_zero_perturbation_and_fixed_active_compute():
     assert post_rep["active_unique_params"] == pre_rep["active_unique_params"]
     assert post_rep["active_compute_params"] == pre_rep["active_compute_params"]
 
-    # Verify Paired Exclusion automatically unbinds once twin keys specialize below cosine threshold
+    # Verify eval() forward is strictly read-only, while flush_diverged_pairs() unbinds diverged twins
     p_gid, c_gid = grow_info["pairs"][0]
     pp, pl = divmod(p_gid, cfg.page_size)
     cp, cl = divmod(c_gid, cfg.page_size)
     with torch.no_grad():
         model.unit_pool.pages[cp].k_in.data[cl].copy_(-model.unit_pool.pages[pp].k_in.data[pl])
         model(x, update_stats=False)
+    assert int(model.unit_pool.pages[pp].paired_global_id[pl].item()) == c_gid
+    assert int(model.unit_pool.pages[cp].paired_global_id[cl].item()) == p_gid
+    assert model.unit_pool.flush_diverged_pairs() >= 1
     assert int(model.unit_pool.pages[pp].paired_global_id[pl].item()) == -1
     assert int(model.unit_pool.pages[cp].paired_global_id[cl].item()) == -1
 
@@ -220,3 +223,144 @@ def test_measured_active_params_counts_token_paths():
     model.unit_pool.grow_page()
     grown = measured_active_params(model, x)
     assert grown["routing_dot_flops_per_token_per_step"] > measured["routing_dot_flops_per_token_per_step"]
+
+
+def test_sse_v2_ttl_annealing_weight_unbinding_and_repeated_growth():
+    """Verify SSE v2 unbinds via weight divergence and TTL (even with grad_ckpt), preventing parent starvation."""
+    torch.manual_seed(707)
+    cfg = SRGConfig.from_preset(
+        "tiny",
+        n_steps=4,
+        page_size=16,
+        init_pages=2,
+        max_pages=6,
+        writable_slots=4,
+        pair_cos_threshold=0.95,
+        pair_weight_cos_threshold=0.96,
+        pair_unbind_steps=4,
+        pair_balance_weight=0.25,
+    )
+    model = AdharaSRG(cfg)
+    model.gradient_checkpointing = True
+    x = torch.randint(8, cfg.vocab_size, (2, 12), dtype=torch.long)
+    y = torch.randint(8, cfg.vocab_size, (2, 12), dtype=torch.long)
+
+    # First SSE split: pair_ttl is tracked in exact optimizer steps (not * n_steps)
+    info1 = model.unit_pool.grow_page(n_split=16, epsilon=1e-4)
+    assert info1["split_count"] == 16
+    p0, c0 = info1["pairs"][0]
+    pp0, pl0 = divmod(p0, cfg.page_size)
+    cp0, cl0 = divmod(c0, cfg.page_size)
+    assert int(model.unit_pool.pages[pp0].pair_ttl[pl0].item()) == 4
+
+    # 1) Weight-divergence unbinding: perturb V_c orthogonal to V_p while keeping keys near-identical
+    with torch.no_grad():
+        vp = model.unit_pool.pages[pp0].V.data[pl0]
+        model.unit_pool.pages[cp0].V.data[cl0].copy_(-vp)
+    unbound = model.unit_pool.flush_diverged_pairs()
+    assert unbound >= 1
+    assert int(model.unit_pool.pages[pp0].paired_global_id[pl0].item()) == -1
+    assert int(model.unit_pool.pages[cp0].paired_global_id[cl0].item()) == -1
+
+    # 2) TTL unbinding under gradient checkpointing (4 optimizer steps -> TTL hits 0)
+    model.train()
+    for _ in range(4):
+        model.zero_grad(set_to_none=True)
+        out = model(x, targets=y, update_stats=True, return_logits=False)
+        out["loss"].backward()
+        model._flush_pending_ckpt_stats()
+        model.unit_pool.step_pair_unbinding()
+
+    remaining_paired = sum(int((pg.paired_global_id >= 0).sum().item()) for pg in model.unit_pool.pages)
+    assert remaining_paired == 0, f"Expected all TTL-expired pairs to unbind, got {remaining_paired}"
+
+    # 3) Consecutive SSE split finds full parent pool with zero starvation
+    info2 = model.unit_pool.grow_page(n_split=16)
+    assert info2["split_count"] == 16
+    assert info2["unfilled_count"] == 0
+
+
+def test_sse_v2_anti_starvation_twin_balancing_and_legacy_load():
+    """Verify balance_bias rescues skewed twins as TTL progresses, and legacy state_dicts load strictly."""
+    torch.manual_seed(808)
+    cfg = SRGConfig.from_preset(
+        "tiny",
+        n_steps=4,
+        page_size=16,
+        init_pages=2,
+        max_pages=4,
+        writable_slots=4,
+        top_k_units=4,
+        pair_unbind_steps=10,
+        pair_balance_weight=0.5,
+    )
+    model = AdharaSRG(cfg)
+    model.eval()
+    pairs = model.unit_pool.split_expand([0], epsilon=0.02, target_writable=False)
+    assert len(pairs) == 1
+    p_gid, c_gid = pairs[0]
+    pp, pl = divmod(p_gid, cfg.page_size)
+    cp, cl = divmod(c_gid, cfg.page_size)
+
+    # Probe slightly toward parent key (+0.015), then advance progress and boost child's balance_bias
+    with torch.no_grad():
+        kp = torch.nn.functional.normalize(model.unit_pool.pages[pp].k_in[pl].float(), dim=-1)
+        r = kp.view(1, 1, -1)
+        x_norm = torch.randn(1, 1, cfg.d_model)
+        damp = torch.zeros(1, 1, model.unit_pool.total_slots)
+
+        # At progress=0 (step 0 after split), balance_bias is ignored -> parent wins cleanly
+        model.unit_pool.pages[cp].balance_bias[cl] = 2.0
+        model.unit_pool.pages[pp].balance_bias[pl] = -2.0
+        _, _, _, idx0, _ = model.unit_pool.forward_step(x_norm, r, damp, update_stats=False)
+        assert c_gid not in idx0.flatten().tolist()
+
+        # Halfway through TTL (progress=0.5), anti-starvation balancing lets starving child win
+        half_ttl = int(model.unit_pool.pages[pp].pair_max_ttl[pl].item()) // 2
+        model.unit_pool.pages[pp].pair_ttl[pl] = half_ttl
+        model.unit_pool.pages[cp].pair_ttl[cl] = half_ttl
+        _, _, _, idx_mid, _ = model.unit_pool.forward_step(x_norm, r, damp, update_stats=False)
+        assert c_gid in idx_mid.flatten().tolist()
+
+    # Legacy checkpoint compatibility: strip pair_ttl, pair_max_ttl, and pair_flush_step and verify strict=True load succeeds
+    legacy_sd = {
+        k: v.clone()
+        for k, v in model.state_dict().items()
+        if not k.endswith(("pair_ttl", "pair_max_ttl", "pair_flush_step"))
+    }
+    fresh = AdharaSRG(cfg)
+    while len(fresh.unit_pool.pages) < model.unit_pool.num_pages:
+        fresh.unit_pool.grow_page(n_split=1)
+    fresh.load_state_dict(legacy_sd, strict=True)
+    assert all(int(pg.pair_ttl.abs().sum().item()) == 0 for pg in fresh.unit_pool.pages)
+    assert int(fresh.unit_pool.pair_flush_step.item()) == 0
+
+
+def test_attention_group_causal_and_incremental_zero_mask_parity():
+    """Verify fast is_causal=True grouped attention and zero-mask single-token decode match exact references."""
+    torch.manual_seed(909)
+    cfg = SRGConfig.from_preset(
+        "tiny",
+        n_steps=4,
+        n_attn_ops=2,
+        n_delta_ops=2,
+        top_k_seq_ops=2,
+        fast_dispatch=True,
+        sparse_seq_dispatch=True,
+    )
+    model = AdharaSRG(cfg)
+    model.eval()
+    # Single-document sequence (no internal <BOS>, so has_doc_boundary=False -> is_causal=True fast path)
+    x = torch.randint(8, cfg.vocab_size, (2, 16), dtype=torch.long)
+    with torch.no_grad():
+        out_fast = model(x, update_stats=False)["logits"]
+        # Incremental decode step-by-step (exercises zero-mask t_q == 1 path)
+        kv = None
+        step_logits = []
+        for t in range(x.shape[1]):
+            o = model(x[:, t : t + 1], kv_cache=kv, use_cache=True, update_stats=False)
+            kv = o["kv_cache"]
+            step_logits.append(o["logits"])
+        out_inc = torch.cat(step_logits, dim=1)
+    assert float((out_fast - out_inc).abs().max().item()) < 1e-4
+

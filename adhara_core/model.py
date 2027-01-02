@@ -261,6 +261,7 @@ class MultiTokenPredictor(nn.Module):
         cur_pos = pos_coords
         cur_docs = doc_ids
         cur_weights = target_weights
+        cur_valid_row: torch.Tensor | None = None
         stage_losses: list[torch.Tensor] = []
 
         for stage in self.mtp_stages:
@@ -274,6 +275,8 @@ class MultiTokenPredictor(nn.Module):
             next_weights = cur_weights[:, 1:] if cur_weights is not None else None
 
             valid_in = (tok_in != -100) & (tok_in != PAD_ID)
+            if cur_valid_row is not None:
+                valid_in = valid_in & cur_valid_row[:, :-1]
             if cur_docs is not None:
                 same_doc = cur_docs[:, :-1] == cur_docs[:, 1:]
                 valid_pair = valid_in & same_doc
@@ -283,11 +286,30 @@ class MultiTokenPredictor(nn.Module):
 
             tok_safe = tok_in.clamp(min=0, max=vocab_size - 1)
             tok_e = tok_emb(tok_safe).to(h_prev.dtype)
-            has_boundary = (
-                bool(next_docs.shape[1] > 1 and (next_docs[:, 1:] != next_docs[:, :-1]).any())
-                if next_docs is not None
-                else False
+
+            # Strictly zero invalid / cross-<BOS> rows before fusion AND isolate them in unique
+            # negative document IDs so subsequent valid tokens in the next document can never
+            # attend to or backpropagate through a prior document's hidden state.
+            valid_f = valid_pair.unsqueeze(-1).to(h_prev.dtype)
+            h_prev_clean = h_prev * valid_f
+            tok_e_clean = tok_e * valid_f
+            invalid_doc_ids = -(
+                torch.arange(1, h_prev.shape[1] + 1, device=h_prev.device, dtype=torch.long)
+                .unsqueeze(0)
+                .expand_as(valid_pair)
             )
+            if next_docs is not None:
+                stage_docs: torch.Tensor | None = torch.where(valid_pair, next_docs, invalid_doc_ids)
+                has_boundary = bool(
+                    stage_docs.shape[1] > 1 and (stage_docs[:, 1:] != stage_docs[:, :-1]).any()
+                )
+            elif not bool(valid_pair.all().item()):
+                base_docs = torch.zeros_like(invalid_doc_ids)
+                stage_docs = torch.where(valid_pair, base_docs, invalid_doc_ids)
+                has_boundary = True
+            else:
+                stage_docs = None
+                has_boundary = False
 
             if use_ckpt:
                 def _mtp_fn(
@@ -295,19 +317,19 @@ class MultiTokenPredictor(nn.Module):
                     e_in: torch.Tensor,
                     _st: nn.Module = stage,
                     _pos: torch.Tensor = next_pos,
-                    _docs: torch.Tensor | None = next_docs,
+                    _docs: torch.Tensor | None = stage_docs,
                     _hb: bool = has_boundary,
                 ) -> torch.Tensor:
                     y_out, _ = _st(h_in, e_in, _pos, _docs, None, has_doc_boundary=_hb, need_cache=False)
                     return y_out
 
-                h_mtp = grad_checkpoint(_mtp_fn, h_prev, tok_e, use_reentrant=False)
+                h_mtp = grad_checkpoint(_mtp_fn, h_prev_clean, tok_e_clean, use_reentrant=False)
             else:
                 h_mtp, _ = stage(
-                    h_prev,
-                    tok_e,
+                    h_prev_clean,
+                    tok_e_clean,
                     next_pos,
-                    next_docs,
+                    stage_docs,
                     stage_cache=None,
                     has_doc_boundary=has_boundary,
                     need_cache=False,
@@ -333,8 +355,9 @@ class MultiTokenPredictor(nn.Module):
             cur_h = h_mtp
             cur_targets = eff_tgt
             cur_pos = next_pos
-            cur_docs = next_docs
+            cur_docs = stage_docs
             cur_weights = next_weights
+            cur_valid_row = valid_pair
 
         if not stage_losses:
             return None
@@ -601,6 +624,7 @@ class AdharaSRG(nn.Module):
         self.online_write_trained = False
         self._pending_ckpt_stats: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         self._pending_ckpt_keys: torch.Tensor | None = None
+        self._defer_stats_to_step: bool = False
 
         self.tok_emb = nn.Embedding(self.vocab_size, self.d_model)
         nn.init.normal_(self.tok_emb.weight, std=0.02)
@@ -916,6 +940,60 @@ class AdharaSRG(nn.Module):
         return x_next, r_next, next_op_damp, next_unit_damp, new_step_cache, op_ids, unit_ids, routing_state, *execution[0]
 
     @torch.no_grad()
+    def _discard_pending_ckpt_stats(self) -> None:
+        self._pending_ckpt_stats.clear()
+        self._pending_ckpt_keys = None
+
+    @torch.no_grad()
+    def _extract_pending_raw_stats(self) -> dict[str, Any] | None:
+        """Aggregate raw routing counts and Oja sums from pending step records without mutating buffers."""
+        if not self._pending_ckpt_stats:
+            self._pending_ckpt_keys = None
+            return None
+        all_keys = self._pending_ckpt_keys
+        if all_keys is None:
+            all_keys = torch.cat(
+                [F.normalize(p.k_in.float(), p=2.0, dim=-1, eps=1e-6) for p in self.unit_pool.pages], dim=0
+            )
+        device = all_keys.device
+        n_ops = self.sequence_ops.n_total
+        total_slots = all_keys.shape[0]
+        d_routing = self.unit_pool.d_routing
+
+        op_counts = torch.zeros(n_ops, device=device, dtype=torch.float32)
+        op_tokens = torch.zeros(1, device=device, dtype=torch.float32)
+        unit_counts = torch.zeros(total_slots, device=device, dtype=torch.float32)
+        unit_tokens = torch.zeros(1, device=device, dtype=torch.float32)
+        var_sum = torch.zeros(total_slots, device=device, dtype=torch.float32)
+        oja_step = torch.zeros((total_slots, d_routing), device=device, dtype=torch.float32)
+        k_eff_last = self.unit_pool.top_k
+
+        for r_det, op_ids, unit_ids in self._pending_ckpt_stats:
+            indices = op_ids.reshape(-1)
+            op_counts.scatter_add_(0, indices, torch.ones_like(indices, dtype=torch.float32))
+            op_tokens.add_(float(max(1, op_ids.shape[0] * op_ids.shape[1])))
+
+            u_raw = self.unit_pool._collect_step_raw_stats(r_det, unit_ids, all_keys)
+            unit_counts.add_(u_raw["counts"])
+            unit_tokens.add_(u_raw["n_tok"])
+            var_sum.add_(u_raw["var_sum"])
+            oja_step.add_(u_raw["oja_step"])
+            k_eff_last = int(u_raw["k_eff"])
+
+        self._pending_ckpt_stats.clear()
+        self._pending_ckpt_keys = None
+        return {
+            "op_counts": op_counts,
+            "op_tokens": op_tokens,
+            "unit_counts": unit_counts,
+            "unit_tokens": unit_tokens,
+            "var_sum": var_sum,
+            "oja_step": oja_step,
+            "all_keys": all_keys,
+            "k_eff": k_eff_last,
+        }
+
+    @torch.no_grad()
     def _flush_pending_ckpt_stats(self) -> None:
         if not self._pending_ckpt_stats:
             self._pending_ckpt_keys = None
@@ -959,7 +1037,7 @@ class AdharaSRG(nn.Module):
         halt_loss_weight: float = 0.0,
     ) -> dict[str, Any]:
         """Forward pass through the layerless Self-Routing Graph."""
-        if self._pending_ckpt_stats and not torch.is_inference_mode_enabled():
+        if self._pending_ckpt_stats and not self._defer_stats_to_step and not torch.is_inference_mode_enabled():
             self._flush_pending_ckpt_stats()
 
         if inputs_embeds is not None:
@@ -1105,7 +1183,13 @@ class AdharaSRG(nn.Module):
         mor_steps: torch.Tensor | None = None
 
         ctx = self.contextual
-        use_mor = bool(adaptive_halt and not self.training and self.config.mor_token_exit and ctx is None)
+        use_mor = bool(
+            adaptive_halt
+            and not self.training
+            and self.config.mor_token_exit
+            and ctx is None
+            and (not use_cache or bsz == 1)
+        )
         if use_mor:
             mor_active = torch.ones((bsz, seq_len), device=device, dtype=torch.bool)
             mor_steps = torch.zeros((bsz, seq_len), device=device, dtype=torch.float32)
@@ -1151,6 +1235,7 @@ class AdharaSRG(nn.Module):
                     _end: int = end_s,
                     _seen: list[bool] = seen,
                     _routes=saved_routes,
+                    _has_keys: bool = (pre_keys is not None),
                     _has_packed: bool = (packed_w is not None),
                     _init_ib: int = seg_in_block,
                 ) -> tuple[torch.Tensor, ...]:
@@ -1158,8 +1243,8 @@ class AdharaSRG(nn.Module):
                     hb, part, cur_ib = hb_in, part_in, _init_ib
                     is_initial_pass = not _seen[0]
                     _seen[0] = True
-                    seg_pk = pk_in if _has_packed else None
-                    seg_pkl = pkl_in if _has_packed else None
+                    seg_pk = pk_in if _has_keys else None
+                    seg_pkl = pkl_in if _has_keys else None
                     seg_pw = (ug_in, ve_in) if _has_packed else None
                     for offset, step in enumerate(range(_start, _end)):
                         f_op, f_unit, f_member = (None, None, None) if is_initial_pass else _routes[offset]
@@ -1311,6 +1396,9 @@ class AdharaSRG(nn.Module):
                     x = x_next
                 else:
                     mor_all_active = (mor_active is None) or bool(mor_active.all().item())
+                    step_keys: list[torch.Tensor] | None = (
+                        [] if (do_stats and self._pending_ckpt_keys is None and pre_keys is None) else None
+                    )
                     x_next, r_next, next_od, next_ud, new_sc, op_ids, unit_ids, dispatch, members, probes = self._run_step(
                         x_step_in,
                         routing_state,
@@ -1321,10 +1409,11 @@ class AdharaSRG(nn.Module):
                         s_cache,
                         n_steps_active=n_steps,
                         ablate_transitions=ablate_transitions,
-                        update_stats=do_stats,
+                        update_stats=False,
                         slot_overrides=slot_overrides,
                         has_doc_boundary=has_doc_boundary,
                         need_cache=use_cache,
+                        key_cache=step_keys,
                         x_anchor=x_anchor,
                         step_idx=s,
                         active_token_mask=(None if mor_all_active else mor_active),
@@ -1332,6 +1421,11 @@ class AdharaSRG(nn.Module):
                         precomputed_keys_lowp=pre_keys_lowp,
                         packed_weights=packed_w,
                     )
+                    if do_stats and self._pending_ckpt_keys is None:
+                        if pre_keys is not None:
+                            self._pending_ckpt_keys = pre_keys.detach()
+                        elif step_keys:
+                            self._pending_ckpt_keys = step_keys[0]
                     if self.step_attn_res is not None:
                         delta_x = x_next - x_step_in
                         if mor_active is not None and not mor_all_active:
@@ -1350,7 +1444,7 @@ class AdharaSRG(nn.Module):
                         unit_damping = torch.where(mask_3d, next_ud, unit_damping)
                     else:
                         x, routing_state, op_damping, unit_damping = x_next, r_next, next_od, next_ud
-                if do_stats and use_ckpt:
+                if do_stats:
                     self._pending_ckpt_stats.append((dispatch.detach(), op_ids.detach(), unit_ids.detach()))
                 if record_trace and return_hidden:
                     trace_routes.append(dispatch.detach().cpu())
@@ -1611,6 +1705,8 @@ class AdharaSRG(nn.Module):
                 out["trace"]["route_tensor"] = torch.stack(trace_routes)
                 if self.aligned is not None or ctx is not None:
                     out["trace"]["depth_weights"] = weights.detach().cpu()
+        if do_stats and not use_ckpt and not self._defer_stats_to_step and not torch.is_inference_mode_enabled():
+            self._flush_pending_ckpt_stats()
         return out
 
     def forward_duplex(

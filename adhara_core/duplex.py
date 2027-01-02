@@ -248,12 +248,29 @@ class TTSStreamSink:
 class SentenceChunkedTextSink(TTSStreamSink):
     """Low-latency phrase buffer that flushes TTS-ready chunks on punctuation and aborts cleanly on YIELD."""
 
-    def __init__(self, *, min_flush_chars: int = 4, max_chunk_chars: int = 48) -> None:
+    def __init__(
+        self,
+        *,
+        min_flush_chars: int = 4,
+        max_chunk_chars: int = 48,
+        max_history: int = 1024,
+    ) -> None:
         self.min_flush_chars = max(1, int(min_flush_chars))
         self.max_chunk_chars = max(self.min_flush_chars, int(max_chunk_chars))
+        self.max_history = max(16, int(max_history))
         self._buf: list[str] = []
         self.flushed_phrases: list[str] = []
         self.abort_events: list[str] = []
+
+    def _record_phrase(self, phrase: str) -> None:
+        self.flushed_phrases.append(phrase)
+        if len(self.flushed_phrases) > self.max_history:
+            del self.flushed_phrases[: -self.max_history]
+
+    def _record_abort(self, reason: str) -> None:
+        self.abort_events.append(reason)
+        if len(self.abort_events) > self.max_history:
+            del self.abort_events[: -self.max_history]
 
     def pending_text(self) -> str:
         return "".join(self._buf)
@@ -273,7 +290,7 @@ class SentenceChunkedTextSink(TTSStreamSink):
             self._buf.clear()
             if phrase:
                 emitted.append(phrase)
-                self.flushed_phrases.append(phrase)
+                self._record_phrase(phrase)
                 self.on_flush(phrase)
         return emitted
 
@@ -282,13 +299,13 @@ class SentenceChunkedTextSink(TTSStreamSink):
         self._buf.clear()
         if not phrase:
             return []
-        self.flushed_phrases.append(phrase)
+        self._record_phrase(phrase)
         self.on_flush(phrase)
         return [phrase]
 
     def on_abort(self, reason: str = "user_barge_in") -> None:
         self._buf.clear()
-        self.abort_events.append(reason)
+        self._record_abort(reason)
 
 
 # ============================================================================
@@ -445,6 +462,7 @@ class DuplexSession:
         tts_sink: TTSStreamSink | None = None,
         audio_codec: DuplexModalityCodec | None = None,
         silence_write_patience: int = 2,
+        max_user_turn_tokens: int = 512,
     ) -> None:
         if model.duplex is None:
             raise ValueError("AdharaSRG must have duplex enabled (call model.enable_duplex() or set duplex_enabled=True)")
@@ -453,6 +471,7 @@ class DuplexSession:
         self.tts_sink = tts_sink if tts_sink is not None else SentenceChunkedTextSink()
         self.audio_codec = audio_codec
         self.silence_write_patience = max(1, int(silence_write_patience))
+        self.max_user_turn_tokens = max(16, int(max_user_turn_tokens))
         self.reset()
 
     def reset(self) -> None:
@@ -645,23 +664,23 @@ class DuplexSession:
                 emitted_audio = [int(torch.argmax(al[0, -1]).item()) for al in out["audio_logits"]]
                 self.assistant_prev_audio = emitted_audio
 
-        # Strict user-only online episodic write on end-of-user-utterance silence boundary.
+        # Strict user-only online episodic write on end-of-user-utterance silence boundary,
+        # always clearing and bounding _user_turn_ids so long-running sessions never leak RAM.
         wrote_slots = 0
         max_beta = 0.0
         if int(user_token_id) != DUPLEX_SILENCE_ID:
             self._user_turn_ids.append(int(user_token_id))
+            if len(self._user_turn_ids) > self.max_user_turn_tokens:
+                del self._user_turn_ids[: -self.max_user_turn_tokens]
             self._consec_user_silence = 0
         else:
             self._consec_user_silence += 1
-            if (
-                allow_write
-                and self._user_turn_ids
-                and self._consec_user_silence == self.silence_write_patience
-            ):
-                user_only = torch.tensor([[BOS_ID, *self._user_turn_ids]], device=device, dtype=torch.long)
-                obs = self.model.observe_user_turn(user_only, allow_write=True, differentiable=False, commit=True)
-                wrote_slots = int(obs.get("committed", 0))
-                max_beta = float(obs.get("max_beta", 0.0))
+            if self._user_turn_ids and self._consec_user_silence == self.silence_write_patience:
+                if allow_write:
+                    user_only = torch.tensor([[BOS_ID, *self._user_turn_ids]], device=device, dtype=torch.long)
+                    obs = self.model.observe_user_turn(user_only, allow_write=True, differentiable=False, commit=True)
+                    wrote_slots = int(obs.get("committed", 0))
+                    max_beta = float(obs.get("max_beta", 0.0))
                 self._user_turn_ids.clear()
 
         self.tick_index += 1

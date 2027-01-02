@@ -554,6 +554,10 @@ class LatentAttnOp(nn.Module):
             attn_out = self._windowed(q, k, v, q_doc_ids, kv_doc_ids)
         elif not doc_split and past_len == 0 and not self.decay:
             attn_out = _safe_causal_sdpa(q, k, v)
+        elif not doc_split and t_q == 1 and not self.decay:
+            # Single-token incremental decode attends to all cached keys 0..past_len (100% causal):
+            # skip allocating an all-True [B, 1, 1, t_kv] mask so FlashDecoding runs zero-mask fast path.
+            attn_out = _safe_sdpa(q, k, v, attn_mask=None, is_causal=False)
         else:
             q_idx = torch.arange(past_len, past_len + t_q, device=x_norm.device).unsqueeze(1)
             k_idx = torch.arange(0, t_kv, device=x_norm.device).unsqueeze(0)
@@ -916,7 +920,7 @@ class SequenceOpPool(nn.Module):
             self.usage_ema = ue.to(device=self.usage_ema.device, dtype=torch.float32)
         return self
 
-    def _attention_group(self, x, z, pos, kv_pos, docs, kv_docs, gates, ablate):
+    def _attention_group(self, x, z, pos, kv_pos, docs, kv_docs, gates, ablate, *, has_doc_boundary: bool = True):
         """One Q/K/V projection and SDPA call per group for ordinary packed training."""
         ops = self.attn_ops
         n, b, t, d = len(ops), *x.shape
@@ -944,9 +948,13 @@ class SequenceOpPool(nn.Module):
         if ops[0].attn_v_norm:
             v = _scale_free_v_norm(v, self.config.norm_eps)
         mask = None
-        if docs is not None and kv_docs is not None:
-            mask = (docs[:, :, None] == kv_docs[:, None]).tril(diagonal=length-t)[:, None]
-        out = _safe_sdpa(q, k, v, attn_mask=mask, is_causal=mask is None)
+        if has_doc_boundary and docs is not None and kv_docs is not None:
+            mask = (docs[:, :, None] == kv_docs[:, None]).tril(diagonal=length - t)[:, None]
+        elif length != t:
+            q_idx = torch.arange(length - t, length, device=x.device).unsqueeze(1)
+            k_idx = torch.arange(0, length, device=x.device).unsqueeze(0)
+            mask = (k_idx <= q_idx).unsqueeze(0).unsqueeze(0).expand(b, 1, t, length)
+        out = _safe_sdpa(q, k, v, attn_mask=mask, is_causal=(mask is None))
         out = out.reshape(b, n, heads, t, width).permute(1, 0, 3, 2, 4).reshape(n, b*t, d)
         o = torch.stack([op.o_proj.weight for op in ops])
         dx = torch.bmm(out, o.transpose(1, 2))
@@ -1194,7 +1202,16 @@ class SequenceOpPool(nn.Module):
         )
         if grouped:
             dx_total, dr_total = self._attention_group(
-                x_norm, z_all, pos_coords, kv_pos, doc_ids, kv_doc, dense_gates, ablate_transitions)
+                x_norm,
+                z_all,
+                pos_coords,
+                kv_pos,
+                doc_ids,
+                kv_doc,
+                dense_gates,
+                ablate_transitions,
+                has_doc_boundary=bool(has_doc_boundary),
+            )
         kv_cs = (
             compute_mrope_cos_sin(
                 kv_pos,
