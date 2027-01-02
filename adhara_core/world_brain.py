@@ -1353,6 +1353,8 @@ class Adhara31WorldBrain:
         self._fifo_lock = threading.RLock()
         self._bus_bind_lock = threading.RLock()
         self._pending_user_tokens: deque[int] = deque(maxlen=512)
+        self._pending_user_seqs: deque[int] = deque()
+        self._next_reserve_seq: int = 1
         self._pending_overflow_tokens: deque[int] = deque()
         self._pending_raw_user_texts: deque[str] = deque()
         self._pending_raw_max_items: int = 256
@@ -1370,6 +1372,8 @@ class Adhara31WorldBrain:
         with fifo_lock:
             self.duplex_session.reset()
             self._pending_user_tokens.clear()
+            if hasattr(self, "_pending_user_seqs"):
+                self._pending_user_seqs.clear()
             self._pending_overflow_tokens.clear()
             self._pending_raw_user_texts.clear()
             self._pending_raw_chars = 0
@@ -1423,18 +1427,36 @@ class Adhara31WorldBrain:
 
     def _next_user_token_id(self, user_text: str) -> int:
         """Enqueue multi-token user utterances into a bounded FIFO and stream 1 token per 80 ms tick."""
+        tok_id, _ = self._reserve_user_token_id(user_text)
+        return tok_id
+
+    def _reserve_user_token_id(self, user_text: str) -> tuple[int, int]:
+        """Reserve the next user token along with its monotonic sequence ID for ordered restore (P1-R10-04)."""
         fifo_lock = getattr(self, "_fifo_lock", None)
         if fifo_lock is None:
             fifo_lock = threading.RLock()
             self._fifo_lock = fifo_lock
         with fifo_lock:
             self._enqueue_user_text(user_text)
+            seqs = getattr(self, "_pending_user_seqs", None)
+            if seqs is None:
+                seqs = deque()
+                self._pending_user_seqs = seqs
+            # Align sequence deque for any newly appended tokens.
+            while len(seqs) < len(self._pending_user_tokens):
+                nxt = int(getattr(self, "_next_reserve_seq", 1))
+                self._next_reserve_seq = nxt + 1
+                seqs.append(nxt)
             if self._pending_user_tokens:
-                return int(self._pending_user_tokens.popleft())
-            return 0
+                tok_id = int(self._pending_user_tokens.popleft())
+                seq_id = int(seqs.popleft()) if seqs else 0
+                return tok_id, seq_id
+            return 0, 0
 
-    def _restore_user_token_head(self, tok_id: int, expected_lifecycle_epoch: int) -> bool:
-        """Restore a reserved user token to FIFO head if rejected by a same-lifecycle rebind (P1-R10-04)."""
+    def _restore_user_token_head(
+        self, tok_id: int, expected_lifecycle_epoch: int, *, reserve_seq: int = 0
+    ) -> bool:
+        """Restore a reserved user token in original sequence order if rejected by a same-lifecycle rebind (P1-R10-04)."""
         if int(tok_id) == 0:
             return False
         fifo_lock = getattr(self, "_fifo_lock", None)
@@ -1444,11 +1466,33 @@ class Adhara31WorldBrain:
         with fifo_lock:
             if self.duplex_session.lifecycle_epoch() != int(expected_lifecycle_epoch):
                 return False
+            seqs = getattr(self, "_pending_user_seqs", None)
+            if seqs is None:
+                seqs = deque()
+                self._pending_user_seqs = seqs
+            while len(seqs) < len(self._pending_user_tokens):
+                nxt = int(getattr(self, "_next_reserve_seq", 1))
+                self._next_reserve_seq = nxt + 1
+                seqs.append(nxt)
             cap = self._pending_user_tokens.maxlen
             if cap is not None and len(self._pending_user_tokens) >= cap:
                 tail = self._pending_user_tokens.pop()
+                if seqs:
+                    seqs.pop()
                 self._pending_overflow_tokens.appendleft(tail)
-            self._pending_user_tokens.appendleft(int(tok_id))
+            # Insert in ascending reserve_seq order so concurrent restores never invert token order!
+            toks_list = list(self._pending_user_tokens)
+            seqs_list = list(seqs)
+            ins_idx = 0
+            if reserve_seq > 0:
+                while ins_idx < len(seqs_list) and seqs_list[ins_idx] < int(reserve_seq):
+                    ins_idx += 1
+            toks_list.insert(ins_idx, int(tok_id))
+            seqs_list.insert(ins_idx, int(reserve_seq))
+            self._pending_user_tokens.clear()
+            self._pending_user_tokens.extend(toks_list)
+            seqs.clear()
+            seqs.extend(seqs_list)
             return True
 
     @torch.no_grad()
@@ -1710,6 +1754,11 @@ class Adhara31WorldBrain:
         """Advance System 1 by one 80 ms full-duplex tick with dual-track memory & safety gating."""
         assert self.srg.episodic_memory is not None
         t0 = time.perf_counter()
+        entry_life_ep = self.duplex_session.lifecycle_epoch()
+        fifo_lock = getattr(self, "_fifo_lock", None)
+        if fifo_lock is None:
+            fifo_lock = threading.RLock()
+            self._fifo_lock = fifo_lock
         committed = 0
         overwritten = 0
         cross_overwritten = 0
@@ -1721,13 +1770,16 @@ class Adhara31WorldBrain:
         )
 
         # Red Line #3: Execute immediate safety YIELD BEFORE any OOD lookup or memory lock wait
-        # so emergency braking is NEVER delayed by GPU sync or _mem_lock contention (P0-R3-03).
+        # so emergency braking is NEVER delayed by GPU sync or _mem_lock contention (P0-R3-03 / P1-R10-02).
         if safe_hold and safety_reflex_shortcircuit:
             sys0_done = time.perf_counter()
             duplex_res = self.duplex_session.force_safety_yield(
                 reason=packet.abstention_reason or "horizon_1mm_abstention",
+                expected_lifecycle_epoch=entry_life_ep,
             )
-            self._defer_user_text_fast(user_text)
+            with fifo_lock:
+                if self.duplex_session.lifecycle_epoch() == entry_life_ep:
+                    self._defer_user_text_fast(user_text)
             # Optional read-only OOD visual prototype lookup AFTER safety YIELD completes,
             # without mutating the caller's packet in-place (P2-R3-02).
             if roi_features is not None:
@@ -1737,7 +1789,8 @@ class Adhara31WorldBrain:
                         ood_matches[ent.track_id] = self.identify_object(
                             feat, min_cosine=ood_min_cosine, min_margin=ood_min_margin
                         )
-            self.step_counter += 1
+            if duplex_res.entry_rejected_reason != "lifecycle_reset":
+                self.step_counter += 1
             total_ms = (time.perf_counter() - t0) * 1000.0
             return WorldBrainTickResult(
                 packet=packet,
@@ -1792,7 +1845,33 @@ class Adhara31WorldBrain:
 
         # Track C: explicit world-state frame S_t -> WorldStateFrameBridge -> 80 ms DuplexSession
         state_vec = packet.to_state_vector(self.world_state_dim)
-        user_tok_id = self._next_user_token_id(user_text)
+        with fifo_lock:
+            if self.duplex_session.lifecycle_epoch() != entry_life_ep:
+                duplex_res = DuplexTickResult(
+                    tick_index=-1,
+                    action=DuplexAction.YIELD,
+                    action_name="YIELD",
+                    action_probs={"LISTEN": 0.0, "SPEAK": 0.0, "BACKCHANNEL": 0.0, "YIELD": 1.0},
+                    emitted_token_id=0,
+                    emitted_text="",
+                    tts_flushed=[],
+                    abort_tts=True,
+                    steps_executed=0,
+                    tick_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                    entry_rejected_reason="lifecycle_reset",
+                )
+                return WorldBrainTickResult(
+                    packet=packet,
+                    duplex=duplex_res,
+                    committed_entities=committed,
+                    overwritten_entities=overwritten,
+                    safe_hold=safe_hold,
+                    ood_matches=ood_matches,
+                    system0_ms=round((sys0_done - t0) * 1000.0, 3),
+                    total_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                    cross_entity_overwrites=cross_overwritten,
+                )
+            user_tok_id, user_tok_seq = self._reserve_user_token_id(user_text)
         action_override = DuplexAction.YIELD if safe_hold else None
 
         duplex_res = self.duplex_session.step(
@@ -1801,8 +1880,12 @@ class Adhara31WorldBrain:
             force_interrupt=bool(force_interrupt or safe_hold),
             action_override=action_override,
             steps_override=steps_override,
+            expected_lifecycle_epoch=entry_life_ep,
         )
-        self.step_counter += 1
+        if duplex_res.entry_rejected_reason == "binding_changed" and user_tok_id != 0:
+            self._restore_user_token_head(user_tok_id, entry_life_ep, reserve_seq=user_tok_seq)
+        if duplex_res.entry_rejected_reason != "lifecycle_reset":
+            self.step_counter += 1
         total_ms = (time.perf_counter() - t0) * 1000.0
         return WorldBrainTickResult(
             packet=packet,
@@ -1827,6 +1910,8 @@ class Adhara31WorldBrain:
         steps_override: int | None = None,
     ) -> WorldBrainTickResult:
         """Advance System-1 full-duplex chat cleanly from a decoupled ``WorldStateBus`` without blocking on Vision."""
+        # Capture call-start lifecycle BEFORE bus snapshot so reset_session() during snapshot is isolated (P1-R10-02).
+        entry_life_ep = self.duplex_session.lifecycle_epoch()
         pkt, state_vec, _, pre_safety_ver, bus_hold = bus.snapshot_state_only()
         if pkt is None:
             pkt = WorldStatePacket(
@@ -1834,16 +1919,47 @@ class Adhara31WorldBrain:
                 visual_frontend=self.visual_frontend.name,
             )
         t0 = time.perf_counter()
-        # Cross-tick safety lifecycle check (P0-R3-02 / P0-R9-01A / P1-R10-02): capture entry
-        # lifecycle epoch atomically with (bus_id, safety_version) BEFORE dequeuing any user input!
+        # Cross-tick safety lifecycle check (P0-R3-02 / P0-R9-01A / P1-R10-02 / P1-R10-05): verify
+        # entry_life_ep and allocate/capture monotonic _bus_bind_epoch (prevents X->Y->X ABA and
+        # blocks pre-subscription delayed ticks from clobbering newer bus subscriptions!).
         cur_bus_key = (int(bus.bus_id), int(pre_safety_ver))
         with self.duplex_session._state_lock:
-            entry_life_ep = int(getattr(self.duplex_session, "_lifecycle_epoch", 0))
-            last_bus_key = getattr(self.duplex_session, "_last_bus_key", None)
-            if last_bus_key is not None and last_bus_key != cur_bus_key:
-                self.duplex_session.abort_stale_buffers(
-                    reason="inter_tick_safety_domain_or_version_change"
+            if int(getattr(self.duplex_session, "_lifecycle_epoch", 0)) != entry_life_ep:
+                duplex_res = DuplexTickResult(
+                    tick_index=-1,
+                    action=DuplexAction.YIELD,
+                    action_name="YIELD",
+                    action_probs={"LISTEN": 0.0, "SPEAK": 0.0, "BACKCHANNEL": 0.0, "YIELD": 1.0},
+                    emitted_token_id=0,
+                    emitted_text="",
+                    tts_flushed=[],
+                    abort_tts=True,
+                    steps_executed=0,
+                    tick_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                    safety_version=pre_safety_ver,
+                    session_output_epoch=0,
+                    safety_domain=bus.bus_id,
+                    entry_rejected_reason="lifecycle_reset",
                 )
+                return WorldBrainTickResult(
+                    packet=pkt,
+                    duplex=duplex_res,
+                    committed_entities=0,
+                    overwritten_entities=0,
+                    safe_hold=bool(bus_hold or pkt.abstention_triggered),
+                    ood_matches={},
+                    system0_ms=0.0,
+                    total_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                    cross_entity_overwrites=0,
+                )
+            last_bus_key = getattr(self.duplex_session, "_last_bus_key", None)
+            if last_bus_key != cur_bus_key:
+                if last_bus_key is not None:
+                    self.duplex_session.abort_stale_buffers(
+                        reason="inter_tick_safety_domain_or_version_change"
+                    )
+                self.duplex_session._bus_bind_epoch = int(getattr(self.duplex_session, "_bus_bind_epoch", 0)) + 1
+            tick_bus_epoch = int(getattr(self.duplex_session, "_bus_bind_epoch", 0))
             self.duplex_session._last_bus_key = cur_bus_key
             self.duplex_session._last_bus_safety_version = pre_safety_ver
 
@@ -1861,11 +1977,13 @@ class Adhara31WorldBrain:
         if safe_hold and safety_reflex_shortcircuit:
             duplex_res = self.duplex_session.force_safety_yield(
                 reason=bus.abstention_reason or pkt.abstention_reason or "horizon_1mm_abstention",
+                expected_lifecycle_epoch=entry_life_ep,
             )
             with fifo_lock:
                 if self.duplex_session.lifecycle_epoch() == entry_life_ep:
                     self._defer_user_text_fast(user_text)
-            self.step_counter += 1
+            if duplex_res.entry_rejected_reason != "lifecycle_reset":
+                self.step_counter += 1
             return WorldBrainTickResult(
                 packet=pkt,
                 duplex=duplex_res,
@@ -1880,7 +1998,6 @@ class Adhara31WorldBrain:
 
         with fifo_lock:
             if self.duplex_session.lifecycle_epoch() != entry_life_ep:
-                # Session was reset before we even reserved user_text: fail closed with zero pollution!
                 duplex_res = DuplexTickResult(
                     tick_index=-1,
                     action=DuplexAction.YIELD,
@@ -1908,17 +2025,19 @@ class Adhara31WorldBrain:
                     total_ms=round((time.perf_counter() - t0) * 1000.0, 3),
                     cross_entity_overwrites=0,
                 )
-            user_tok_id = self._next_user_token_id(user_text)
+            user_tok_id, user_tok_seq = self._reserve_user_token_id(user_text)
 
-        # Unified (bus_id, sink_identity, subscription_id, binding_epoch, lifecycle_epoch) transaction
-        # (P0-R8-01B / P0-R9-01 / P1-R10-02 / P1-R10-04).
+        # Unified (bus_id, bus_bind_epoch, sink_identity, subscription_id, binding_epoch, lifecycle_epoch)
+        # transaction (P0-R8-01B / P0-R9-01 / P1-R10-02 / P1-R10-04 / P1-R10-05).
         bind_lock = getattr(self, "_bus_bind_lock", None)
         if bind_lock is None:
             bind_lock = threading.RLock()
             self._bus_bind_lock = bind_lock
         with bind_lock:
-            cur_sink, cur_bind_ep, cur_life_ep_bind = self.duplex_session.snapshot_session_binding()
-            if cur_life_ep_bind == entry_life_ep:
+            cur_sink, cur_bind_ep, cur_life_ep_bind, cur_bus_ep_bind = self.duplex_session.snapshot_full_binding()
+            # P1-R10-05: Only touch subscriptions/cancellations if THIS tick still owns BOTH lifecycle
+            # AND monotonic bus_bind_epoch (blocks delayed X tick from cancelling/unsubscribing newer Y)!
+            if cur_life_ep_bind == entry_life_ep and cur_bus_ep_bind == tick_bus_epoch:
                 make_hook = getattr(cur_sink, "make_domain_cancel_hook", None)
                 sink_cancel = (
                     make_hook(bus.bus_id)
@@ -1941,11 +2060,14 @@ class Adhara31WorldBrain:
                 if getattr(self, "_attached_bus_sub", None) is None and callable(sink_cancel):
                     new_sub_id = bus.register_abort_listener(sink_cancel)
                     self._attached_bus_sub = (bus, new_sub_id, cur_sink, cur_bind_ep)
-                    cur_sink_after, cur_bind_ep_after, cur_life_after = self.duplex_session.snapshot_session_binding()
+                    cur_sink_after, cur_bind_ep_after, cur_life_after, cur_bus_after = (
+                        self.duplex_session.snapshot_full_binding()
+                    )
                     if (
                         cur_sink_after is not cur_sink
                         or cur_bind_ep_after != cur_bind_ep
                         or cur_life_after != entry_life_ep
+                        or cur_bus_after != tick_bus_epoch
                     ):
                         bus.unregister_abort_subscription(new_sub_id)
                         self._attached_bus_sub = None
@@ -1975,22 +2097,24 @@ class Adhara31WorldBrain:
             expected_binding_epoch=cur_bind_ep,
             expected_bus_id=bus.bus_id,
             expected_bus_key=cur_bus_key,
+            expected_bus_bind_epoch=tick_bus_epoch,
             expected_lifecycle_epoch=entry_life_ep,
             source_validator=_bus_emit_valid,
         )
-        # P1-R10-04: Preserve reserved user token ONLY on same-lifecycle binding rejection;
-        # discard cleanly when rejected due to lifecycle reset!
+        # P1-R10-04: Preserve reserved user token in exact sequence order on ANY same-lifecycle
+        # binding rejection (entry OR mid-forward!); discard cleanly on lifecycle reset!
         if duplex_res.entry_rejected_reason == "binding_changed" and user_tok_id != 0:
-            self._restore_user_token_head(user_tok_id, entry_life_ep)
+            self._restore_user_token_head(user_tok_id, entry_life_ep, reserve_seq=user_tok_seq)
 
         tripped_mid_tick = bool(safe_hold or bus.is_safe_hold or bus.safety_version != pre_safety_ver)
         if tripped_mid_tick and duplex_res.action != DuplexAction.YIELD:
-            # P1-R10-05: Post-commit catch verifies ALL ownership dimensions atomically under
-            # _state_lock so a delayed tick from an old bus can NEVER cancel a newer bus's output!
+            # P1-R10-05: Post-commit catch verifies ALL six ownership dimensions atomically under
+            # _state_lock (including monotonic _bus_bind_epoch against X->Y->X ABA)!
             with self.duplex_session._state_lock:
                 now_sink = self.duplex_session.tts_sink
                 now_bind_ep = int(getattr(self.duplex_session, "_sink_binding_epoch", 0))
                 now_life_ep = int(getattr(self.duplex_session, "_lifecycle_epoch", 0))
+                now_bus_ep = int(getattr(self.duplex_session, "_bus_bind_epoch", 0))
                 now_bus_key = getattr(self.duplex_session, "_last_bus_key", None)
                 ep_fn = getattr(now_sink, "session_output_epoch", None)
                 now_out_ep = int(ep_fn(self.duplex_session.session_id)) if callable(ep_fn) else 0
@@ -1998,6 +2122,7 @@ class Adhara31WorldBrain:
                     now_sink is cur_sink
                     and now_bind_ep == cur_bind_ep
                     and now_life_ep == entry_life_ep
+                    and now_bus_ep == tick_bus_epoch
                     and now_bus_key == cur_bus_key
                     and (
                         duplex_res.session_output_epoch is None
