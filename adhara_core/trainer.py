@@ -431,8 +431,8 @@ def train_with_expansion(
         raise ValueError("positive steps and batch dimensions required")
     if train_cfg.lr_schedule not in ("cosine", "wsd"):
         raise ValueError(f"unknown lr_schedule {train_cfg.lr_schedule!r}; expected 'cosine' or 'wsd'")
-    if train_cfg.decay_steps < 0:
-        raise ValueError("decay_steps must be nonnegative")
+    if not isinstance(train_cfg.decay_steps, int) or isinstance(train_cfg.decay_steps, bool) or train_cfg.decay_steps < 0:
+        raise ValueError("decay_steps must be a finite nonnegative integer")
     if train_cfg.parallelism not in PARALLELISM_MODES:
         raise ValueError(f"unknown parallelism {train_cfg.parallelism!r}; expected one of {PARALLELISM_MODES}")
     if train_cfg.expansion_steps and world > 1 and train_cfg.parallelism in ("fsdp_zero2", "fsdp_zero3"):
@@ -450,8 +450,8 @@ def train_with_expansion(
         raise ValueError("min_lr must be finite and nonnegative")
     if train_cfg.weight_decay < 0.0 or not math.isfinite(train_cfg.weight_decay):
         raise ValueError("weight_decay must be finite and nonnegative")
-    if train_cfg.warmup_steps < 0:
-        raise ValueError("warmup_steps must be nonnegative")
+    if not isinstance(train_cfg.warmup_steps, int) or isinstance(train_cfg.warmup_steps, bool) or train_cfg.warmup_steps < 0:
+        raise ValueError("warmup_steps must be a finite nonnegative integer")
     if train_cfg.checkpoint_every < 0 or (train_cfg.checkpoint_every and not train_cfg.checkpoint_path):
         raise ValueError("invalid checkpoint interval or missing path")
     if train_cfg.stop_after is not None and not 0 < train_cfg.stop_after <= train_cfg.steps:
@@ -789,8 +789,8 @@ def train_sft(
         raise ValueError("positive steps and batch dimensions required")
     if sft_cfg.lr_schedule not in ("cosine", "wsd"):
         raise ValueError(f"unknown lr_schedule {sft_cfg.lr_schedule!r}; expected 'cosine' or 'wsd'")
-    if sft_cfg.decay_steps < 0:
-        raise ValueError("decay_steps must be nonnegative")
+    if not isinstance(sft_cfg.decay_steps, int) or isinstance(sft_cfg.decay_steps, bool) or sft_cfg.decay_steps < 0:
+        raise ValueError("decay_steps must be a finite nonnegative integer")
     if sft_cfg.parallelism not in PARALLELISM_MODES:
         raise ValueError(f"unknown parallelism {sft_cfg.parallelism!r}; expected one of {PARALLELISM_MODES}")
     if sft_cfg.think_loss_weight < 0.0 or not math.isfinite(sft_cfg.think_loss_weight):
@@ -805,8 +805,8 @@ def train_sft(
         raise ValueError("min_lr must be finite and nonnegative")
     if sft_cfg.weight_decay < 0.0 or not math.isfinite(sft_cfg.weight_decay):
         raise ValueError("weight_decay must be finite and nonnegative")
-    if sft_cfg.warmup_steps < 0:
-        raise ValueError("warmup_steps must be nonnegative")
+    if not isinstance(sft_cfg.warmup_steps, int) or isinstance(sft_cfg.warmup_steps, bool) or sft_cfg.warmup_steps < 0:
+        raise ValueError("warmup_steps must be a finite nonnegative integer")
 
     rng = random.Random(sft_cfg.seed + rank)
     random.seed(sft_cfg.seed + rank)

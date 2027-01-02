@@ -315,10 +315,11 @@ def test_sse_v2_anti_starvation_twin_balancing_and_legacy_load():
         _, _, _, idx0, _ = model.unit_pool.forward_step(x_norm, r, damp, update_stats=False)
         assert c_gid not in idx0.flatten().tolist()
 
-        # Halfway through TTL (progress=0.5), anti-starvation balancing lets starving child win
-        half_ttl = int(model.unit_pool.pages[pp].pair_max_ttl[pl].item()) // 2
-        model.unit_pool.pages[pp].pair_ttl[pl] = half_ttl
-        model.unit_pool.pages[cp].pair_ttl[cl] = half_ttl
+        # During the smooth unlock phase (progress=0.75), anti-starvation balance_bias smoothly
+        # admits the starving child into Top-K without inducing a hard winner flip on [0, 0.5].
+        quarter_ttl = int(model.unit_pool.pages[pp].pair_max_ttl[pl].item()) // 4
+        model.unit_pool.pages[pp].pair_ttl[pl] = quarter_ttl
+        model.unit_pool.pages[cp].pair_ttl[cl] = quarter_ttl
         _, _, _, idx_mid, _ = model.unit_pool.forward_step(x_norm, r, damp, update_stats=False)
         assert c_gid in idx_mid.flatten().tolist()
 

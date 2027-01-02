@@ -94,6 +94,12 @@ class SRGEpisodicMemoryBank(nn.Module):
         self.visual_prototypes: dict[int, torch.Tensor] = {}
         # Reentrant lock serializing concurrent chat vs vision-entity memory slot allocations
         self._mem_lock = threading.RLock()
+        self._mutation_version: int = 0
+
+    @property
+    def mutation_version(self) -> int:
+        with self._mem_lock:
+            return int(self._mutation_version)
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
@@ -139,6 +145,7 @@ class SRGEpisodicMemoryBank(nn.Module):
             for sid in list(self.visual_prototypes):
                 if sid < self.n_writable:
                     del self.visual_prototypes[sid]
+            self._mutation_version += 1
 
     def export_spans(self) -> dict[int, list[int]]:
         with self._mem_lock:
@@ -147,12 +154,12 @@ class SRGEpisodicMemoryBank(nn.Module):
     def load_spans(self, spans: dict[int, list[int]] | None) -> None:
         with self._mem_lock:
             self.slot_spans = {}
-            if not spans:
-                return
-            for k, v in spans.items():
-                sid = int(k)
-                if 0 <= sid < self.n_slots:
-                    self.slot_spans[sid] = [int(t) for t in v[: self.max_span_tokens]]
+            if spans:
+                for k, v in spans.items():
+                    sid = int(k)
+                    if 0 <= sid < self.n_slots:
+                        self.slot_spans[sid] = [int(t) for t in v[: self.max_span_tokens]]
+            self._mutation_version += 1
 
     def export_metadata(self) -> dict[str, Any]:
         """Export dual-track deterministic entity index and normalized visual prototypes."""
@@ -165,9 +172,10 @@ class SRGEpisodicMemoryBank(nn.Module):
             }
 
     def export_atomic_snapshot(self) -> dict[str, Any]:
-        """Capture state_dict, spans, and entity/prototype metadata under one lock transaction (P1-R4-04)."""
+        """Capture state_dict, spans, entity/prototype metadata, and mutation_version under one lock transaction (P1-R4-04)."""
         with self._mem_lock:
             return {
+                "mutation_version": int(self._mutation_version),
                 "state_dict": {k: v.detach().cpu().clone() for k, v in self.state_dict().items()},
                 "spans": {int(k): [int(t) for t in v] for k, v in self.slot_spans.items()},
                 "meta": {
@@ -183,20 +191,20 @@ class SRGEpisodicMemoryBank(nn.Module):
         with self._mem_lock:
             self.entity_slot_map = {}
             self.visual_prototypes = {}
-            if not meta:
-                return
-            for eid, sid in (meta.get("entity_slot_map") or {}).items():
-                sid_i = int(sid)
-                if 0 <= sid_i < self.n_slots:
-                    self.entity_slot_map[str(eid)] = sid_i
-            for sid, vec in (meta.get("visual_prototypes") or {}).items():
-                sid_i = int(sid)
-                if 0 <= sid_i < self.n_slots and isinstance(vec, torch.Tensor) and vec.numel() > 0:
-                    t = vec.detach().cpu().float()
-                    if t.ndim == 2:
-                        self.visual_prototypes[sid_i] = F.normalize(t, dim=-1, eps=1e-12)
-                    else:
-                        self.visual_prototypes[sid_i] = F.normalize(t.reshape(-1), dim=-1, eps=1e-12)
+            if meta:
+                for eid, sid in (meta.get("entity_slot_map") or {}).items():
+                    sid_i = int(sid)
+                    if 0 <= sid_i < self.n_slots:
+                        self.entity_slot_map[str(eid)] = sid_i
+                for sid, vec in (meta.get("visual_prototypes") or {}).items():
+                    sid_i = int(sid)
+                    if 0 <= sid_i < self.n_slots and isinstance(vec, torch.Tensor) and vec.numel() > 0:
+                        t = vec.detach().cpu().float()
+                        if t.ndim == 2:
+                            self.visual_prototypes[sid_i] = F.normalize(t, dim=-1, eps=1e-12)
+                        else:
+                            self.visual_prototypes[sid_i] = F.normalize(t.reshape(-1), dim=-1, eps=1e-12)
+            self._mutation_version += 1
 
     def _prune_slot_bindings(self, sid: int, *, keep_entity_id: str | None = None) -> list[str]:
         evicted: list[str] = []
@@ -426,6 +434,7 @@ class SRGEpisodicMemoryBank(nn.Module):
             elif chosen_sid in self.visual_prototypes:
                 num_views = int(self._proto_views_2d(self.visual_prototypes[chosen_sid]).shape[0])
             has_proto = chosen_sid in self.visual_prototypes
+            self._mutation_version += 1
         return {
             "wrote": True,
             "committed": 1,
@@ -461,20 +470,6 @@ class SRGEpisodicMemoryBank(nn.Module):
         ``hybrid``, ``mean``), and ``view_count_penalty`` (``beta * ln(m)``) to control
         unseen OOD false-accept inflation as registered view count grows.
         """
-        if not self.visual_prototypes:
-            return {
-                "matched": False,
-                "abstained": True,
-                "reason": "empty_prototypes",
-                "slot_id": -1,
-                "entity_id": None,
-                "cosine": 0.0,
-                "raw_cosine": 0.0,
-                "margin": 0.0,
-                "centered": False,
-                "token_ids": [],
-                "candidates": [],
-            }
         raw_q = feature.detach().cpu().float().reshape(-1)
         if raw_q.numel() == 0 or not torch.isfinite(raw_q).all() or float(raw_q.norm().item()) <= 1e-8:
             return {
@@ -491,7 +486,23 @@ class SRGEpisodicMemoryBank(nn.Module):
                 "candidates": [],
             }
         q = F.normalize(raw_q, dim=-1, eps=1e-8)
+        # P1-R5-03: Check empty visual_prototypes INSIDE _mem_lock so concurrent locked->writable
+        # migration never exposes an intermediate empty state!
         with self._mem_lock:
+            if not self.visual_prototypes:
+                return {
+                    "matched": False,
+                    "abstained": True,
+                    "reason": "empty_prototypes",
+                    "slot_id": -1,
+                    "entity_id": None,
+                    "cosine": 0.0,
+                    "raw_cosine": 0.0,
+                    "margin": 0.0,
+                    "centered": False,
+                    "token_ids": [],
+                    "candidates": [],
+                }
             rev_entity = {sid: eid for eid, sid in self.entity_slot_map.items()}
             valid_items: list[tuple[int, torch.Tensor]] = []
             for sid, proto in self.visual_prototypes.items():
@@ -680,8 +691,12 @@ class SRGEpisodicMemoryBank(nn.Module):
         if not allow_write or not span_token_ids:
             return {"wrote": False, "slot_id": -1, "overwrote": False, "write_beta": 0.0, "update_beta": 0.0}
 
+        # Pre-validate span_token_ids and finite neural key BEFORE acquiring lock or mutating slots (P1-R4-03).
+        span_ids = [int(t) for t in list(span_token_ids)[: self.max_span_tokens]]
         prop = self.propose_write(h_seq, token_mask=token_mask)
         key = prop["key"][0].to(device=self.keys.device, dtype=torch.float32)
+        if not torch.isfinite(key).all():
+            raise ValueError("non-finite neural key generated in commit_turn")
         w_beta = float(prop["write_beta"][0].item())
         u_beta = float(prop["update_beta"][0].item())
         if force_write_scale is not None:
@@ -752,7 +767,8 @@ class SRGEpisodicMemoryBank(nn.Module):
                 self.slot_occupied[chosen_sid] = True
                 self.active_mask[chosen_sid] = True
                 self.slot_betas[chosen_sid] = max(1e-4, min(1.0, w_beta))
-                self.slot_spans[chosen_sid] = [int(t) for t in list(span_token_ids)[: self.max_span_tokens]]
+                self.slot_spans[chosen_sid] = span_ids
+                self._mutation_version += 1
 
         return {
             "wrote": True,

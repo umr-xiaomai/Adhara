@@ -633,28 +633,72 @@ def run_mvp2_jepa_wsv_heads(
                 total_entities = 0
                 total_shuffled = 0
                 total_fixed_points = 0
+                cross_scene_assignments = 0
+                same_scene_assignments = 0
+                changed_feature_entities = 0
+                single_scene_strata = 0
                 for skey, coords in strata.items():
                     n_s = len(coords)
                     total_entities += n_s
+                    scenes_in_s = sorted({b_i for b_i, _ in coords})
+                    if len(scenes_in_s) <= 1:
+                        single_scene_strata += 1
                     if n_s >= 2:
-                        order = list(coords)
-                        shuf_rng.shuffle(order)
-                        shift = shuf_rng.randint(1, n_s - 1)
+                        # Group by scene so rotating by the max scene block size maximizes cross-scene
+                        # replacement (strictly 100% cross-scene whenever max_block <= n_s // 2; P1-R3-09).
+                        by_scene: dict[int, list[tuple[int, int]]] = {}
+                        for coord in coords:
+                            by_scene.setdefault(coord[0], []).append(coord)
+                        scene_keys = list(by_scene.keys())
+                        shuf_rng.shuffle(scene_keys)
+                        order: list[tuple[int, int]] = []
+                        max_block = 0
+                        for sc in scene_keys:
+                            blk = list(by_scene[sc])
+                            shuf_rng.shuffle(blk)
+                            max_block = max(max_block, len(blk))
+                            order.extend(blk)
+                        shift = max_block if (len(scene_keys) >= 2 and max_block < n_s) else shuf_rng.randint(1, n_s - 1)
+                        sc_cross = 0
+                        sc_same = 0
                         for pos_k, (dst_b, dst_e) in enumerate(order):
                             src_b, src_e = order[(pos_k + shift) % n_s]
                             new_sb[dst_b][dst_e] = split_list[src_b]["slot_before"][src_e]
                             new_sa[dst_b][dst_e] = split_list[src_b]["slot_after"][src_e]
+                            if src_b != dst_b:
+                                sc_cross += 1
+                                cross_scene_assignments += 1
+                            else:
+                                sc_same += 1
+                                same_scene_assignments += 1
+                            diff_b = float((new_sb[dst_b][dst_e] - split_list[dst_b]["slot_before"][dst_e]).abs().max().item())
+                            diff_a = float((new_sa[dst_b][dst_e] - split_list[dst_b]["slot_after"][dst_e]).abs().max().item())
+                            if max(diff_b, diff_a) > 1e-6:
+                                changed_feature_entities += 1
                             c_lbl = chg_labels[int(split_list[dst_b]["y_change"][dst_e].item())]
                             chg_total[c_lbl] = chg_total.get(c_lbl, 0) + 1
                             chg_shuffled[c_lbl] = chg_shuffled.get(c_lbl, 0) + 1
                         total_shuffled += n_s
-                        stratum_stats[f"pb{int(skey[0])}_pa{int(skey[1])}"] = {"total": n_s, "shuffled": n_s, "fixed_points": 0}
+                        stratum_stats[f"pb{int(skey[0])}_pa{int(skey[1])}"] = {
+                            "total": n_s,
+                            "shuffled": n_s,
+                            "fixed_points": 0,
+                            "cross_scene": sc_cross,
+                            "same_scene": sc_same,
+                        }
                     else:
                         for dst_b, dst_e in coords:
                             c_lbl = chg_labels[int(split_list[dst_b]["y_change"][dst_e].item())]
                             chg_total[c_lbl] = chg_total.get(c_lbl, 0) + 1
                         total_fixed_points += n_s
-                        stratum_stats[f"pb{int(skey[0])}_pa{int(skey[1])}"] = {"total": n_s, "shuffled": 0, "fixed_points": n_s}
+                        same_scene_assignments += n_s
+                        stratum_stats[f"pb{int(skey[0])}_pa{int(skey[1])}"] = {
+                            "total": n_s,
+                            "shuffled": 0,
+                            "fixed_points": n_s,
+                            "cross_scene": 0,
+                            "same_scene": n_s,
+                        }
                 for b_idx in range(len(out_list)):
                     out_list[b_idx]["slot_before"] = new_sb[b_idx]
                     out_list[b_idx]["slot_after"] = new_sa[b_idx]
@@ -662,6 +706,10 @@ def run_mvp2_jepa_wsv_heads(
                     "total_entities": total_entities,
                     "shuffled_entities": total_shuffled,
                     "fixed_points": total_fixed_points,
+                    "cross_scene_assignments": cross_scene_assignments,
+                    "same_scene_assignments": same_scene_assignments,
+                    "single_scene_strata": single_scene_strata,
+                    "changed_feature_ratio": round(changed_feature_entities / max(1, total_entities), 4),
                     "strata": stratum_stats,
                     "per_change_coverage": {
                         lbl: {
@@ -872,7 +920,9 @@ def run_mvp3_t6_hard_occlusion_replay(
     neural_only_overwrites = 0
     neural_only_cross_entity_overwrites = 0
     neural_only_writes = 0
+    neural_only_successful_writes = 0
     adhara31_writes = 0
+    adhara31_successful_writes = 0
     neural_slot_truth: dict[int, str] = {}
 
     init_entities: list[EntityState] = []
@@ -899,6 +949,8 @@ def run_mvp3_t6_hard_occlusion_replay(
         neural_seen_keys.append((eid, key))
         n_res = neural_only_bank.commit_turn(h_seq, span_ids, allow_write=True)
         neural_only_writes += 1
+        if n_res.get("wrote"):
+            neural_only_successful_writes += 1
         if n_res.get("overwrote"):
             neural_only_overwrites += 1
         n_sid = int(n_res.get("slot_id", -1))
@@ -916,7 +968,8 @@ def run_mvp3_t6_hard_occlusion_replay(
     )
     # Count cross-entity evictions across ALL phases with symmetric write counts (P1-R3-08).
     reg_tick = brain.step_world_tick(pkt0, commit_visible_entities=True, steps_override=2)
-    adhara31_writes += int(reg_tick.committed_entities)
+    adhara31_writes += len(init_entities)
+    adhara31_successful_writes += int(reg_tick.committed_entities)
     actual_cross_entity_overwrites = int(reg_tick.cross_entity_overwrites)
 
     # Pre-encode natural query hidden states once for real neural_only_bank.retrieve() Recall@1/@4.
@@ -948,10 +1001,14 @@ def run_mvp3_t6_hard_occlusion_replay(
         # Authoritative symmetric overwrite accounting from every single commit return dict!
         e_res = mem.commit_entity_state(d_id, d_h, d_span, beta=1.0)
         adhara31_writes += 1
+        if e_res.get("wrote"):
+            adhara31_successful_writes += 1
         if e_res.get("cross_entity_overwrite"):
             actual_cross_entity_overwrites += 1
         n_res = neural_only_bank.commit_turn(d_h, d_span, allow_write=True)
         neural_only_writes += 1
+        if n_res.get("wrote"):
+            neural_only_successful_writes += 1
         if n_res.get("overwrote"):
             neural_only_overwrites += 1
         n_sid = int(n_res.get("slot_id", -1))
@@ -1038,15 +1095,18 @@ def run_mvp3_t6_hard_occlusion_replay(
                 "gain_pp": round((adhara_hits - stateless_hits) / n_entities * 100.0, 2),
             }
 
+    actual_unique_entities = n_entities + min(8, max_h)
     return {
         "tracked_entities": n_entities,
-        "unique_entities_total": n_entities + 8,
+        "unique_entities_total": actual_unique_entities,
         "writable_capacity_slots": int(mem.n_writable),
-        "capacity_regime": "under_capacity_eviction" if int(mem.n_writable) < (n_entities + 8) else "over_capacity_retention",
+        "capacity_regime": "under_capacity_eviction" if int(mem.n_writable) < actual_unique_entities else "over_capacity_retention",
         "neural_write_gate_bias_forced": 5.0,
         "frames_executed": frames_executed,
         "neural_only_write_calls": neural_only_writes,
+        "neural_only_successful_writes": neural_only_successful_writes,
         "adhara31_write_calls": adhara31_writes,
+        "adhara31_successful_writes": adhara31_successful_writes,
         "identical_template_neural_collisions_without_entity_map": neural_only_collisions,
         "neural_only_actual_overwrites": neural_only_overwrites,
         "neural_only_cross_entity_overwrites": neural_only_cross_entity_overwrites,

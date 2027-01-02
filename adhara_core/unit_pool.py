@@ -1258,11 +1258,11 @@ class PagedUnitPool(nn.Module):
                         coupled_damp,
                         eff_damping,
                     )
-                    # Anti-starvation twin tie-breaking: pure raw_cos at step 0 (progress=0 -> zero shock),
-                    # ramping smoothly during [0, 0.5] and holding constant on [0.5, 1.0] so progress ticks
-                    # across the 0.50 -> 0.51 unlock boundary never induce artificial winner flips (P1-R3-01).
-                    bal_scale = (self.pair_balance_weight * self.routing_temp) * (pair_progress * 2.0).clamp(0.0, 1.0)
-                    twin_score = raw_cos + (bal_scale * all_bias).view(1, 1, total_slots)
+                    # Pure raw_cos Voronoi tie-breaking (independent of pair_progress!) so advancing
+                    # TTL progress across [0.0, 1.0] NEVER triggers clock-induced winner flips at
+                    # 0.25 or 0.50: exact Step-0 zero shock, piecewise-constant on [0, 0.5], and C^0
+                    # continuous loser gate ramp on [0.5, 1.0] (P1-R3-01).
+                    twin_score = raw_cos
                     paired_twin_score = twin_score.index_select(-1, pair_idx)
                     idx_arange = torch.arange(total_slots, device=device)
                     loses_pair = active_pair.view(1, 1, total_slots) & (
@@ -1310,48 +1310,59 @@ class PagedUnitPool(nn.Module):
                 # pre-split seat deficits, and 0.50->0.51 loser forced-seat jumps (P1-05/06).
                 n_active = n_writable_act + n_locked_act
                 k_eff = min(self.top_k, max(1, n_active))
-                k_w = min(self.top_k_writable, n_writable_act, max(0, k_eff - 1))
+                k_l_q, k_w_q = self.solve_dual_pool_quota(n_locked_act, n_writable_act, self.top_k, self.top_k_writable)
 
-                if k_w > 0 and n_locked_act > 0:
-                    if exact_quota_split:
-                        # Strict quota-matched dynamic routing (exact k_l locked + k_w writable, P1-R3-05).
+                if exact_quota_split:
+                    # Unified exact dual-pool quota solver shared with fixed routing & apply_raw_stats (P1-R3-05).
+                    sel_ids: list[torch.Tensor] = []
+                    sel_vals: list[torch.Tensor] = []
+                    if k_l_q > 0:
                         locked_indices = torch.nonzero(all_active & (~all_writable), as_tuple=False).squeeze(-1)
-                        k_l = min(k_eff - k_w, int(locked_indices.numel()))
-                        l_scores = scores.index_select(-1, locked_indices)
-                        w_scores = scores.index_select(-1, writable_indices)
-                        l_vals, rel_l = torch.topk(l_scores, k=k_l, dim=-1)
-                        w_vals, rel_w = torch.topk(w_scores, k=k_w, dim=-1)
-                        top_idx = torch.cat([locked_indices[rel_l], writable_indices[rel_w]], dim=-1)
-                        top_rank = torch.cat([l_vals, w_vals], dim=-1)
-                        valid_sel = torch.isfinite(top_rank)
-                    else:
-                        w_scores = scores.index_select(-1, writable_indices)
-                        w_floor_scores = (
-                            w_scores.masked_fill(soft_mask.index_select(-1, writable_indices), float("-inf"))
-                            if soft_mask is not None
-                            else w_scores
-                        )
-                        w_vals, rel_w = torch.topk(w_floor_scores, k=k_w, dim=-1)
-                        w_valid = torch.isfinite(w_vals)
-                        top_w = writable_indices[rel_w]
-                        row_max = torch.where(
-                            torch.isfinite(scores), scores, torch.full_like(scores, -1e9)
-                        ).max(dim=-1, keepdim=True).values
-                        rank_scores = scores.clone()
-                        boosted = row_max + 1e5 + w_vals.clamp(-1e4, 1e4)
-                        orig_w = scores.gather(-1, top_w)
-                        rank_scores.scatter_(-1, top_w, torch.where(w_valid, boosted, orig_w))
-                        top_rank, top_idx = torch.topk(rank_scores, k=k_eff, dim=-1)
-                        valid_sel = torch.isfinite(top_rank)
+                        l_vals, rel_l = torch.topk(scores.index_select(-1, locked_indices), k=k_l_q, dim=-1)
+                        sel_ids.append(locked_indices[rel_l])
+                        sel_vals.append(l_vals)
+                    if k_w_q > 0:
+                        w_vals, rel_w = torch.topk(scores.index_select(-1, writable_indices), k=k_w_q, dim=-1)
+                        sel_ids.append(writable_indices[rel_w])
+                        sel_vals.append(w_vals)
+                    top_idx = torch.cat(sel_ids, dim=-1)
+                    top_rank = torch.cat(sel_vals, dim=-1)
+                    valid_sel = torch.isfinite(top_rank)
+                elif k_w_q > 0 and n_locked_act > 0:
+                    w_scores = scores.index_select(-1, writable_indices)
+                    w_floor_scores = (
+                        w_scores.masked_fill(soft_mask.index_select(-1, writable_indices), float("-inf"))
+                        if soft_mask is not None
+                        else w_scores
+                    )
+                    k_w_floor = min(self.top_k_writable, n_writable_act, max(0, k_eff - 1))
+                    w_vals, rel_w = torch.topk(w_floor_scores, k=k_w_floor, dim=-1)
+                    w_valid = torch.isfinite(w_vals)
+                    top_w = writable_indices[rel_w]
+                    row_max = torch.where(
+                        torch.isfinite(scores), scores, torch.full_like(scores, -1e9)
+                    ).max(dim=-1, keepdim=True).values
+                    rank_scores = scores.clone()
+                    boosted = row_max + 1e5 + w_vals.clamp(-1e4, 1e4)
+                    orig_w = scores.gather(-1, top_w)
+                    rank_scores.scatter_(-1, top_w, torch.where(w_valid, boosted, orig_w))
+                    top_rank, top_idx = torch.topk(rank_scores, k=k_eff, dim=-1)
+                    valid_sel = torch.isfinite(top_rank)
                 else:
                     top_rank, top_idx = torch.topk(scores, k=k_eff, dim=-1)
                     valid_sel = torch.isfinite(top_rank)
 
         # Decoupled local sigmoid gates (invariant to total page count), with C^0 continuous
-        # losing-twin gate ramp across the unlock phase (progress 0.5 -> 1.0, for fixed winner)
-        # and exact 0.0 mask on any invalid / -inf padding slot across BOTH dynamic and fixed gates (P1-R3-02).
+        # losing-twin gate ramp across the unlock phase (progress 0.5 -> 1.0) applied uniformly
+        # across BOTH dynamic and fixed gates, plus exact 0.0 mask on invalid / -inf slots (P1-R3-01/02).
         if fixed_gates is not None:
             raw_fixed = fixed_gates.to(device=device, dtype=torch.float32)
+            if active_pair is not None and loses_pair is not None and pair_progress is not None:
+                top_loses = torch.gather(loses_pair, dim=-1, index=top_idx)
+                if bool(top_loses.any()):
+                    top_prog = pair_progress.index_select(0, top_idx.reshape(-1)).view_as(top_idx)
+                    loser_scale = ((top_prog - 0.5) * 2.0).clamp(0.0, 1.0)
+                    raw_fixed = torch.where(top_loses, raw_fixed * loser_scale, raw_fixed)
             raw_fixed = torch.where(valid_sel, raw_fixed, torch.zeros_like(raw_fixed))
             denom = raw_fixed.sum(dim=-1, keepdim=True)
             norm_gates = torch.where(denom > 0.0, raw_fixed / denom.clamp(min=1e-6), torch.zeros_like(raw_fixed))
@@ -1594,6 +1605,23 @@ class PagedUnitPool(nn.Module):
             "k_eff": int(k_eff),
         }
 
+    @staticmethod
+    def solve_dual_pool_quota(
+        n_locked: int, n_writable: int, top_k: int, top_k_writable: int
+    ) -> tuple[int, int]:
+        """Single authoritative dual-pool seat solver shared by fixed routing, exact-quota dynamic routing, and stats."""
+        n_l = max(0, int(n_locked))
+        n_w = max(0, int(n_writable))
+        k_eff = min(int(top_k), max(1, n_l + n_w))
+        if n_l + n_w == 0:
+            return 0, 0
+        k_w = min(max(0, int(top_k_writable)), n_w, max(0, k_eff - (1 if n_l > 0 else 0)))
+        k_l = min(k_eff - k_w, n_l)
+        rem = max(0, k_eff - k_l - k_w)
+        if rem > 0 and n_w > k_w:
+            k_w = min(n_w, k_w + rem)
+        return k_l, k_w
+
     @torch.no_grad()
     def apply_raw_stats(
         self,
@@ -1615,11 +1643,7 @@ class PagedUnitPool(nn.Module):
         writable = torch.cat([p.writable_mask for p in self.pages], dim=0)
         n_writable_act = int((active & writable).sum().item())
         n_locked_act = int((active & (~writable)).sum().item())
-        k_w = min(self.top_k_writable, n_writable_act, max(0, int(k_eff) - 1))
-        k_l = min(int(k_eff) - k_w, n_locked_act)
-        rem = max(0, min(int(k_eff), n_writable_act + n_locked_act) - (k_w + k_l))
-        if rem > 0 and n_writable_act > k_w:
-            k_w = min(n_writable_act, k_w + rem)
+        k_l, k_w = self.solve_dual_pool_quota(n_locked_act, n_writable_act, int(k_eff), self.top_k_writable)
         if k_w > 0 and k_l > 0:
             t_w = float(k_w) / float(max(1, n_writable_act))
             t_l = float(k_l) / float(max(1, n_locked_act))

@@ -95,6 +95,7 @@ def unwrap_fsdp_model(network, model, device):
         return model
     from .model import AdharaSRG
 
+    ep_ver_before = model.episodic_memory.mutation_version if model.episodic_memory is not None else None
     full_sd = full_state_dict(network, model, rank0_only=False)
     meta = dict(
         num_pages=model.unit_pool.num_pages,
@@ -109,6 +110,8 @@ def unwrap_fsdp_model(network, model, device):
     defer_stats = bool(getattr(model, "_defer_stats_to_step", False))
     routing_overrides = model.export_routing_overrides()
     ep_snap = model.episodic_memory.export_atomic_snapshot() if model.episodic_memory is not None else None
+    if ep_snap is not None and ep_ver_before is not None and ep_snap["mutation_version"] != ep_ver_before:
+        raise RuntimeError("concurrent episodic_memory mutation detected during FSDP unwrap_fsdp_model gather")
     fresh = AdharaSRG(cfg)
     OfflineUpdater._restore_full_snapshot(fresh, meta)
     if fresh.episodic_memory is not None and ep_snap is not None:
@@ -334,6 +337,7 @@ def save_training(config, model, optimizer, scaler, rng, stream, step, losses, e
     else:
         ranks[0] = local
     fsdp_mode = bool(network is not None and is_fsdp(network))
+    ep_ver_before = model.episodic_memory.mutation_version if (fsdp_mode and model.episodic_memory is not None) else None
     if fsdp_mode:
         model_cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
         optim_cfg = FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=True)
@@ -351,8 +355,11 @@ def save_training(config, model, optimizer, scaler, rng, stream, step, losses, e
         ep_spans = None
         ep_meta = None
         if model.episodic_memory is not None:
-            # P1-R4-04: Capture episodic buffers, spans, and metadata under a single lock transaction.
+            # P1-R4-04: Capture episodic buffers, spans, and metadata under a single lock transaction
+            # and verify zero concurrent mutations across FSDP full-state gather!
             snap = model.episodic_memory.export_atomic_snapshot()
+            if fsdp_mode and ep_ver_before is not None and snap["mutation_version"] != ep_ver_before:
+                raise RuntimeError("concurrent episodic_memory mutation detected during FSDP save_training gather")
             if not fsdp_mode:
                 for k_ep, v_ep in snap["state_dict"].items():
                     state_dict[f"episodic_memory.{k_ep}"] = v_ep
@@ -522,6 +529,7 @@ def load_training(config, model, stream):
     elif ref_rank["cursor"] != _cursor(stream):
         raise ValueError("training data changed")
     OfflineUpdater._restore_full_snapshot(model, state)
+    model.load_routing_overrides(state.get("routing_overrides"))
     if model.episodic_memory is not None:
         if "episodic_spans" in state:
             model.episodic_memory.load_spans(state["episodic_spans"])

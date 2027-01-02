@@ -13,8 +13,10 @@ from __future__ import annotations
 import codecs
 from dataclasses import dataclass, field
 from enum import IntEnum
+import inspect
 import math
 import random
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
 
@@ -234,7 +236,19 @@ class WorldStateFrameBridge(nn.Module):
 
 
 class TTSStreamSink:
-    """Base interface connecting text full-duplex output to any streaming TTS engine."""
+    """Base interface connecting text full-duplex output to any streaming TTS engine.
+
+    Supports generation-based cancellation: ``cancel_generation(min_valid_version, reason)``
+    advances the sink's cancellation watermark in O(1) without blocking System-0a, and
+    ``on_flush_versioned`` checks both the live ``is_valid()`` predicate and watermark
+    immediately prior to external playback dispatch. Once audio bytes cross into a soundcard
+    hardware buffer, the irreversible tail is bounded strictly by the hardware buffer latency.
+    """
+
+    def cancel_generation(self, min_valid_version: int, reason: str = "horizon_safety_hold") -> None:
+        cur = int(getattr(self, "_min_valid_version", 0))
+        if int(min_valid_version) > cur:
+            self._min_valid_version = int(min_valid_version)
 
     def on_token(self, text_delta: str) -> list[str]:
         return []
@@ -242,8 +256,25 @@ class TTSStreamSink:
     def on_flush(self, phrase: str) -> None:
         return
 
+    def on_flush_versioned(
+        self,
+        phrase: str,
+        *,
+        safety_version: int | None = None,
+        is_valid: Callable[[], bool] | None = None,
+    ) -> bool:
+        if safety_version is not None and int(safety_version) < int(getattr(self, "_min_valid_version", 0)):
+            return False
+        if is_valid is not None and not bool(is_valid()):
+            return False
+        self.on_flush(phrase)
+        return True
+
     def on_abort(self, reason: str = "user_barge_in") -> None:
         return
+
+
+_SINK_EMIT_TLS = threading.local()
 
 
 class SentenceChunkedTextSink(TTSStreamSink):
@@ -262,6 +293,7 @@ class SentenceChunkedTextSink(TTSStreamSink):
         self._buf: list[str] = []
         self.flushed_phrases: list[str] = []
         self.abort_events: list[str] = []
+        self._min_valid_version: int = 0
 
     def _record_phrase(self, phrase: str) -> None:
         self.flushed_phrases.append(phrase)
@@ -276,11 +308,35 @@ class SentenceChunkedTextSink(TTSStreamSink):
     def pending_text(self) -> str:
         return "".join(self._buf)
 
+    def _current_emit_ctx(self) -> tuple[Callable[[], bool] | None, int | None]:
+        guard = getattr(_SINK_EMIT_TLS, "guard", None)
+        ver = getattr(_SINK_EMIT_TLS, "safety_version", None)
+        return guard, ver
+
     def _can_emit(self) -> bool:
-        guard = getattr(self, "_active_emit_guard", None)
-        if guard is None:
-            return True
-        return bool(guard())
+        guard, ver = self._current_emit_ctx()
+        if ver is not None and int(ver) < int(getattr(self, "_min_valid_version", 0)):
+            return False
+        if guard is not None and not bool(guard()):
+            return False
+        return True
+
+    def _deliver_phrase(self, phrase: str) -> bool:
+        if not self._can_emit():
+            return False
+        prev_len = len(self.flushed_phrases)
+        self._record_phrase(phrase)
+        # Re-verify immediately before external on_flush (after _record_phrase hook) so a danger
+        # event arriving between initial check and dispatch cancels cleanly and rolls back history!
+        guard, ver = self._current_emit_ctx()
+        if not self._can_emit():
+            if len(self.flushed_phrases) > prev_len and self.flushed_phrases[-1] == phrase:
+                self.flushed_phrases.pop()
+            return False
+        ok = self.on_flush_versioned(phrase, safety_version=ver, is_valid=guard)
+        if not ok and len(self.flushed_phrases) > prev_len and self.flushed_phrases[-1] == phrase:
+            self.flushed_phrases.pop()
+        return ok
 
     def on_token(self, text_delta: str) -> list[str]:
         if not text_delta:
@@ -298,12 +354,8 @@ class SentenceChunkedTextSink(TTSStreamSink):
         if should_flush:
             phrase = cur.strip()
             self._buf.clear()
-            if phrase:
-                if not self._can_emit():
-                    return []
+            if phrase and self._deliver_phrase(phrase):
                 emitted.append(phrase)
-                self._record_phrase(phrase)
-                self.on_flush(phrase)
         return emitted
 
     def flush_remaining(self) -> list[str]:
@@ -311,10 +363,8 @@ class SentenceChunkedTextSink(TTSStreamSink):
         self._buf.clear()
         if not phrase:
             return []
-        if not self._can_emit():
+        if not self._deliver_phrase(phrase):
             return []
-        self._record_phrase(phrase)
-        self.on_flush(phrase)
         return [phrase]
 
     def on_abort(self, reason: str = "user_barge_in") -> None:
@@ -600,8 +650,9 @@ class DuplexSession:
         force_interrupt: bool = False,
         action_override: DuplexAction | None = None,
         safety_gate: Callable[[], bool] | None = None,
-        safety_commit_guard: Callable[[Callable[[], Any]], tuple[bool, Any]] | None = None,
+        safety_commit_guard: Callable[..., tuple[bool, Any]] | None = None,
         safety_emit_guard: Callable[[], bool] | None = None,
+        safety_version: int | None = None,
     ) -> DuplexTickResult:
         """Advance the full-duplex stream by one O(1) tick."""
         t0 = time.perf_counter()
@@ -688,23 +739,40 @@ class DuplexSession:
             self._reset_decoder_buffer()
             self.tts_sink.on_abort(reason)
 
+        # Pre-check safety_commit_guard arity ONCE via inspect.signature (NEVER catch TypeError
+        # from inside commit_fn and retry external side effects! Fixes P1-R5-01).
+        guard_accepts_payload = False
+        if safety_commit_guard is not None:
+            try:
+                sig = inspect.signature(safety_commit_guard)
+                pos_params = [
+                    p for p in sig.parameters.values()
+                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                ]
+                has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+                guard_accepts_payload = has_varargs or len(pos_params) >= 2
+            except (TypeError, ValueError):
+                guard_accepts_payload = False
+
         def _guarded_commit(fn: Callable[[], Any], *, payload: Any = None) -> tuple[bool, Any]:
             eff_emit_guard = safety_emit_guard
             if eff_emit_guard is None and safety_gate is not None:
                 eff_emit_guard = lambda: not bool(safety_gate())
-            prev_guard = getattr(self.tts_sink, "_active_emit_guard", None)
-            setattr(self.tts_sink, "_active_emit_guard", eff_emit_guard)
+            prev_guard = getattr(_SINK_EMIT_TLS, "guard", None)
+            prev_ver = getattr(_SINK_EMIT_TLS, "safety_version", None)
+            _SINK_EMIT_TLS.guard = eff_emit_guard
+            _SINK_EMIT_TLS.safety_version = safety_version
             try:
                 if safety_commit_guard is not None:
-                    try:
+                    if guard_accepts_payload:
                         return safety_commit_guard(fn, payload)
-                    except TypeError:
-                        return safety_commit_guard(fn)
+                    return safety_commit_guard(fn)
                 if safety_gate is not None and safety_gate():
                     return False, None
                 return True, fn()
             finally:
-                setattr(self.tts_sink, "_active_emit_guard", prev_guard)
+                _SINK_EMIT_TLS.guard = prev_guard
+                _SINK_EMIT_TLS.safety_version = prev_ver
 
         if action == DuplexAction.YIELD:
             _force_yield_abort("horizon_safety_hold" if safety_tripped else "user_barge_in")

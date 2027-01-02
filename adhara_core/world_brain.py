@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from collections import deque
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -954,7 +954,15 @@ class WorldStateBus:
         self._safety_latch_reason: str | None = None
         self._dropped_stale_count: int = 0
         self._next_stage_ticket: int = 1
-        self._staged_outputs: deque[tuple[int, int, Any]] = deque(maxlen=256)
+        self._staged_outputs_maxlen: int = 256
+        self._staged_outputs: deque[tuple[int, int, Any]] = deque()
+        self._abort_listeners: list[Callable[[int, str], None]] = []
+
+    def register_abort_listener(self, listener: Callable[[int, str], None]) -> None:
+        """Register an O(1) non-blocking cancellation hook notified whenever safety_version advances on danger."""
+        with self._lock:
+            if listener not in self._abort_listeners:
+                self._abort_listeners.append(listener)
 
     def _is_packet_dangerous(self, packet: WorldStatePacket) -> tuple[bool, str | None]:
         margin = float(packet.horizon_margin_mm)
@@ -968,16 +976,16 @@ class WorldStateBus:
         self,
         packet: WorldStatePacket,
         roi_features: dict[str, torch.Tensor] | None = None,
+        *,
+        observation_safety_version: int | None = None,
     ) -> int:
-        # P0-R3-01: Inspect ONLY scalar safety/timestamp fields FIRST before any slow deepcopy,
-        # state-vector construction, or GPU->CPU ROI transfer.
-        is_danger, danger_reason = self._is_packet_dangerous(packet)
-        pkt_ts = int(packet.frame_ts_ms)
-        if is_danger:
-            # Latch danger & bump safety_version IMMEDIATELY under lock (O(1) scalar transaction)
-            # before deepcopy / to_state_vector / ROI copy so braking can never be delayed or failed
-            # by slow feature construction.
-            with self._lock:
+        # P0-R3-01: Acquire bus._lock IMMEDIATELY on entry so scalar danger classification AND
+        # starting safety_version capture belong to ONE atomic transaction (ZERO pre-lock window!).
+        listeners_to_notify: list[Callable[[int, str], None]] = []
+        with self._lock:
+            is_danger, danger_reason = self._is_packet_dangerous(packet)
+            pkt_ts = int(packet.frame_ts_ms)
+            if is_danger:
                 self._safety_latched = True
                 self._safety_latch_reason = danger_reason or "horizon_safety_hold"
                 self._last_danger_ts_ms = max(self._last_danger_ts_ms, pkt_ts)
@@ -991,11 +999,33 @@ class WorldStateBus:
                 self._last_danger_seq = self._seq
                 self._staged_outputs.clear()
                 seq_assigned = self._seq
+                new_ver = self._safety_version
+                latch_reason_now = self._safety_latch_reason
                 should_update_pkt = self._packet is None or pkt_ts >= self._last_frame_ts_ms
                 if should_update_pkt:
                     self._last_frame_ts_ms = pkt_ts
                 self._abstention = True
-                self._abstention_reason = self._safety_latch_reason
+                self._abstention_reason = latch_reason_now
+                listeners_to_notify = list(self._abort_listeners)
+            else:
+                if (
+                    observation_safety_version is not None
+                    and int(observation_safety_version) != self._safety_version
+                ):
+                    self._dropped_stale_count += 1
+                    return self._seq
+                pub_start_ver = self._safety_version
+                seq_assigned = -1
+                new_ver = pub_start_ver
+                latch_reason_now = ""
+                should_update_pkt = False
+
+        if is_danger:
+            for listener in listeners_to_notify:
+                try:
+                    listener(new_ver, latch_reason_now)
+                except Exception:
+                    pass
             if should_update_pkt:
                 pkt_copy = copy.deepcopy(packet)
                 if not pkt_copy.abstention_triggered:
@@ -1014,12 +1044,16 @@ class WorldStateBus:
                         self._roi_features = feats_cpu
             return seq_assigned
 
-        # P0-R3-01: Capture starting safety version at the VERY ENTRY of safe publish BEFORE
-        # deepcopy, to_state_vector(), and ROI tensor copy so any safe frame already in-flight
-        # prior to a concurrent danger event is deterministically rejected on commit!
-        with self._lock:
-            pub_start_ver = self._safety_version
         pkt_copy = copy.deepcopy(packet)
+        # Re-verify cloned packet scalars against entry snapshot so caller in-place mutation
+        # between entry check and deepcopy can NEVER install a dangerous or timestamp-altered packet.
+        post_danger, post_reason = self._is_packet_dangerous(pkt_copy)
+        if post_danger:
+            return self.publish(pkt_copy, roi_features)
+        if int(pkt_copy.frame_ts_ms) != pkt_ts:
+            with self._lock:
+                self._dropped_stale_count += 1
+                return self._seq
         vec = pkt_copy.to_state_vector(self.state_dim).clone()
         feats_cpu = (
             {str(k): v.detach().cpu().float().clone() for k, v in roi_features.items()}
@@ -1075,14 +1109,30 @@ class WorldStateBus:
             )
 
     def stage_output_ticket(self, expected_safety_version: int, payload: Any) -> int:
-        """Non-blocking, O(1) per-producer ticketed staging (returns positive ticket_id, or 0 if invalidated)."""
+        """Non-blocking, O(1) per-producer ticketed staging (returns 0 if invalidated or queue full — never evicts live tickets)."""
         with self._lock:
             if self._safety_latched or self._abstention or self._safety_version != int(expected_safety_version):
+                return 0
+            if len(self._staged_outputs) >= self._staged_outputs_maxlen:
                 return 0
             tid = self._next_stage_ticket
             self._next_stage_ticket += 1
             self._staged_outputs.append((int(expected_safety_version), tid, payload))
             return tid
+
+    def cancel_staged_ticket(self, ticket_id: int) -> bool:
+        """Remove a staged ticket cleanly on exception paths without disturbing other producers."""
+        target = int(ticket_id)
+        with self._lock:
+            found = False
+            remaining: deque[tuple[int, int, Any]] = deque()
+            for item in self._staged_outputs:
+                if item[1] == target and not found:
+                    found = True
+                else:
+                    remaining.append(item)
+            self._staged_outputs = remaining
+            return found
 
     def stage_output(self, expected_safety_version: int, payload: Any) -> bool:
         """Non-blocking, O(1) lock-guarded version check + bounded staging (ZERO external callbacks under lock!)."""
@@ -1091,32 +1141,28 @@ class WorldStateBus:
     def drain_staged_outputs(
         self, expected_safety_version: int, *, ticket_id: int | None = None
     ) -> tuple[bool, list[Any]]:
-        """Atomically pop staged outputs for ``expected_safety_version`` (optionally scoped to one ``ticket_id``).
-
-        Never deletes staged items belonging to a newer clean ``safety_version`` (P0-R4-01).
-        """
+        """Atomically pop staged outputs for ``expected_safety_version`` (returns False if requested ``ticket_id`` is missing)."""
         exp_v = int(expected_safety_version)
         with self._lock:
             if self._safety_latched or self._abstention or self._safety_version != exp_v:
-                # Prune ONLY obsolete entries older than current safety_version; never wipe newer clean items!
                 cur_v = self._safety_version
                 if self._safety_latched or self._abstention:
                     self._staged_outputs.clear()
                 else:
-                    kept = deque(
-                        (item for item in self._staged_outputs if item[0] >= cur_v and item[0] != exp_v),
-                        maxlen=self._staged_outputs.maxlen,
+                    self._staged_outputs = deque(
+                        item for item in self._staged_outputs if item[0] >= cur_v and item[0] != exp_v
                     )
-                    self._staged_outputs = kept
                 return False, []
             out: list[Any] = []
-            remaining: deque[tuple[int, int, Any]] = deque(maxlen=self._staged_outputs.maxlen)
+            remaining: deque[tuple[int, int, Any]] = deque()
             for item_v, item_tid, payload in self._staged_outputs:
                 if item_v == exp_v and (ticket_id is None or item_tid == int(ticket_id)):
                     out.append(payload)
                 else:
                     remaining.append((item_v, item_tid, payload))
             self._staged_outputs = remaining
+            if ticket_id is not None and not out:
+                return False, []
             return True, out
 
     def try_commit_output(
@@ -1126,7 +1172,7 @@ class WorldStateBus:
         *,
         staged_payload: Any = None,
     ) -> tuple[bool, Any]:
-        """Stage an immutable versioned output record and commit OUTSIDE bus._lock (zero deadlock/blocking)."""
+        """Stage an immutable versioned output record and commit OUTSIDE bus._lock with exception-safe ticket cleanup."""
         payload_rec = (
             staged_payload
             if staged_payload is not None
@@ -1135,13 +1181,17 @@ class WorldStateBus:
         tid = self.stage_output_ticket(expected_safety_version, payload_rec)
         if tid <= 0:
             return False, None
-        # Execute user/TTS commit OUTSIDE bus._lock; sinks receive an active emit_guard checking
-        # bus.is_version_valid(expected_safety_version) immediately prior to external on_flush().
-        res = commit_fn()
-        ok, _ = self.drain_staged_outputs(expected_safety_version, ticket_id=tid)
-        if not ok:
-            return False, None
-        return True, res
+        consumed = False
+        try:
+            res = commit_fn()
+            ok, _ = self.drain_staged_outputs(expected_safety_version, ticket_id=tid)
+            consumed = True
+            if not ok:
+                return False, None
+            return True, res
+        finally:
+            if not consumed:
+                self.cancel_staged_ticket(tid)
 
     def snapshot_state_only(
         self,
@@ -1168,25 +1218,25 @@ class WorldStateBus:
     def snapshot_with_version(
         self,
     ) -> tuple[WorldStatePacket | None, torch.Tensor, dict[str, torch.Tensor], int, int, bool]:
-        """Atomically capture packet, state vector, ROIs, seq, safety_version, and safe_hold in one lock."""
+        """Atomically capture references under lock and clone packet/ROI tensors OUTSIDE bus._lock (never blocks danger)."""
         with self._lock:
-            pkt_out = copy.deepcopy(self._packet) if self._packet is not None else None
+            pkt_ref = self._packet
             vec_out = self._state_vec.clone()
-            hold = bool(self._safety_latched or self._abstention)
-            if self._safety_latched:
-                if pkt_out is not None and not pkt_out.abstention_triggered:
-                    pkt_out.abstention_triggered = True
-                    pkt_out.abstention_reason = self._safety_latch_reason or "sticky_safety_latch"
-                if vec_out.numel() > 1:
-                    vec_out[1] = 1.0
-            return (
-                pkt_out,
-                vec_out,
-                {k: v.clone() for k, v in self._roi_features.items()},
-                self._seq,
-                self._safety_version,
-                hold,
-            )
+            rois_ref = dict(self._roi_features)
+            seq = self._seq
+            ver = self._safety_version
+            latched = self._safety_latched
+            latch_reason = self._safety_latch_reason
+            hold = bool(latched or self._abstention)
+        pkt_out = copy.deepcopy(pkt_ref) if pkt_ref is not None else None
+        if latched:
+            if pkt_out is not None and not pkt_out.abstention_triggered:
+                pkt_out.abstention_triggered = True
+                pkt_out.abstention_reason = latch_reason or "sticky_safety_latch"
+            if vec_out.numel() > 1:
+                vec_out[1] = 1.0
+        rois_out = {k: v.clone() for k, v in rois_ref.items()}
+        return pkt_out, vec_out, rois_out, seq, ver, hold
 
     def snapshot(self) -> tuple[WorldStatePacket | None, torch.Tensor, dict[str, torch.Tensor], int]:
         pkt_out, vec_out, rois_out, seq, _, _ = self.snapshot_with_version()
@@ -1247,7 +1297,11 @@ class Adhara31WorldBrain:
         self.tts_sink = SentenceChunkedTextSink()
         self.duplex_session = DuplexSession(self.srg, self.tokenizer, tts_sink=self.tts_sink)
         self._pending_user_tokens: deque[int] = deque(maxlen=512)
-        self._pending_raw_user_texts: deque[str] = deque(maxlen=64)
+        self._pending_raw_user_texts: deque[str] = deque()
+        self._pending_raw_max_items: int = 256
+        self._pending_raw_max_chars: int = 16384
+        self._pending_raw_chars: int = 0
+        self._dropped_user_tail_count: int = 0
         self.step_counter = 0
 
     def reset_session(self) -> None:
@@ -1255,19 +1309,35 @@ class Adhara31WorldBrain:
         self.duplex_session.reset()
         self._pending_user_tokens.clear()
         self._pending_raw_user_texts.clear()
+        self._pending_raw_chars = 0
 
     def _defer_user_text_fast(self, user_text: str) -> None:
-        """O(1) zero-tokenization deferral used on emergency safety YIELD ticks (P2-R4-04)."""
-        if user_text:
-            self._pending_raw_user_texts.append(str(user_text))
+        """O(1) head-preserving zero-tokenization deferral on emergency YIELD ticks (drops new tail overflow, never head; P1-R5-02)."""
+        if not user_text:
+            return
+        txt = str(user_text)
+        if len(self._pending_raw_user_texts) >= self._pending_raw_max_items:
+            self._dropped_user_tail_count += 1
+            return
+        avail = self._pending_raw_max_chars - self._pending_raw_chars
+        if avail <= 0:
+            self._dropped_user_tail_count += 1
+            return
+        if len(txt) > avail:
+            txt = txt[:avail]
+            self._dropped_user_tail_count += 1
+        self._pending_raw_user_texts.append(txt)
+        self._pending_raw_chars += len(txt)
 
     def _enqueue_user_text(self, user_text: str) -> None:
-        """Append incoming user tokens up to queue capacity without silently evicting unread head tokens."""
-        while self._pending_raw_user_texts:
-            raw = self._pending_raw_user_texts.popleft()
-            self._enqueue_single_text(raw)
+        """Drain deferred raw texts incrementally up to token FIFO capacity without dropping unread head tokens."""
+        cap = self._pending_user_tokens.maxlen
         if user_text:
-            self._enqueue_single_text(user_text)
+            self._defer_user_text_fast(user_text)
+        while self._pending_raw_user_texts and (cap is None or len(self._pending_user_tokens) < cap):
+            raw = self._pending_raw_user_texts.popleft()
+            self._pending_raw_chars = max(0, self._pending_raw_chars - len(raw))
+            self._enqueue_single_text(raw)
 
     def _enqueue_single_text(self, user_text: str) -> None:
         cap = self._pending_user_tokens.maxlen
@@ -1595,22 +1665,19 @@ class Adhara31WorldBrain:
         # without mutating the caller's packet entities in-place (P2-R3-02).
         for ent in packet.entities:
             feat = roi_features.get(ent.track_id) if roi_features is not None else None
-            resolved_note = ent.note
+            resolved_ent = ent
             if ent.unknown_ood and feat is not None:
                 m = self.identify_object(feat, min_cosine=ood_min_cosine, min_margin=ood_min_margin)
                 ood_matches[ent.track_id] = m
                 if m["matched"]:
-                    resolved_note = m["decoded_text"]
+                    resolved_ent = replace(ent, unknown_ood=False, note=str(m["decoded_text"]))
 
             # Never wipe a previously stored host/pose OR allocate a new empty occluded record
             # (which could evict valid tracked entities) when an entity is occluded without host info.
-            if commit_visible_entities and (ent.present_after or ent.host_id or ent.occluded):
-                if ent.occluded and not ent.host_id:
+            if commit_visible_entities and (resolved_ent.present_after or resolved_ent.host_id or resolved_ent.occluded):
+                if resolved_ent.occluded and not resolved_ent.host_id:
                     continue
-                summary_txt = ent.to_summary_text()
-                if resolved_note and resolved_note != ent.note:
-                    summary_txt = f"{summary_txt} | note={resolved_note}"
-                h_seq, span_ids = self._encode_text_hidden(summary_txt)
+                h_seq, span_ids = self._encode_text_hidden(resolved_ent.to_summary_text())
                 proto_feat = (
                     self._project_visual_prototype(feat)
                     if (feat is not None and ent.present_after)
@@ -1711,6 +1778,11 @@ class Adhara31WorldBrain:
             )
         user_tok_id = self._next_user_token_id(user_text)
 
+        # Register non-blocking generation cancellation on sink so danger latches invalidate queued audio.
+        sink_cancel = getattr(self.duplex_session.tts_sink, "cancel_generation", None)
+        if callable(sink_cancel):
+            bus.register_abort_listener(sink_cancel)
+
         # Atomic versioned safety gate + non-blocking commit guard + pre-flush emit guard so external
         # TTS on_flush() NEVER fires after danger latches AND never blocks System-0a (P0-R4-01).
         def _bus_tripped() -> bool:
@@ -1731,6 +1803,7 @@ class Adhara31WorldBrain:
             safety_gate=_bus_tripped,
             safety_commit_guard=_commit_guard,
             safety_emit_guard=_bus_emit_valid,
+            safety_version=pre_safety_ver,
         )
         tripped_mid_tick = bool(safe_hold or bus.is_safe_hold or bus.safety_version != pre_safety_ver)
         if tripped_mid_tick and duplex_res.action != DuplexAction.YIELD:

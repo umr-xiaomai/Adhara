@@ -1082,7 +1082,7 @@ class AdharaSRG(nn.Module):
         k_pick: int,
         salt_base: int,
     ) -> torch.Tensor:
-        """Exact deterministic without-replacement k-subset bijection via rank-shift decoding (zero phase/stripe lock)."""
+        """Deterministic causal hash-based without-replacement k-subset sampler via rank-shift decoding."""
         n_p = int(pool_ids.numel())
         seq_len = int(pos.numel())
         k_eff = min(int(k_pick), n_p)
@@ -1139,20 +1139,14 @@ class AdharaSRG(nn.Module):
     def _build_fixed_unit_routing(
         self, bsz: int, seq_len: int, step_idx: int, device: torch.device, *, pos_offset: int = 0
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Deterministic causal input-independent uniform k-subset unit IDs + uniform gates (zero periodicity or A/D parity lock)."""
+        """Deterministic causal input-independent hash-sampled unit IDs + uniform gates sharing solve_dual_pool_quota."""
         active = torch.cat([p.active_mask for p in self.unit_pool.pages], dim=0)
         writable = torch.cat([p.writable_mask for p in self.unit_pool.pages], dim=0)
         locked_ids = torch.nonzero(active & (~writable), as_tuple=False).squeeze(-1)
         writable_ids = torch.nonzero(active & writable, as_tuple=False).squeeze(-1)
-        n_l = int(locked_ids.numel())
-        n_w = int(writable_ids.numel())
-        n_act = n_l + n_w
-        k_eff = min(int(self.unit_pool.top_k), max(1, n_act))
-        k_w = min(int(self.unit_pool.top_k_writable), n_w, max(0, k_eff - 1))
-        k_l = min(k_eff - k_w, n_l)
-        rem = max(0, k_eff - k_l - k_w)
-        if rem > 0 and n_w > k_w:
-            k_w = min(n_w, k_w + rem)
+        k_l, k_w = self.unit_pool.solve_dual_pool_quota(
+            int(locked_ids.numel()), int(writable_ids.numel()), self.unit_pool.top_k, self.unit_pool.top_k_writable
+        )
         pos = torch.arange(int(pos_offset), int(pos_offset) + seq_len, device=device, dtype=torch.long)
         parts: list[torch.Tensor] = []
         if k_l > 0:

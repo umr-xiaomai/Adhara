@@ -1277,18 +1277,25 @@ def test_codex_r4_p1_r3_01_02_10_and_p1_r4_02_03_04_and_p2_gates():
         r_in = torch.tensor([[[1.0, 0.0, 0.0, 0.0]]])
         damp = torch.zeros(1, 1, 4)
 
+        p0.pair_ttl.copy_(torch.tensor([75, 75, 0, 0], dtype=torch.int32))  # progress = 0.25
+        _, _, _, idx25, g25 = m_p.unit_pool.forward_step(x_in, r_in, damp, update_stats=False)
+        p0.pair_ttl.copy_(torch.tensor([74, 74, 0, 0], dtype=torch.int32))  # progress = 0.26
+        _, _, _, idx26, g26 = m_p.unit_pool.forward_step(x_in, r_in, damp, update_stats=False)
         p0.pair_ttl.copy_(torch.tensor([50, 50, 0, 0], dtype=torch.int32))  # progress = 0.50
         _, _, _, idx50, g50 = m_p.unit_pool.forward_step(x_in, r_in, damp, update_stats=False)
         p0.pair_ttl.copy_(torch.tensor([49, 49, 0, 0], dtype=torch.int32))  # progress = 0.51
         _, _, _, idx51, g51 = m_p.unit_pool.forward_step(x_in, r_in, damp, update_stats=False)
 
+    map25 = {int(idx25[0, 0, k]): float(g25[0, 0, k]) for k in range(3)}
+    map26 = {int(idx26[0, 0, k]): float(g26[0, 0, k]) for k in range(3)}
     map50 = {int(idx50[0, 0, k]): float(g50[0, 0, k]) for k in range(3)}
     map51 = {int(idx51[0, 0, k]): float(g51[0, 0, k]) for k in range(3)}
     for uid in (0, 1, 2, 3):
+        assert abs(map25.get(uid, 0.0) - map26.get(uid, 0.0)) < 1e-5, f"Winner flip at 0.25->0.26: {map25} vs {map26}"
         assert abs(map50.get(uid, 0.0) - map51.get(uid, 0.0)) < 0.05, f"Winner flip jump at 0.50->0.51: {map50} vs {map51}"
 
     # P1-R3-02: fixed_gates with fixed_valid_mask=[[True, False]] zeros invalid slot gate & damping,
-    # AND checkpoint recompute with -inf padded slots matches non-checkpoint gradients and excludes invalid slots from stats!
+    # AND TRUE -inf padded checkpoint vs non-checkpoint test (3 active units, K=3, 2 in hard-exclusion twin pair -> 1 real -inf padding slot!).
     with torch.no_grad():
         f_idx = torch.tensor([[[0, 2]]], dtype=torch.long)
         f_g = torch.tensor([[[0.5, 0.5]]], dtype=torch.float32)
@@ -1299,12 +1306,12 @@ def test_codex_r4_p1_r3_01_02_10_and_p1_r4_02_03_04_and_p2_gates():
     assert float(out_g[0, 0, 1].item()) == 0.0 and abs(float(out_g[0, 0, 0].item()) - 1.0) < 1e-5
     assert float(next_d[0, 0, 2].item()) == 0.0
 
-    # Explicit -inf padded checkpoint vs non-checkpoint grad + stats parity (only 2 finite units for top_k=3):
+    # True -inf padded checkpoint vs non-checkpoint grad + stats parity (3 active units, K=3, pair (0,1) in hard phase -> only 2 finite!):
     with torch.no_grad():
-        p0.active_mask.copy_(torch.tensor([True, True, False, False], dtype=torch.bool))
-        p0.paired_global_id.fill_(-1)
-        p0.pair_ttl.zero_()
-        p0.pair_max_ttl.zero_()
+        p0.active_mask.copy_(torch.tensor([True, True, True, False], dtype=torch.bool))
+        p0.paired_global_id.copy_(torch.tensor([1, 0, -1, -1], dtype=torch.long))
+        p0.pair_max_ttl.copy_(torch.tensor([100, 100, 0, 0], dtype=torch.int32))
+        p0.pair_ttl.copy_(torch.tensor([90, 90, 0, 0], dtype=torch.int32))  # progress = 0.10 -> hard exclusion!
     import copy
     m_p_ckpt = copy.deepcopy(m_p)
     m_p.train()
@@ -1316,18 +1323,23 @@ def test_codex_r4_p1_r3_01_02_10_and_p1_r4_02_03_04_and_p2_gates():
     x_tok = torch.randint(8, 250, (1, 6))
     y_tok = torch.randint(8, 250, (1, 6))
     o_no = m_p(x_tok, targets=y_tok, update_stats=True)
+    assert any(not bool(rec[3].all().item()) for rec in m_p._pending_ckpt_stats), "Expected real -inf padding slot!"
     o_no["loss"].backward()
     o_ck = m_p_ckpt(x_tok, targets=y_tok, update_stats=True)
+    assert any(not bool(rec[3].all().item()) for rec in m_p_ckpt._pending_ckpt_stats), "Expected real -inf padding slot in ckpt!"
     o_ck["loss"].backward()
     raw_no = m_p._extract_pending_raw_stats()
     raw_ck = m_p_ckpt._extract_pending_raw_stats()
     assert raw_no is not None and raw_ck is not None
-    assert float(raw_no["unit_counts"][2:].sum().item()) == 0.0, "Inactive -inf slots leaked into non-ckpt counts!"
-    assert float(raw_ck["unit_counts"][2:].sum().item()) == 0.0, "Inactive -inf slots leaked into ckpt counts!"
+    assert float(raw_no["unit_counts"][3].item()) == 0.0 and float(raw_ck["unit_counts"][3].item()) == 0.0
+    assert float(raw_no["unit_counts"].sum().item()) == 2.0 * 6 * m_p.config.n_steps
     assert float((raw_no["unit_counts"] - raw_ck["unit_counts"]).abs().max().item()) == 0.0
     assert float((m_p.tok_emb.weight.grad - m_p_ckpt.tok_emb.weight.grad).abs().max().item()) <= 1e-5
     with torch.no_grad():
         p0.active_mask.fill_(True)
+        p0.paired_global_id.fill_(-1)
+        p0.pair_ttl.zero_()
+        p0.pair_max_ttl.zero_()
 
     # P1-R3-10: aligned_routing=True with divergent halt probs freezes Token A readout & transition!
     torch.manual_seed(410)
@@ -1408,6 +1420,157 @@ def test_codex_r4_p1_r3_01_02_10_and_p1_r4_02_03_04_and_p2_gates():
     r_li = sess.step(action_override=DuplexAction.LISTEN, steps_override=1)
     m_d.forward_duplex = orig_fd  # type: ignore[method-assign]
     assert r_li.tts_flushed == ["A"] and sink.pending_text() == ""
+
+
+def test_codex_r5_p0_late_sink_no_flush_no_typeerror_retry_and_p1_gates(tmp_path):
+    """Verify ALL Codex Round 5 counterexamples:
+    - P0-R4-01: LateSink pausing inside _record_phrase() fires ZERO external on_flush after danger!
+    - P1-R5-01: TypeError inside on_flush does NOT double-execute on_flush and cleans up staged ticket!
+    - P1-R3-05: Unified dual-pool quota solver matches on (L=1,W=3,K=4,Kw=1) and (L=3,W=1,K=2,Kw=0) + elastic_resume preserves overrides!
+    - P1-R5-02: 65 emergency hold messages preserve head without silent head eviction!
+    - P2: Ticket queue overflow returns 0 without evicting live ticket #1; nonexistent ticket drain returns False;
+      warmup_steps=inf rejected; commit_turn bad span leaves bank intact."""
+    import threading
+    from adhara_core.duplex import DuplexAction, SentenceChunkedTextSink
+    from adhara_core.trainer import ExpansionTrainConfig, train_with_expansion
+    from adhara_core.training_state import load_training, save_training
+    from adhara_core.world_brain import EntityState, WorldStateBus, WorldStatePacket
+
+    # 1. P0-R4-01 exact Codex LateSink counterexample + P1-R5-01 TypeError no-retry
+    srg = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=501)
+    tok = ByteBPETokenizer(regex_version="v2")
+    srg.enable_duplex(tick_ms=80, world_state_dim=32)
+    brain = Adhara31WorldBrain(
+        srg_model=srg, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=501),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(), world_state_dim=32,
+    )
+    bus = WorldStateBus(state_dim=32, safety_margin_mm=1.0)
+    bus.publish(WorldStatePacket(frame_ts_ms=100, visual_frontend="sim", horizon_margin_mm=10.0))
+
+    tok_a = tok.encode("A", allow_special=False)[0]
+    orig_fd = srg.forward_duplex
+    def _mock_speak(*args, **kwargs):
+        out = orig_fd(*args, **kwargs)
+        out["control_logits"] = torch.tensor([[[-10.0, 10.0, -10.0, -10.0]]], dtype=out["control_logits"].dtype)
+        out["logits"] = torch.full_like(out["logits"], -10.0)
+        out["logits"][:, :, tok_a] = 10.0
+        return out
+    srg.forward_duplex = _mock_speak  # type: ignore[method-assign]
+
+    checked = threading.Event()
+    danger_done = threading.Event()
+    ext_flushes: list[tuple[str, bool]] = []
+
+    class _LateSink(SentenceChunkedTextSink):
+        def _record_phrase(self, phrase: str) -> None:
+            super()._record_phrase(phrase)
+            checked.set()
+            danger_done.wait(timeout=2.0)
+
+        def on_flush(self, phrase: str) -> None:
+            ext_flushes.append((phrase, bus.is_safe_hold))
+
+    late_sink = _LateSink(min_flush_chars=1, max_chunk_chars=1)
+    brain.duplex_session.tts_sink = late_sink
+    def _bg_danger() -> None:
+        if checked.wait(timeout=2.0):
+            bus.publish(WorldStatePacket(frame_ts_ms=150, visual_frontend="sim", horizon_margin_mm=0.1, abstention_triggered=True))
+            danger_done.set()
+    t_bg = threading.Thread(target=_bg_danger, daemon=True)
+    t_bg.start()
+    r_late = brain.step_duplex_from_bus(bus, steps_override=1)
+    t_bg.join(timeout=2.0)
+    assert ext_flushes == [], f"LateSink fired external on_flush after danger: {ext_flushes}"
+    assert late_sink.flushed_phrases == [], f"LateSink failed to roll back flushed_phrases: {late_sink.flushed_phrases}"
+    assert r_late.safe_hold is True and r_late.duplex.action == DuplexAction.YIELD and r_late.duplex.abort_tts is True
+
+    # P1-R5-01: TypeError inside on_flush MUST NOT retry side effects AND must clean up bus ticket!
+    bus.publish(WorldStatePacket(frame_ts_ms=200, visual_frontend="sim", horizon_margin_mm=10.0))
+    assert bus.acknowledge_safe_clear(expected_version=bus.safety_version) is True
+    device_queue: list[str] = []
+    class _TypeErrSink(SentenceChunkedTextSink):
+        def on_flush(self, phrase: str) -> None:
+            device_queue.append(phrase)
+            raise TypeError("downstream type error")
+    brain.duplex_session.tts_sink = _TypeErrSink(min_flush_chars=1, max_chunk_chars=1)
+    with pytest.raises(TypeError, match="downstream type error"):
+        brain.step_duplex_from_bus(bus, steps_override=1)
+    srg.forward_duplex = orig_fd  # type: ignore[method-assign]
+    assert device_queue == ["A"], f"TypeError retried external TTS side-effect: {device_queue}"
+    assert len(bus._staged_outputs) == 0, "Staged ticket leaked on exception!"
+
+    # P2 Ticket overflow: 256 tickets fill queue; 257th returns 0; ticket #1 still intact; unknown ticket returns False!
+    v_ok = bus.safety_version
+    t_first = bus.stage_output_ticket(v_ok, "first")
+    for i in range(255):
+        assert bus.stage_output_ticket(v_ok, f"m{i}") > 0
+    assert bus.stage_output_ticket(v_ok, "overflow") == 0
+    assert bus.drain_staged_outputs(v_ok, ticket_id=999999) == (False, [])
+    ok_f, vals_f = bus.drain_staged_outputs(v_ok, ticket_id=t_first)
+    assert ok_f is True and vals_f == ["first"]
+    bus.drain_staged_outputs(v_ok)
+
+    # P1-R5-02: 65+ emergency hold inputs preserve head message "MSG_000"!
+    brain.reset_session()
+    pkt_d = WorldStatePacket(frame_ts_ms=300, visual_frontend="sim", horizon_margin_mm=0.1, abstention_triggered=True)
+    for i in range(70):
+        brain.step_world_tick(pkt_d, user_text=f"M{i:02d} ", steps_override=1)
+    assert brain._pending_raw_user_texts[0] == "M00 ", f"Head message evicted: {brain._pending_raw_user_texts[0]!r}"
+
+    # P1-R3-05 exact dual-pool quota solver edge cases: (L=1, W=3, K=4, Kw=1) & (L=3, W=1, K=2, Kw=0)
+    cfg_q1 = SRGConfig.from_preset(
+        "tiny", vocab_size=320, d_model=16, d_routing=8, d_kv_latent=8, unit_rank=4,
+        prelude_steps=0, n_steps=2, coda_steps=0, page_size=4, init_pages=1, max_pages=1,
+        writable_slots=3, top_k_units=4, top_k_writable=1,
+    )
+    mq1 = AdharaSRG(cfg_q1)
+    mq1._quota_matched_unit_routing = True
+    mq1.eval()
+    with torch.no_grad():
+        oq1 = mq1(torch.randint(8, 250, (1, 4)), update_stats=False, record_trace=True)
+    assert oq1["trace"]["unit_tensor"].shape[-1] == 4
+
+    cfg_q2 = SRGConfig.from_preset(
+        "tiny", vocab_size=320, d_model=16, d_routing=8, d_kv_latent=8, unit_rank=4,
+        prelude_steps=0, n_steps=2, coda_steps=0, page_size=4, init_pages=1, max_pages=1,
+        writable_slots=1, top_k_units=2, top_k_writable=0,
+    )
+    mq2 = AdharaSRG(cfg_q2)
+    mq2._quota_matched_unit_routing = True
+    mq2.eval()
+    with torch.no_grad():
+        oq2 = mq2(torch.randint(8, 250, (1, 4)), update_stats=False, record_trace=True)
+    w_mask2 = torch.cat([p.writable_mask for p in mq2.unit_pool.pages], dim=0)
+    assert int(w_mask2[oq2["trace"]["unit_tensor"]].sum().item()) == 0
+
+    # P1-R3-05 elastic_resume preserves all 8 routing overrides!
+    ckpt_p = tmp_path / "elastic_ov.pt"
+    stream_e = torch.randint(8, 250, (128,), dtype=torch.long)
+    mq2._fixed_seq_ids_only = True
+    mq2._uniform_unit_gates = True
+    tcfg_save = ExpansionTrainConfig(steps=2, batch_size=2, seq_len=8, grad_accum=1, checkpoint_path=str(ckpt_p), checkpoint_every=1)
+    opt_e = torch.optim.AdamW(mq2.parameters(), lr=1e-3)
+    scaler_e = torch.amp.GradScaler("cpu", enabled=False)
+    import random
+    save_training(tcfg_save, mq2, opt_e, scaler_e, random.Random(0), stream_e, 1, [1.0], [], (torch.zeros((1, 8), dtype=torch.long), torch.zeros((1, 8), dtype=torch.long)), network=mq2)
+    mq2_new = AdharaSRG(cfg_q2)
+    tcfg_load = ExpansionTrainConfig(steps=2, batch_size=1, seq_len=8, grad_accum=2, resume_from=str(ckpt_p), elastic_resume=True)
+    load_training(tcfg_load, mq2_new, stream_e)
+    assert mq2_new.export_routing_overrides() == mq2.export_routing_overrides()
+
+    # P1-R4-02 warmup_steps=inf rejected; P1-R4-03 commit_turn bad span leaves bank untouched!
+    with pytest.raises(ValueError, match="warmup_steps"):
+        train_with_expansion(mq2, stream_e, ExpansionTrainConfig(steps=1, batch_size=1, seq_len=8, warmup_steps=float("inf")))  # type: ignore[arg-type]
+    mq2.enable_episodic_memory()
+    mem2 = mq2.episodic_memory
+    assert mem2 is not None
+    with torch.no_grad():
+        mem2.write_gate.bias.fill_(5.0)
+    with pytest.raises((TypeError, ValueError)):
+        mem2.commit_turn(torch.randn(1, 3, mq2.d_model), [11, "bad_tok"], allow_write=True)  # type: ignore[list-item]
+    assert int(mem2.slot_occupied.sum().item()) == 0
+
 
 
 
