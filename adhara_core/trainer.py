@@ -423,7 +423,7 @@ def train_with_expansion(
         device=device,
         lr=train_cfg.lr,
     )
-    scaler = make_grad_scaler(device, enabled=use_scaler)
+    scaler = make_grad_scaler(device, enabled=use_scaler, fsdp=is_fsdp(network))
 
     def batch(size):
         if isinstance(token_stream, TokenShards):
@@ -505,10 +505,15 @@ def train_with_expansion(
                 mean_rank_tok = float(tok_t.item()) / float(world)
             else:
                 mean_rank_tok = local_tok_sum
+            if mean_rank_tok <= 0.0:
+                model._discard_pending_ckpt_stats()
+                loss_history.append(0.0)
+                last_step = step
+                continue
             for micro, ((x, y), n_tok_m) in enumerate(zip(micro_batches, micro_tok_counts)):
                 # Weight each microbatch by its exact supervised token share so gradients match
                 # global token-weighted loss across arbitrary grad_accum and <BOS> boundary counts.
-                loss_scale = (n_tok_m / mean_rank_tok) if mean_rank_tok > 0.0 else (1.0 / float(train_cfg.grad_accum))
+                loss_scale = n_tok_m / mean_rank_tok
                 defer = world > 1 and micro + 1 < train_cfg.grad_accum
                 with network.no_sync() if defer else nullcontext():
                     with autocast_context(device, amp_dtype):
@@ -539,6 +544,10 @@ def train_with_expansion(
                 and scale_after is not None
                 and scale_after < scale_before
             )
+            if world > 1:
+                skip_t = torch.tensor([1 if step_skipped else 0], device=device, dtype=torch.int32)
+                torch.distributed.all_reduce(skip_t, op=torch.distributed.ReduceOp.MAX)
+                step_skipped = bool(int(skip_t.item()) != 0)
             if step_skipped:
                 model._discard_pending_ckpt_stats()
             else:
@@ -723,7 +732,7 @@ def train_sft(
         device=device,
         lr=sft_cfg.lr,
     )
-    scaler = make_grad_scaler(device, enabled=use_scaler)
+    scaler = make_grad_scaler(device, enabled=use_scaler, fsdp=is_fsdp(network))
 
     def batch(size):
         if isinstance(token_stream, TokenShards):
@@ -785,8 +794,13 @@ def train_sft(
             else:
                 mean_rank_w = local_weight_sum
 
+            if mean_rank_w <= 0.0:
+                model._discard_pending_ckpt_stats()
+                loss_history.append(0.0)
+                continue
+
             for micro, (x, masked_y, weights, w_sum) in enumerate(micro_items):
-                loss_scale = (w_sum / mean_rank_w) if mean_rank_w > 0.0 else 0.0
+                loss_scale = w_sum / mean_rank_w
                 defer = world > 1 and micro + 1 < sft_cfg.grad_accum
                 with network.no_sync() if defer else nullcontext():
                     with autocast_context(device, amp_dtype):
@@ -822,6 +836,10 @@ def train_sft(
                 and scale_after is not None
                 and scale_after < scale_before
             )
+            if world > 1:
+                skip_t = torch.tensor([1 if step_skipped else 0], device=device, dtype=torch.int32)
+                torch.distributed.all_reduce(skip_t, op=torch.distributed.ReduceOp.MAX)
+                step_skipped = bool(int(skip_t.item()) != 0)
             if step_skipped:
                 model._discard_pending_ckpt_stats()
             else:

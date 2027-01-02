@@ -568,10 +568,10 @@ def test_mtp_training_doc_boundaries_and_lossless_speculative_decode(tmp_path):
     for st in model.mtp_head.mtp_stages:
         assert st.fuse_proj.weight.grad is not None and st.fuse_proj.weight.grad.abs().sum().item() > 0
 
-    # Pure cross-document targets (every token is a new <BOS> doc) must not produce NaN MTP loss.
+    # Pure cross-document targets (every token is a new <BOS> doc) must produce exact 0.0 finite MTP loss (FSDP-safe).
     all_bos = torch.full((1, 6), BOS_ID, dtype=torch.long)
     out_bd = model(all_bos[:, :-1], targets=all_bos[:, 1:], update_stats=False)
-    assert out_bd["mtp_loss"] is None and torch.isfinite(out_bd["loss"])
+    assert out_bd["mtp_loss"] is not None and float(out_bd["mtp_loss"].item()) == 0.0 and torch.isfinite(out_bd["loss"])
 
     # Speculative drafting shapes + bit-exact lossless parity against greedy generate().
     model.eval()

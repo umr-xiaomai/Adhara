@@ -226,8 +226,8 @@ class _NoOpGradScaler:
         return None
 
 
-def make_grad_scaler(device: torch.device, enabled: bool) -> Any:
-    """Create PyTorch 2.1+ and 2.4+ safe GradScaler for CUDA or Ascend NPU."""
+def make_grad_scaler(device: torch.device, enabled: bool, *, fsdp: bool = False) -> Any:
+    """Create PyTorch 2.1+ and 2.4+ safe GradScaler (including ShardedGradScaler for FSDP FP16)."""
     if not enabled or not is_accelerator(device):
         return _NoOpGradScaler()
     if device.type == "npu":
@@ -236,6 +236,10 @@ def make_grad_scaler(device: torch.device, enabled: bool) -> Any:
             # Ascend 910A FP16 starts cleanly without overflow skips at init_scale=1024
             return npu_mod.amp.GradScaler(init_scale=1024.0, enabled=True)
         return _NoOpGradScaler()
+    if fsdp and device.type == "cuda":
+        from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
+
+        return ShardedGradScaler(enabled=True)
     if hasattr(torch.amp, "GradScaler"):
         return torch.amp.GradScaler("cuda", enabled=True)
     return torch.cuda.amp.GradScaler(enabled=True)

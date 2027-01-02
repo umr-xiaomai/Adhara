@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import random
+import threading
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -91,6 +92,17 @@ class SRGEpisodicMemoryBank(nn.Module):
         self.entity_slot_map: dict[str, int] = {}
         # Normalized shallow-feature visual prototypes keyed by slot_id for O(K) OOD object registration
         self.visual_prototypes: dict[int, torch.Tensor] = {}
+        # Reentrant lock serializing concurrent chat vs vision-entity memory slot allocations
+        self._mem_lock = threading.RLock()
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state.pop("_mem_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._mem_lock = threading.RLock()
 
     def _load_from_state_dict(
         self,
@@ -114,18 +126,19 @@ class SRGEpisodicMemoryBank(nn.Module):
         return len(self.slot_spans)
 
     def clear_writable(self) -> None:
-        with torch.no_grad():
-            self.slot_occupied[self.writable_mask] = False
-            self.slot_betas[self.writable_mask] = 1.0
-        for sid in list(self.slot_spans):
-            if sid < self.n_writable:
-                del self.slot_spans[sid]
-        for eid, sid in list(self.entity_slot_map.items()):
-            if sid < self.n_writable:
-                del self.entity_slot_map[eid]
-        for sid in list(self.visual_prototypes):
-            if sid < self.n_writable:
-                del self.visual_prototypes[sid]
+        with self._mem_lock:
+            with torch.no_grad():
+                self.slot_occupied[self.writable_mask] = False
+                self.slot_betas[self.writable_mask] = 1.0
+            for sid in list(self.slot_spans):
+                if sid < self.n_writable:
+                    del self.slot_spans[sid]
+            for eid, sid in list(self.entity_slot_map.items()):
+                if sid < self.n_writable:
+                    del self.entity_slot_map[eid]
+            for sid in list(self.visual_prototypes):
+                if sid < self.n_writable:
+                    del self.visual_prototypes[sid]
 
     def export_spans(self) -> dict[int, list[int]]:
         return {int(k): [int(t) for t in v] for k, v in self.slot_spans.items()}
@@ -200,20 +213,23 @@ class SRGEpisodicMemoryBank(nn.Module):
         raw = feature.detach().cpu().float()
         if raw.numel() == 0:
             raise ValueError("visual prototype feature must be non-empty")
+        if not torch.isfinite(raw).all():
+            raise ValueError("visual prototype feature must contain only finite values")
         new_views = raw if raw.ndim == 2 else raw.reshape(1, -1)
         new_views = F.normalize(new_views, dim=-1, eps=1e-6)
         cap = max(1, int(max_views))
 
-        if append and sid in self.visual_prototypes:
-            old_views = self._proto_views_2d(self.visual_prototypes[sid])
-            if old_views.shape[-1] == new_views.shape[-1]:
-                combined = torch.cat([old_views, new_views], dim=0)[-cap:]
-                self.visual_prototypes[sid] = combined[0] if combined.shape[0] == 1 else combined
-                return int(combined.shape[0])
+        with self._mem_lock:
+            if append and sid in self.visual_prototypes:
+                old_views = self._proto_views_2d(self.visual_prototypes[sid])
+                if old_views.shape[-1] == new_views.shape[-1]:
+                    combined = torch.cat([old_views, new_views], dim=0)[-cap:]
+                    self.visual_prototypes[sid] = combined[0] if combined.shape[0] == 1 else combined
+                    return int(combined.shape[0])
 
-        trimmed = new_views[-cap:]
-        self.visual_prototypes[sid] = trimmed[0] if trimmed.shape[0] == 1 else trimmed
-        return int(trimmed.shape[0])
+            trimmed = new_views[-cap:]
+            self.visual_prototypes[sid] = trimmed[0] if trimmed.shape[0] == 1 else trimmed
+            return int(trimmed.shape[0])
 
     @torch.no_grad()
     def commit_entity_state(
@@ -241,57 +257,70 @@ class SRGEpisodicMemoryBank(nn.Module):
         prop = self.propose_write(h_seq, token_mask=token_mask)
         key = prop["key"][0].to(device=self.keys.device, dtype=torch.float32)
 
-        chosen_sid = self.entity_slot_map.get(eid, -1)
-        overwrote = False
-        same_entity_update = False
-        if chosen_sid >= 0 and chosen_sid < self.n_writable:
-            overwrote = True
-            same_entity_update = True
-        else:
-            chosen_sid = -1
-            w_free = self.writable_mask & (~self.slot_occupied)
-            free_ids = torch.nonzero(w_free, as_tuple=False).squeeze(-1)
-            if free_ids.numel() > 0:
-                chosen_sid = int(free_ids[0].item())
-            else:
-                # Prefer evicting a non-entity writable slot before touching another tracked entity.
-                w_occ = self.writable_mask & self.slot_occupied
-                occ_ids = torch.nonzero(w_occ, as_tuple=False).squeeze(-1)
-                if occ_ids.numel() == 0:
-                    return {"wrote": False, "slot_id": -1, "overwrote": False, "entity_id": eid}
-                bound = set(self.entity_slot_map.values())
-                non_entity = [int(i) for i in occ_ids.tolist() if int(i) not in bound]
-                cand_ids = (
-                    torch.tensor(non_entity, device=self.keys.device, dtype=torch.long)
-                    if non_entity
-                    else occ_ids
-                )
-                k_cand = F.normalize(self.keys.index_select(0, cand_ids).float(), dim=-1, eps=1e-6)
-                min_pos = int(torch.argmin(torch.matmul(k_cand, key)).item())
-                chosen_sid = int(cand_ids[min_pos].item())
+        with self._mem_lock:
+            prev_sid = self.entity_slot_map.get(eid, -1)
+            chosen_sid = prev_sid
+            overwrote = False
+            same_entity_update = False
+            carried_proto: torch.Tensor | None = None
+            if 0 <= chosen_sid < self.n_writable:
                 overwrote = True
+                same_entity_update = True
+            else:
+                # If entity was previously consolidated into a locked slot, carry over its
+                # visual prototypes and retire the locked copy so it never duplicates margin=0.
+                if prev_sid >= self.n_writable:
+                    carried_proto = self.visual_prototypes.pop(prev_sid, None)
+                    self.slot_occupied[prev_sid] = False
+                    self.slot_spans.pop(prev_sid, None)
+                chosen_sid = -1
+                w_free = self.writable_mask & (~self.slot_occupied)
+                free_ids = torch.nonzero(w_free, as_tuple=False).squeeze(-1)
+                if free_ids.numel() > 0:
+                    chosen_sid = int(free_ids[0].item())
+                else:
+                    # Prefer evicting a non-entity writable slot before touching another tracked entity.
+                    w_occ = self.writable_mask & self.slot_occupied
+                    occ_ids = torch.nonzero(w_occ, as_tuple=False).squeeze(-1)
+                    if occ_ids.numel() == 0:
+                        return {"wrote": False, "slot_id": -1, "overwrote": False, "entity_id": eid}
+                    bound = set(self.entity_slot_map.values())
+                    non_entity = [int(i) for i in occ_ids.tolist() if int(i) not in bound]
+                    cand_ids = (
+                        torch.tensor(non_entity, device=self.keys.device, dtype=torch.long)
+                        if non_entity
+                        else occ_ids
+                    )
+                    k_cand = F.normalize(self.keys.index_select(0, cand_ids).float(), dim=-1, eps=1e-6)
+                    min_pos = int(torch.argmin(torch.matmul(k_cand, key)).item())
+                    chosen_sid = int(cand_ids[min_pos].item())
+                    overwrote = True
 
-        self._prune_slot_bindings(chosen_sid, keep_entity_id=eid)
-        self.keys.data[chosen_sid].copy_(key.to(self.keys.dtype))
-        self.slot_occupied[chosen_sid] = True
-        self.active_mask[chosen_sid] = True
-        self.slot_betas[chosen_sid] = max(1e-4, min(1.0, float(beta)))
-        self.slot_spans[chosen_sid] = [int(t) for t in list(span_token_ids)[: self.max_span_tokens]]
-        self.entity_slot_map[eid] = chosen_sid
-        if visual_prototype is not None:
-            self.register_visual_prototype(
-                chosen_sid,
-                visual_prototype,
-                append=bool(append_visual_prototype and same_entity_update),
-                max_views=max_visual_views,
-            )
+            self._prune_slot_bindings(chosen_sid, keep_entity_id=eid)
+            self.keys.data[chosen_sid].copy_(key.to(self.keys.dtype))
+            self.slot_occupied[chosen_sid] = True
+            self.active_mask[chosen_sid] = True
+            self.slot_betas[chosen_sid] = max(1e-4, min(1.0, float(beta)))
+            self.slot_spans[chosen_sid] = [int(t) for t in list(span_token_ids)[: self.max_span_tokens]]
+            self.entity_slot_map[eid] = chosen_sid
+            if carried_proto is not None:
+                self.visual_prototypes[chosen_sid] = carried_proto
+                same_entity_update = True
+            if visual_prototype is not None:
+                self.register_visual_prototype(
+                    chosen_sid,
+                    visual_prototype,
+                    append=bool(append_visual_prototype and same_entity_update),
+                    max_views=max_visual_views,
+                )
+            has_proto = chosen_sid in self.visual_prototypes
         return {
             "wrote": True,
             "committed": 1,
             "slot_id": chosen_sid,
             "overwrote": overwrote,
             "entity_id": eid,
-            "has_visual_prototype": chosen_sid in self.visual_prototypes,
+            "has_visual_prototype": has_proto,
         }
 
     @torch.no_grad()
@@ -324,13 +353,29 @@ class SRGEpisodicMemoryBank(nn.Module):
                 "token_ids": [],
                 "candidates": [],
             }
-        q = F.normalize(feature.detach().cpu().float().reshape(-1), dim=-1, eps=1e-6)
-        rev_entity = {sid: eid for eid, sid in self.entity_slot_map.items()}
-        valid_items: list[tuple[int, torch.Tensor]] = []
-        for sid, proto in self.visual_prototypes.items():
-            views = self._proto_views_2d(proto)
-            if views.shape[-1] == q.numel() and sid in self.slot_spans:
-                valid_items.append((sid, views))
+        raw_q = feature.detach().cpu().float().reshape(-1)
+        if raw_q.numel() == 0 or not torch.isfinite(raw_q).all() or float(raw_q.norm().item()) <= 1e-8:
+            return {
+                "matched": False,
+                "abstained": True,
+                "reason": "invalid_query_feature",
+                "slot_id": -1,
+                "entity_id": None,
+                "cosine": 0.0,
+                "margin": 0.0,
+                "centered": False,
+                "token_ids": [],
+                "candidates": [],
+            }
+        q = F.normalize(raw_q, dim=-1, eps=1e-6)
+        with self._mem_lock:
+            rev_entity = {sid: eid for eid, sid in self.entity_slot_map.items()}
+            valid_items: list[tuple[int, torch.Tensor]] = []
+            for sid, proto in self.visual_prototypes.items():
+                views = self._proto_views_2d(proto)
+                if views.shape[-1] == q.numel() and sid in self.slot_spans:
+                    valid_items.append((sid, views.clone()))
+            span_snap = {sid: list(self.slot_spans[sid]) for sid, _ in valid_items}
         if not valid_items:
             return {
                 "matched": False,
@@ -376,27 +421,31 @@ class SRGEpisodicMemoryBank(nn.Module):
         has_runner_up = len(scored) > 1
         second_cos = scored[1][0] if has_runner_up else -1.0
         margin = (best_cos - second_cos) if has_runner_up else best_cos
-        abstained = (best_cos < float(min_cosine)) or (has_runner_up and margin < float(min_margin))
+        abstained = (
+            (not math.isfinite(best_cos))
+            or (best_cos < float(min_cosine))
+            or (has_runner_up and ((not math.isfinite(margin)) or margin < float(min_margin)))
+        )
         top_list = scored[: max(1, int(top_k))]
         candidates = [
             {
                 "slot_id": sid,
                 "entity_id": rev_entity.get(sid),
                 "cosine": float(cos),
-                "token_ids": list(self.slot_spans.get(sid, ())),
+                "token_ids": list(span_snap.get(sid, ())),
             }
             for cos, sid in top_list
         ]
         return {
             "matched": not abstained,
             "abstained": abstained,
-            "reason": None if not abstained else ("low_cosine" if best_cos < float(min_cosine) else "low_margin"),
+            "reason": None if not abstained else ("low_cosine" if (not math.isfinite(best_cos) or best_cos < float(min_cosine)) else "low_margin"),
             "slot_id": -1 if abstained else best_sid,
             "entity_id": None if abstained else rev_entity.get(best_sid),
             "cosine": float(best_cos),
             "margin": float(margin),
             "centered": use_centered,
-            "token_ids": [] if abstained else list(self.slot_spans.get(best_sid, ())),
+            "token_ids": [] if abstained else list(span_snap.get(best_sid, ())),
             "candidates": candidates,
         }
 
@@ -467,59 +516,60 @@ class SRGEpisodicMemoryBank(nn.Module):
         is_update = u_beta >= self.update_threshold
         ov_thr = self.overwrite_cos_update if is_update else self.overwrite_cos_new
 
-        w_occ = self.writable_mask & self.slot_occupied
-        occ_ids = torch.nonzero(w_occ, as_tuple=False).squeeze(-1)
-        # Strictly isolate chat turns from deterministic physical-entity slots so dialogue never
-        # overwrites or evicts tracked world-state entities under bank pressure.
-        entity_bound = set(self.entity_slot_map.values())
-        chat_occ_list = [int(i) for i in occ_ids.tolist() if int(i) not in entity_bound]
-        chat_occ_ids = (
-            torch.tensor(chat_occ_list, device=self.keys.device, dtype=torch.long)
-            if chat_occ_list
-            else occ_ids.new_empty((0,))
-        )
-        chosen_sid = -1
-        overwrote = False
-        best_cos = -1.0
+        with self._mem_lock:
+            w_occ = self.writable_mask & self.slot_occupied
+            occ_ids = torch.nonzero(w_occ, as_tuple=False).squeeze(-1)
+            # Strictly isolate chat turns from deterministic physical-entity slots so dialogue never
+            # overwrites or evicts tracked world-state entities under bank pressure.
+            entity_bound = set(self.entity_slot_map.values())
+            chat_occ_list = [int(i) for i in occ_ids.tolist() if int(i) not in entity_bound]
+            chat_occ_ids = (
+                torch.tensor(chat_occ_list, device=self.keys.device, dtype=torch.long)
+                if chat_occ_list
+                else occ_ids.new_empty((0,))
+            )
+            chosen_sid = -1
+            overwrote = False
+            best_cos = -1.0
 
-        if chat_occ_ids.numel() > 0:
-            k_occ = F.normalize(self.keys.index_select(0, chat_occ_ids).float(), dim=-1, eps=1e-6)
-            sims = torch.matmul(k_occ, key)
-            best_val, best_pos = torch.max(sims, dim=0)
-            best_cos = float(best_val.item())
-            if best_cos >= ov_thr:
-                chosen_sid = int(chat_occ_ids[int(best_pos.item())].item())
-                overwrote = True
-
-        if chosen_sid < 0:
-            w_free = self.writable_mask & (~self.slot_occupied)
-            free_ids = torch.nonzero(w_free, as_tuple=False).squeeze(-1)
-            if free_ids.numel() > 0:
-                chosen_sid = int(free_ids[0].item())
-            elif chat_occ_ids.numel() > 0:
-                # Full writable bank: evict only among non-entity chat slots.
+            if chat_occ_ids.numel() > 0:
                 k_occ = F.normalize(self.keys.index_select(0, chat_occ_ids).float(), dim=-1, eps=1e-6)
                 sims = torch.matmul(k_occ, key)
-                min_pos = int(torch.argmin(sims).item())
-                chosen_sid = int(chat_occ_ids[min_pos].item())
-                overwrote = True
-            else:
-                return {
-                    "wrote": False,
-                    "slot_id": -1,
-                    "overwrote": False,
-                    "reason": "entity_slots_full",
-                    "write_beta": w_beta,
-                    "update_beta": u_beta,
-                }
+                best_val, best_pos = torch.max(sims, dim=0)
+                best_cos = float(best_val.item())
+                if best_cos >= ov_thr:
+                    chosen_sid = int(chat_occ_ids[int(best_pos.item())].item())
+                    overwrote = True
 
-        if commit:
-            self._prune_slot_bindings(chosen_sid, keep_entity_id=None)
-            self.keys.data[chosen_sid].copy_(key.to(self.keys.dtype))
-            self.slot_occupied[chosen_sid] = True
-            self.active_mask[chosen_sid] = True
-            self.slot_betas[chosen_sid] = max(1e-4, min(1.0, w_beta))
-            self.slot_spans[chosen_sid] = [int(t) for t in list(span_token_ids)[: self.max_span_tokens]]
+            if chosen_sid < 0:
+                w_free = self.writable_mask & (~self.slot_occupied)
+                free_ids = torch.nonzero(w_free, as_tuple=False).squeeze(-1)
+                if free_ids.numel() > 0:
+                    chosen_sid = int(free_ids[0].item())
+                elif chat_occ_ids.numel() > 0:
+                    # Full writable bank: evict only among non-entity chat slots.
+                    k_occ = F.normalize(self.keys.index_select(0, chat_occ_ids).float(), dim=-1, eps=1e-6)
+                    sims = torch.matmul(k_occ, key)
+                    min_pos = int(torch.argmin(sims).item())
+                    chosen_sid = int(chat_occ_ids[min_pos].item())
+                    overwrote = True
+                else:
+                    return {
+                        "wrote": False,
+                        "slot_id": -1,
+                        "overwrote": False,
+                        "reason": "entity_slots_full",
+                        "write_beta": w_beta,
+                        "update_beta": u_beta,
+                    }
+
+            if commit:
+                self._prune_slot_bindings(chosen_sid, keep_entity_id=None)
+                self.keys.data[chosen_sid].copy_(key.to(self.keys.dtype))
+                self.slot_occupied[chosen_sid] = True
+                self.active_mask[chosen_sid] = True
+                self.slot_betas[chosen_sid] = max(1e-4, min(1.0, w_beta))
+                self.slot_spans[chosen_sid] = [int(t) for t in list(span_token_ids)[: self.max_span_tokens]]
 
         return {
             "wrote": True,
@@ -646,25 +696,26 @@ class SRGEpisodicMemoryBank(nn.Module):
     @torch.no_grad()
     def consolidate_to_locked(self) -> dict[str, int]:
         """Losslessly migrate occupied writable slots into locked bank slots."""
-        src_ids = torch.nonzero(self.writable_mask & self.slot_occupied, as_tuple=False).squeeze(-1).tolist()
-        locked_free = torch.nonzero((~self.writable_mask) & (~self.slot_occupied), as_tuple=False).squeeze(-1).tolist()
-        migrated = 0
-        for src, dst in zip(src_ids, locked_free):
-            self.keys.data[dst].copy_(self.keys.data[src])
-            self.slot_occupied[dst] = True
-            self.active_mask[dst] = True
-            self.slot_betas[dst] = self.slot_betas[src]
-            if src in self.slot_spans:
-                self.slot_spans[dst] = list(self.slot_spans.pop(src))
-            for eid, sid in list(self.entity_slot_map.items()):
-                if sid == src:
-                    self.entity_slot_map[eid] = dst
-            if src in self.visual_prototypes:
-                self.visual_prototypes[dst] = self.visual_prototypes.pop(src)
-            self.slot_occupied[src] = False
-            self.slot_betas[src] = 1.0
-            migrated += 1
-        return {"migrated": migrated, "remaining_writable_occupied": len(src_ids) - migrated}
+        with self._mem_lock:
+            src_ids = torch.nonzero(self.writable_mask & self.slot_occupied, as_tuple=False).squeeze(-1).tolist()
+            locked_free = torch.nonzero((~self.writable_mask) & (~self.slot_occupied), as_tuple=False).squeeze(-1).tolist()
+            migrated = 0
+            for src, dst in zip(src_ids, locked_free):
+                self.keys.data[dst].copy_(self.keys.data[src])
+                self.slot_occupied[dst] = True
+                self.active_mask[dst] = True
+                self.slot_betas[dst] = self.slot_betas[src]
+                if src in self.slot_spans:
+                    self.slot_spans[dst] = list(self.slot_spans.pop(src))
+                for eid, sid in list(self.entity_slot_map.items()):
+                    if sid == src:
+                        self.entity_slot_map[eid] = dst
+                if src in self.visual_prototypes:
+                    self.visual_prototypes[dst] = self.visual_prototypes.pop(src)
+                self.slot_occupied[src] = False
+                self.slot_betas[src] = 1.0
+                migrated += 1
+            return {"migrated": migrated, "remaining_writable_occupied": len(src_ids) - migrated}
 
 
 @dataclass

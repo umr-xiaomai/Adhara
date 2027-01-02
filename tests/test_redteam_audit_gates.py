@@ -502,3 +502,104 @@ def test_p0_07_08_10_m2_pure_ce_analytical_flops_and_wsv_no_gt_mask(tmp_path: Pa
     manifest.write_text(json.dumps(row) + "\n", encoding="utf-8")
     clean_pairs, _ = run_adhara31_mvp._load_manifest_pairs(manifest)
     assert clean_pairs[0]["entities"][0]["bbox_before"] == [10, 10, 30, 30]
+
+
+def test_codex_r1_p0a_p0b_p0c_p0d_and_p1_regressions(tmp_path: Path):
+    """Regression gates covering all P0-A..D and P1 counterexamples surfaced by Codex gpt-6.3-astra."""
+    from scripts import bench_m2_matched_arms
+
+    # P0-A: Zero-supervised MTP batch keeps MTPStage attached to autograd (0.0 loss with valid grad_fn)
+    m_mtp = _make_clean_srg(prelude=1, n_steps=3, coda=1, mtp_steps=2, seed=91)
+    m_mtp.train()
+    x_z = torch.tensor([[BOS_ID, 20, 21, 22, 23, 24, 25, 26]], dtype=torch.long)
+    t_all_ign = torch.full_like(x_z, -100)
+    out_z = m_mtp(x_z, targets=t_all_ign, update_stats=False, return_logits=True)
+    assert out_z["mtp_loss"] is not None and float(out_z["mtp_loss"].item()) == 0.0
+    assert out_z["mtp_loss"].requires_grad and out_z["ce_loss"] is not None and torch.isfinite(out_z["ce_loss"])
+    out_z["loss"].backward()
+    assert m_mtp.mtp_head is not None and m_mtp.mtp_head.mtp_stages[0].fuse_proj.weight.grad is not None
+
+    # P0-B: Mid-forward danger race on WorldStateBus aborts SPEAK/TTS before commit + vec[1] & same-ts protection
+    bus = WorldStateBus(state_dim=32)
+    bus.publish(WorldStatePacket(frame_ts_ms=100, visual_frontend="test", horizon_margin_mm=10.0))
+    srg = _make_clean_srg(prelude=0, n_steps=2, coda=0, seed=92)
+    tok = ByteBPETokenizer(regex_version="v2")
+    srg.enable_duplex(tick_ms=80, world_state_dim=32)
+    brain = Adhara31WorldBrain(
+        srg_model=srg, tokenizer=tok,
+        visual_frontend=DeterministicPatchFrontend(feat_dim=16, seed=92),
+        wsv_heads=WSVFiveHeadModule(16), horizon_guard=HorizonSafetyGuard(), world_state_dim=32,
+    )
+    orig_fwd = srg.forward_duplex
+
+    def _racy_fwd(*args, **kwargs):
+        res = orig_fwd(*args, **kwargs)
+        # Simulate 20 Hz safety reflex latching mid-forward!
+        bus.publish(WorldStatePacket(frame_ts_ms=102, visual_frontend="test", horizon_margin_mm=0.2))
+        res["control_logits"] = torch.tensor([[[-5.0, 10.0, -5.0, -5.0]]])  # Force SPEAK logits
+        return res
+
+    srg.forward_duplex = _racy_fwd  # type: ignore[method-assign]
+    r_race = brain.step_duplex_from_bus(bus, user_text="hi", steps_override=1)
+    assert r_race.safe_hold is True and r_race.duplex.action == DuplexAction.YIELD
+    assert r_race.duplex.abort_tts is True and r_race.duplex.tts_flushed == []
+
+    # Same-timestamp safe frame (ts=102) MUST NOT overwrite danger at ts=102 or allow clear!
+    bus.publish(WorldStatePacket(frame_ts_ms=102, visual_frontend="test", horizon_margin_mm=20.0))
+    assert bus.acknowledge_safe_clear() is False
+    # Newer safe frame (ts=105) keeps vec[1] == 1.0 while latched, then allows explicit clear
+    bus.publish(WorldStatePacket(frame_ts_ms=105, visual_frontend="test", horizon_margin_mm=20.0))
+    snap_p, snap_v, _, _ = bus.snapshot()
+    assert snap_p is not None and snap_p.abstention_triggered is True and float(snap_v[1].item()) == 1.0
+    assert bus.acknowledge_safe_clear(expected_version=bus.safety_version) is True
+    assert bus.is_safe_hold is False
+
+    # P0-C: Analytical FLOPs ledger reports executed dense seq FLOPs > algorithmic Top-K FLOPs and rejects unknown arms
+    tiny_v = bench_m2_matched_arms.SCALE_SPECS["tiny"]["vocab_size"]
+    m_srg, _ = bench_m2_matched_arms.build_arm_model("srg_v44_static", "tiny", tiny_v)
+    led = bench_m2_matched_arms._analytical_flops_ledger(m_srg, seq_len=64)
+    assert led["executed_dense_seq_fwd_gflops"] > led["total_analytical_fwd_gflops"]
+    with pytest.raises(ValueError, match="unknown M2 arm"):
+        bench_m2_matched_arms.build_arm_model("typo_arm_name", "tiny", tiny_v)
+
+    # P1-05 & P1-06: At progress=0.50 losing twin stays -inf (never displaces normal unit), and no duplicate IDs
+    torch.manual_seed(95)
+    cfg_p = SRGConfig.from_preset(
+        "tiny", vocab_size=320, d_model=64, d_routing=32, d_kv_latent=32, unit_rank=16,
+        n_steps=2, page_size=8, init_pages=1, max_pages=2, writable_slots=2,
+        top_k_units=8, top_k_writable=1, pair_unbind_steps=100, pair_balance_weight=0.0,
+    )
+    mp = AdharaSRG(cfg_p)
+    mp.eval()
+    p0, c0 = mp.unit_pool.split_expand([0], epsilon=0.02, target_writable=False)[0]
+    pp, pl = divmod(p0, cfg_p.page_size)
+    cp, cl = divmod(c0, cfg_p.page_size)
+    with torch.no_grad():
+        mp.unit_pool.pages[pp].pair_ttl[pl] = 50
+        mp.unit_pool.pages[cp].pair_ttl[cl] = 50
+        kp = torch.nn.functional.normalize(mp.unit_pool.pages[pp].k_in[pl].float(), dim=-1)
+        _, _, _, top_idx, _ = mp.unit_pool.forward_step(
+            torch.randn(1, 1, 64), kp.view(1, 1, -1), torch.zeros(1, 1, mp.unit_pool.total_slots), update_stats=False
+        )
+        ids = top_idx[0, 0].tolist()
+        assert len(ids) == len(set(ids)), f"Duplicate unit IDs selected: {ids}"
+        assert c0 not in ids, f"Losing twin displaced normal candidate at progress=0.50: {ids}"
+
+    # P1-12: NaN visual query abstains, locked->writable update retires old prototype, query_memory_text succeeds
+    assert srg.episodic_memory is not None
+    mem = srg.episodic_memory
+    h_d = torch.randn(1, 4, srg.d_model)
+    v_a = torch.eye(16)[0]
+    mem.commit_entity_state("obj_a", h_d, [15, 16], visual_prototype=v_a)
+    mem.consolidate_to_locked()
+    mem.commit_entity_state("obj_a", h_d, [15, 17], visual_prototype=v_a, append_visual_prototype=True)
+    m_ok = mem.match_visual_prototype(v_a, min_cosine=0.5, min_margin=0.1, centered=False)
+    assert m_ok["matched"] is True and m_ok["entity_id"] == "obj_a"
+    m_nan = mem.match_visual_prototype(torch.full((16,), float("nan")), centered=False)
+    assert m_nan["matched"] is False and m_nan["abstained"] is True
+    # Verify query_memory_text no longer raises KeyError("score")
+    with torch.no_grad():
+        mem.null_logit.fill_(-10.0)
+    hits = brain.query_memory_text("test", top_k=2)
+    assert all("score" in h and "weight" in h for h in hits)
+

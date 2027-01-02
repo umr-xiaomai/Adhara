@@ -915,19 +915,30 @@ class WorldStateBus:
     abstention latch in O(1) microseconds.
     """
 
-    def __init__(self, state_dim: int = 32) -> None:
+    def __init__(self, state_dim: int = 32, *, safety_margin_mm: float = 1.0) -> None:
         self.state_dim = int(state_dim)
+        self.safety_margin_mm = float(safety_margin_mm)
         self._lock = threading.Lock()
         self._packet: WorldStatePacket | None = None
         self._roi_features: dict[str, torch.Tensor] = {}
         self._state_vec: torch.Tensor = torch.zeros(self.state_dim, dtype=torch.float32)
         self._seq: int = 0
+        self._safety_version: int = 0
         self._last_frame_ts_ms: int = -1
+        self._last_danger_ts_ms: int = -1
         self._abstention: bool = False
         self._abstention_reason: str | None = None
         self._safety_latched: bool = False
         self._safety_latch_reason: str | None = None
         self._dropped_stale_count: int = 0
+
+    def _is_packet_dangerous(self, packet: WorldStatePacket) -> tuple[bool, str | None]:
+        margin = float(packet.horizon_margin_mm)
+        if packet.abstention_triggered:
+            return True, packet.abstention_reason or "horizon_safety_hold"
+        if (not math.isfinite(margin)) or margin <= self.safety_margin_mm:
+            return True, packet.abstention_reason or f"margin_le_{self.safety_margin_mm:.1f}mm"
+        return False, None
 
     def publish(
         self,
@@ -937,6 +948,10 @@ class WorldStateBus:
         # Defensive deep-copy and tensor clone outside the lock prevent caller mutations
         # from corrupting live System-1 bus reads.
         pkt_copy = copy.deepcopy(packet)
+        is_danger, danger_reason = self._is_packet_dangerous(pkt_copy)
+        if is_danger and not pkt_copy.abstention_triggered:
+            pkt_copy.abstention_triggered = True
+            pkt_copy.abstention_reason = danger_reason
         vec = pkt_copy.to_state_vector(self.state_dim).clone()
         feats_cpu = (
             {str(k): v.detach().cpu().float().clone() for k, v in roi_features.items()}
@@ -945,45 +960,74 @@ class WorldStateBus:
         )
         pkt_ts = int(pkt_copy.frame_ts_ms)
         with self._lock:
-            # Emergency safety triggers ALWAYS engage the sticky latch immediately, even if
-            # delivered from a faster 20 Hz reflex thread with an earlier frame timestamp.
-            if pkt_copy.abstention_triggered:
+            # Emergency safety triggers ALWAYS engage the sticky latch and bump safety_version & seq,
+            # even when delivered from a faster 20 Hz reflex thread with an earlier frame timestamp.
+            if is_danger:
                 self._safety_latched = True
-                self._safety_latch_reason = pkt_copy.abstention_reason or "horizon_safety_hold"
-            if self._packet is not None and pkt_ts < self._last_frame_ts_ms:
-                # Reject stale out-of-order packets so old safe frames never overwrite newer state.
+                self._safety_latch_reason = danger_reason or "horizon_safety_hold"
+                self._last_danger_ts_ms = max(self._last_danger_ts_ms, pkt_ts)
+                self._safety_version += 1
+                self._seq += 1
+                if self._packet is None or pkt_ts >= self._last_frame_ts_ms:
+                    self._packet = pkt_copy
+                    self._roi_features = feats_cpu
+                    self._state_vec = vec
+                    self._last_frame_ts_ms = pkt_ts
+                self._abstention = True
+                self._abstention_reason = self._safety_latch_reason
+                return self._seq
+            # Reject stale safe frames (older than latest frame OR not strictly newer than latest danger).
+            if (self._packet is not None and pkt_ts < self._last_frame_ts_ms) or (
+                self._last_danger_ts_ms >= 0 and pkt_ts <= self._last_danger_ts_ms
+            ):
                 self._dropped_stale_count += 1
                 return self._seq
             self._packet = pkt_copy
             self._roi_features = feats_cpu
             self._state_vec = vec
             self._last_frame_ts_ms = pkt_ts
-            self._abstention = bool(pkt_copy.abstention_triggered)
-            self._abstention_reason = pkt_copy.abstention_reason
+            self._abstention = False
+            self._abstention_reason = None
             self._seq += 1
             return self._seq
 
-    def acknowledge_safe_clear(self) -> bool:
-        """Explicitly clear the sticky safety latch once the latest packet is non-abstaining."""
+    def acknowledge_safe_clear(self, *, expected_version: int | None = None) -> bool:
+        """Explicitly clear the sticky safety latch once a strictly newer safe frame has arrived."""
         with self._lock:
+            if expected_version is not None and int(expected_version) != self._safety_version:
+                return False
             if self._packet is not None and self._packet.abstention_triggered:
+                return False
+            if self._last_danger_ts_ms >= 0 and self._last_frame_ts_ms <= self._last_danger_ts_ms:
                 return False
             self._safety_latched = False
             self._safety_latch_reason = None
+            self._abstention = False
+            self._abstention_reason = None
+            self._safety_version += 1
             return True
 
     def snapshot(self) -> tuple[WorldStatePacket | None, torch.Tensor, dict[str, torch.Tensor], int]:
         with self._lock:
             pkt_out = copy.deepcopy(self._packet) if self._packet is not None else None
-            if pkt_out is not None and self._safety_latched and not pkt_out.abstention_triggered:
-                pkt_out.abstention_triggered = True
-                pkt_out.abstention_reason = self._safety_latch_reason or "sticky_safety_latch"
+            vec_out = self._state_vec.clone()
+            if self._safety_latched:
+                if pkt_out is not None and not pkt_out.abstention_triggered:
+                    pkt_out.abstention_triggered = True
+                    pkt_out.abstention_reason = self._safety_latch_reason or "sticky_safety_latch"
+                if vec_out.numel() > 1:
+                    vec_out[1] = 1.0
             return (
                 pkt_out,
-                self._state_vec.clone(),
+                vec_out,
                 {k: v.clone() for k, v in self._roi_features.items()},
                 self._seq,
             )
+
+    @property
+    def safety_version(self) -> int:
+        with self._lock:
+            return int(self._safety_version)
 
     @property
     def is_safe_hold(self) -> bool:
@@ -1036,6 +1080,11 @@ class Adhara31WorldBrain:
         self.duplex_session = DuplexSession(self.srg, self.tokenizer, tts_sink=self.tts_sink)
         self._pending_user_tokens: deque[int] = deque(maxlen=512)
         self.step_counter = 0
+
+    def reset_session(self) -> None:
+        """Reset both duplex KV/audio state and pending user-token FIFO cleanly."""
+        self.duplex_session.reset()
+        self._pending_user_tokens.clear()
 
     def _next_user_token_id(self, user_text: str) -> int:
         """Enqueue multi-token user utterances into a bounded FIFO and stream 1 token per 80 ms tick."""
@@ -1310,7 +1359,11 @@ class Adhara31WorldBrain:
         committed = 0
         overwritten = 0
         ood_matches: dict[str, dict[str, Any]] = {}
-        safe_hold = bool(packet.abstention_triggered)
+        safe_hold = bool(
+            packet.abstention_triggered
+            or (not math.isfinite(float(packet.horizon_margin_mm)))
+            or float(packet.horizon_margin_mm) <= float(self.horizon_guard.safety_margin_mm)
+        )
 
         # Red Line #3: System-0a 20 Hz safety reflex NEVER blocks on System-1 neural forward.
         if safe_hold and safety_reflex_shortcircuit:
@@ -1401,13 +1454,19 @@ class Adhara31WorldBrain:
     ) -> WorldBrainTickResult:
         """Advance System-1 full-duplex chat cleanly from a decoupled ``WorldStateBus`` without blocking on Vision."""
         pkt, state_vec, _, _ = bus.snapshot()
+        pre_safety_ver = bus.safety_version
         if pkt is None:
             pkt = WorldStatePacket(
                 frame_ts_ms=int(time.time() * 1000),
                 visual_frontend=self.visual_frontend.name,
             )
         t0 = time.perf_counter()
-        safe_hold = bool(bus.is_safe_hold or pkt.abstention_triggered)
+        safe_hold = bool(
+            bus.is_safe_hold
+            or pkt.abstention_triggered
+            or (not math.isfinite(float(pkt.horizon_margin_mm)))
+            or float(pkt.horizon_margin_mm) <= float(self.horizon_guard.safety_margin_mm)
+        )
         if safe_hold and safety_reflex_shortcircuit:
             duplex_res = self.duplex_session.force_safety_yield(
                 reason=bus.abstention_reason or pkt.abstention_reason or "horizon_1mm_abstention",
@@ -1424,20 +1483,28 @@ class Adhara31WorldBrain:
                 total_ms=round((time.perf_counter() - t0) * 1000.0, 3),
             )
         user_tok_id = self._next_user_token_id(user_text)
+
+        # Atomic pre-commit safety re-check: if a danger frame latches on the bus WHILE
+        # forward_duplex() is executing, suppress SPEAK/TTS emission and emit YIELD immediately.
+        def _bus_tripped() -> bool:
+            return bool(bus.is_safe_hold or (bus.safety_version != pre_safety_ver and bus.is_safe_hold))
+
         duplex_res = self.duplex_session.step(
             user_token_id=user_tok_id,
             world_state_frame=state_vec,
             force_interrupt=bool(force_interrupt or safe_hold),
             action_override=DuplexAction.YIELD if safe_hold else None,
             steps_override=steps_override,
+            safety_gate=_bus_tripped,
         )
+        tripped_mid_tick = bool(safe_hold or bus.is_safe_hold)
         self.step_counter += 1
         return WorldBrainTickResult(
             packet=pkt,
             duplex=duplex_res,
             committed_entities=0,
             overwritten_entities=0,
-            safe_hold=safe_hold,
+            safe_hold=tripped_mid_tick,
             ood_matches={},
             system0_ms=0.0,
             total_ms=round((time.perf_counter() - t0) * 1000.0, 3),
@@ -1464,7 +1531,8 @@ class Adhara31WorldBrain:
             out.append(
                 {
                     "slot_id": item["slot_id"],
-                    "score": round(float(item["score"]), 4),
+                    "score": round(float(item.get("hybrid_score", item.get("weight", 0.0))), 4),
+                    "weight": round(float(item.get("weight", 0.0)), 4),
                     "cosine": round(float(item["cosine"]), 4),
                     "text": self.tokenizer.decode(item["token_ids"]),
                 }

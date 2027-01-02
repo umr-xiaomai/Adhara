@@ -549,6 +549,7 @@ class DuplexSession:
         allow_write: bool = False,
         force_interrupt: bool = False,
         action_override: DuplexAction | None = None,
+        safety_gate: Any | None = None,
     ) -> DuplexTickResult:
         """Advance the full-duplex stream by one O(1) tick."""
         t0 = time.perf_counter()
@@ -604,7 +605,10 @@ class DuplexSession:
         ctrl_probs_t = F.softmax(ctrl_logits, dim=-1)
         ctrl_probs = {name: round(float(ctrl_probs_t[idx].item()), 4) for idx, name in enumerate(ACTION_NAMES)}
 
-        if force_interrupt and self.speaking:
+        safety_tripped = bool(safety_gate is not None and safety_gate())
+        if safety_tripped:
+            action = DuplexAction.YIELD
+        elif force_interrupt and self.speaking:
             action = DuplexAction.YIELD
         elif action_override is not None:
             action = DuplexAction(int(action_override))
@@ -623,7 +627,7 @@ class DuplexSession:
             self.assistant_prev_id = DUPLEX_SILENCE_ID
             self.assistant_prev_audio = None
             self._reset_decoder_buffer()
-            self.tts_sink.on_abort("user_barge_in")
+            self.tts_sink.on_abort("horizon_safety_hold" if safety_tripped else "user_barge_in")
         elif action == DuplexAction.LISTEN:
             if self.speaking and isinstance(self.tts_sink, SentenceChunkedTextSink):
                 tts_flushed.extend(self.tts_sink.flush_remaining())

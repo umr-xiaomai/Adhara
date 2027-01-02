@@ -387,6 +387,10 @@ def load_training(config, model, stream):
                 state_dict=payload["state_dict"],
                 writer=payload.get("online_write_trained") is True,
             )
+            if "episodic_spans" in payload:
+                state["episodic_spans"] = payload["episodic_spans"]
+            if "episodic_meta" in payload:
+                state["episodic_meta"] = payload["episodic_meta"]
         else:
             state = torch.load(src, map_location="cpu", weights_only=True)
             if state.get("format") != "srg_training_v1":
@@ -458,16 +462,34 @@ def load_training(config, model, stream):
         elastic_ignore.add("parallelism")
     if saved_settings.get("lr_schedule") == "wsd" and cur_settings.get("lr_schedule") == "wsd":
         # WSD allows extending or triggering decay when resuming from the stable plateau,
-        # but forbids jumping back from an already-started decay phase onto the plateau.
-        saved_decay = int(saved_settings.get("decay_steps", 0))
-        saved_steps = int(saved_settings.get("steps", 0))
+        # but forbids any upward LR jump once cosine decay has actually started.
+        from .trainer import _wsd_lr
+
         saved_step = int(state["step"])
-        if saved_decay > 0 and saved_step >= (saved_steps - saved_decay):
-            cur_decay_start = int(config.steps) - int(config.decay_steps)
-            if int(config.decay_steps) <= 0 or cur_decay_start > saved_step:
+        saved_steps = int(saved_settings.get("steps", 0))
+        saved_decay = int(saved_settings.get("decay_steps", 0))
+        saved_warmup = int(saved_settings.get("warmup_steps", 0))
+        if saved_step > saved_warmup and saved_step < int(config.steps):
+            last_lr = _wsd_lr(
+                saved_step - 1,
+                saved_steps,
+                float(saved_settings["lr"]),
+                float(saved_settings["min_lr"]),
+                saved_warmup,
+                saved_decay,
+            )
+            next_lr = _wsd_lr(
+                saved_step,
+                int(config.steps),
+                float(config.lr),
+                float(config.min_lr),
+                int(config.warmup_steps),
+                int(config.decay_steps),
+            )
+            if next_lr > last_lr + 1e-12:
                 raise ValueError(
-                    f"cannot resume WSD checkpoint at step {saved_step} (already in decay >= {saved_steps - saved_decay}) "
-                    f"back onto a stable plateau (new decay start {cur_decay_start})"
+                    f"cannot resume WSD checkpoint at step {saved_step} with upward LR jump "
+                    f"({last_lr:.6g} -> {next_lr:.6g}); adjust steps/decay_steps so decay remains monotonic"
                 )
         elastic_ignore.update({"steps", "decay_steps"})
     for key in set(saved_settings) | set(cur_settings):

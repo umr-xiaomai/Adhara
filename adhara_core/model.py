@@ -282,7 +282,11 @@ class MultiTokenPredictor(nn.Module):
                 valid_pair = valid_in & same_doc
             else:
                 valid_pair = valid_in
-            eff_tgt = torch.where(valid_pair, tgt_next, torch.full_like(tgt_next, -100))
+            eff_tgt = torch.where(
+                valid_pair & (tgt_next != PAD_ID),
+                tgt_next,
+                torch.full_like(tgt_next, -100),
+            )
 
             tok_safe = tok_in.clamp(min=0, max=vocab_size - 1)
             tok_e = tok_emb(tok_safe).to(h_prev.dtype)
@@ -351,6 +355,11 @@ class MultiTokenPredictor(nn.Module):
                     ignore_index=-100,
                 )
                 stage_losses.append(ce_k)
+            else:
+                # Keep every MTPStage attached to the autograd graph with exact 0 loss so FSDP
+                # executes identical backward reduce-scatter collectives on all ranks even when
+                # one rank has zero locally supervised MTP targets.
+                stage_losses.append(h_mtp.float().sum() * 0.0)
 
             cur_h = h_mtp
             cur_targets = eff_tgt
@@ -1037,7 +1046,12 @@ class AdharaSRG(nn.Module):
         halt_loss_weight: float = 0.0,
     ) -> dict[str, Any]:
         """Forward pass through the layerless Self-Routing Graph."""
-        if self._pending_ckpt_stats and not self._defer_stats_to_step and not torch.is_inference_mode_enabled():
+        if (
+            self.training
+            and self._pending_ckpt_stats
+            and not self._defer_stats_to_step
+            and not torch.is_inference_mode_enabled()
+        ):
             self._flush_pending_ckpt_stats()
 
         if inputs_embeds is not None:
@@ -1135,7 +1149,11 @@ class AdharaSRG(nn.Module):
 
         n_steps = int(steps_override) if steps_override is not None else int(self.config.n_steps)
         n_steps = max(1, min(n_steps, int(self.config.max_steps)))
-        do_stats = self.training if update_stats is None else bool(update_stats)
+        do_stats = (
+            False
+            if torch.is_inference_mode_enabled()
+            else (self.training if update_stats is None else bool(update_stats))
+        )
 
         route_cache = None
         readout = x.new_zeros(())
@@ -1602,20 +1620,27 @@ class AdharaSRG(nn.Module):
                 flat_logits = logits.reshape(-1, self.vocab_size).float()
                 flat_targets = targets.reshape(-1)
                 if target_weights is None:
-                    ce_loss = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100)
+                    valid_mask = flat_targets != -100
+                    if bool(valid_mask.any().item()):
+                        ce_loss = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100)
+                    else:
+                        ce_loss = flat_logits.sum() * 0.0
                     loss = ce_loss
                     if self.config.z_loss_weight > 0.0:
-                        valid_mask = flat_targets != -100
                         lse = torch.logsumexp(flat_logits, dim=-1)
                         z_loss = (lse.square() * valid_mask).sum() / valid_mask.sum().clamp_min(1)
                         loss = loss + float(self.config.z_loss_weight) * z_loss
-                    halt_mask = (flat_targets != -100).float()
+                    halt_mask = valid_mask.float()
                 else:
                     per_tok = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100, reduction="none")
                     w_flat = target_weights.reshape(-1).to(dtype=flat_logits.dtype) * (flat_targets != -100).to(
                         dtype=flat_logits.dtype
                     )
-                    ce_loss = (per_tok * w_flat).sum() / w_flat.sum().clamp_min(1.0)
+                    w_denom = w_flat.sum()
+                    if float(w_denom.detach().item()) > 0.0:
+                        ce_loss = (per_tok * w_flat).sum() / w_denom
+                    else:
+                        ce_loss = flat_logits.sum() * 0.0
                     loss = ce_loss
                     if self.config.z_loss_weight > 0.0:
                         valid_mask = w_flat > 0

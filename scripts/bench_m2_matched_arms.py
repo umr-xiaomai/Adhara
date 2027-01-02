@@ -149,7 +149,9 @@ def _make_srg_config(spec: dict[str, Any], arm: str, vocab_size: int) -> SRGConf
     mtp_steps = 0
     init_pages = int(spec["sse_start_pages"]) if arm == "srg_v44_sse" else int(spec["init_pages"])
 
-    if arm == "ablate_attn_res":
+    if arm == "srg_v44_static" or arm == "srg_v44_sse":
+        pass
+    elif arm == "ablate_attn_res":
         attn_res = False
     elif arm == "ablate_step_cond":
         step_cond = False
@@ -164,6 +166,8 @@ def _make_srg_config(spec: dict[str, Any], arm: str, vocab_size: int) -> SRGConf
         prelude, coda = 0, 0
     elif arm == "add_mtp":
         mtp_steps = 1
+    else:
+        raise ValueError(f"unknown M2 arm: {arm!r}")
 
     return SRGConfig(
         preset_name=f"m2_{arm}",
@@ -418,48 +422,69 @@ def _analytical_flops_ledger(
         dkv = int(cfg.d_kv_latent)
         v = int(cfg.vocab_size)
         n_steps = int(cfg.n_steps)
-        n_pre = len(model.prelude_ops) if model.prelude_ops is not None else 0
-        n_coda = len(model.coda_ops) if model.coda_ops is not None else 0
         fixed_ops = list(model.prelude_ops or ()) + list(model.coda_ops or ())
         n_fixed_attn = sum(1 for op in fixed_ops if op.use_attn)
         n_fixed_delta = len(fixed_ops) - n_fixed_attn
 
-        # Fixed sandwich ops (Linear + causal SDPA / DeltaNet)
+        # Fixed sandwich ops: Delta includes QKV (3d^2) + g_proj (d^2) + o_proj (d^2) + beta/a (2dH) = 5d^2 + 2dH.
         fixed_lin = 0
         for op in fixed_ops:
             fixed_lin += 3 * d * int(cfg.residual_ff_dim)
             if op.use_attn:
                 fixed_lin += d * dkv + d * d + 2 * dkv * d + d * d
             else:
-                fixed_lin += 3 * d * d + 2 * d * int(cfg.delta_heads) + d * d
-        # Recurrent SRG core per step (active sequence ops + unit pool + residual core + routing GEMMs)
-        avg_seq_lin = (
-            (int(cfg.n_attn_ops) * (d * d + 2 * dkv * d + d * d + d * dr)
-             + int(cfg.n_delta_ops) * (3 * d * d + 2 * d * int(cfg.delta_heads) + d * d + d * dr))
-            / max(1, int(cfg.n_attn_ops) + int(cfg.n_delta_ops))
-        )
-        per_step_lin = (
-            d * dkv  # shared latent down
-            + dr * (int(cfg.n_attn_ops) + int(cfg.n_delta_ops))
-            + int(cfg.top_k_seq_ops) * avg_seq_lin
+                fixed_lin += 5 * d * d + 2 * d * int(cfg.delta_heads)
+
+        attn_op_lin = d * d + 2 * dkv * d + d * d + d * dr
+        delta_op_lin = 5 * d * d + 2 * d * int(cfg.delta_heads) + d * dr
+        n_a = int(cfg.n_attn_ops)
+        n_d = int(cfg.n_delta_ops)
+        total_seq = max(1, n_a + n_d)
+        avg_seq_lin = (n_a * attn_op_lin + n_d * delta_op_lin) / float(total_seq)
+        # Executed dense-group seq-op cost when fast_dispatch runs all n_attn + n_delta ops in parallel.
+        exec_seq_lin = (n_a * attn_op_lin + n_d * delta_op_lin) if cfg.fast_dispatch else (int(cfg.top_k_seq_ops) * avg_seq_lin)
+
+        shared_per_step = (
+            d * dkv
+            + dr * total_seq
             + dr * model.unit_pool.total_slots
             + model.unit_pool.top_k * (3 * d * int(cfg.unit_rank) + dr * int(cfg.unit_rank))
             + 3 * d * int(cfg.residual_ff_dim)
-            + (d * d if model.input_inj_proj is not None else 0)
         )
-        lin_per_tok = 2 * (d * dr + fixed_lin + n_steps * per_step_lin + d * v)
-        lin_flops = t * lin_per_tok
+        # Input injection runs strictly on step_idx > 0 (n_steps - 1 times).
+        inj_lin = max(0, n_steps - 1) * d * d if model.input_inj_proj is not None else 0
+        # Training MTP head cost (fuse_proj 2d^2 + FixedStageOp attn refiner + vocab head dV per stage).
+        mtp_steps = len(model.mtp_head.mtp_stages) if model.mtp_head is not None else 0
+        mtp_lin = mtp_steps * (2 * d * d + 3 * d * int(cfg.residual_ff_dim) + d * dkv + d * d + 2 * dkv * d + d * d + d * v)
 
-        # Expected active attention vs delta ops inside the recurrent core
-        total_seq = max(1, int(cfg.n_attn_ops) + int(cfg.n_delta_ops))
-        exp_attn_per_step = float(cfg.top_k_seq_ops) * float(cfg.n_attn_ops) / float(total_seq)
-        exp_delta_per_step = float(cfg.top_k_seq_ops) * float(cfg.n_delta_ops) / float(total_seq)
+        alg_lin_per_tok = 2 * (d * dr + fixed_lin + n_steps * (shared_per_step + int(cfg.top_k_seq_ops) * avg_seq_lin) + inj_lin + d * v)
+        exec_lin_per_tok = 2 * (d * dr + fixed_lin + n_steps * (shared_per_step + exec_seq_lin) + inj_lin + d * v)
+        lin_flops = t * alg_lin_per_tok
+        exec_lin_flops = t * exec_lin_per_tok
+
+        exp_attn_per_step = float(cfg.top_k_seq_ops) * float(n_a) / float(total_seq)
+        exp_delta_per_step = float(cfg.top_k_seq_ops) * float(n_d) / float(total_seq)
+        exec_attn_per_step = float(n_a) if cfg.fast_dispatch else exp_attn_per_step
+        exec_delta_per_step = float(n_d) if cfg.fast_dispatch else exp_delta_per_step
+
         sdpa_flops = int(round((n_fixed_attn + n_steps * exp_attn_per_step) * 2 * t * (t + 1) * d))
+        exec_sdpa_flops = int(round((n_fixed_attn + n_steps * exec_attn_per_step) * 2 * t * (t + 1) * d))
         delta_hd = max(1, d // max(1, int(cfg.delta_heads)))
-        # Per-token Gated DeltaNet state read/update: 3 matrix-vector products (2 FLOPs/MAC) per head.
-        delta_flops = int(
-            round((n_fixed_delta + n_steps * exp_delta_per_step) * t * int(cfg.delta_heads) * 6 * delta_hd * delta_hd)
-        )
+        delta_flops = int(round((n_fixed_delta + n_steps * exp_delta_per_step) * t * int(cfg.delta_heads) * 6 * delta_hd * delta_hd))
+        exec_delta_flops = int(round((n_fixed_delta + n_steps * exec_delta_per_step) * t * int(cfg.delta_heads) * 6 * delta_hd * delta_hd))
+        mtp_train_fwd_flops = t * (2 * mtp_lin) + mtp_steps * 2 * t * (t + 1) * d
+        total_fwd = lin_flops + sdpa_flops + delta_flops
+        total_exec_fwd = exec_lin_flops + exec_sdpa_flops + exec_delta_flops
+        train_mult = 4.0 if grad_ckpt else 3.0
+        return {
+            "linear_fwd_gflops": round(lin_flops / 1e9, 4),
+            "sdpa_causal_fwd_gflops": round(sdpa_flops / 1e9, 4),
+            "delta_recurrence_fwd_gflops": round(delta_flops / 1e9, 4),
+            "total_analytical_fwd_gflops": round(total_fwd / 1e9, 4),
+            "executed_dense_seq_fwd_gflops": round(total_exec_fwd / 1e9, 4),
+            "mtp_extra_fwd_gflops": round(mtp_train_fwd_flops / 1e9, 4),
+            "est_train_gflops": round(((total_exec_fwd + mtp_train_fwd_flops) * train_mult) / 1e9, 4),
+        }
     else:
         lin_flops = sdpa_flops = delta_flops = 0
 
@@ -547,17 +572,20 @@ def run_arm(
     sse_step = max(2, steps // 2) if arm == "srg_v44_sse" else -1
     sse_events: list[dict[str, Any]] = []
     tokens_seen = 0
+    excluded_eval_s = 0.0
     t0 = time.perf_counter()
 
     model.train()
     for step in range(steps):
         if step == sse_step and isinstance(model, AdharaSRG):
+            t_ev0 = time.perf_counter()
             pre_ce, pre_ppl = evaluate_ce(model, val_batches, device=device, use_bf16=use_bf16)
             split_budget = max(4, model.config.page_size // 2)
             ev = model.unit_pool.grow_page(n_split=split_budget, epsilon=model.config.split_epsilon)
             cur_lr = _wsd_lr(step, steps, lr)
             opt = sync_optimizer_after_expansion(opt, model, device=device, lr=cur_lr, weight_decay=0.1)
             post_ce, post_ppl = evaluate_ce(model, val_batches, device=device, use_bf16=use_bf16)
+            excluded_eval_s += time.perf_counter() - t_ev0
             sse_events.append(
                 {
                     "step": step,
@@ -595,16 +623,17 @@ def run_arm(
 
     if device.type == "cuda":
         torch.cuda.synchronize(device)
-    elapsed = max(1e-6, time.perf_counter() - t0)
+    elapsed = max(1e-6, (time.perf_counter() - t0) - excluded_eval_s)
+    # Capture training peak VRAM BEFORE deepcopy/CPU FLOP profiling so profiling clones never inflate it.
+    peak_vram_gib = (
+        float(torch.cuda.max_memory_allocated(device)) / float(1024**3) if device.type == "cuda" else 0.0
+    )
     val_ce, val_ppl = evaluate_ce(model, val_batches, device=device, use_bf16=use_bf16)
     eval_gflops, train_gflops = _profile_arm_gflops(model, val_batches[0], device=device)
     analytical_flops = _analytical_flops_ledger(
         model,
         seq_len=int(val_batches[0][0].shape[1]),
         grad_ckpt=bool(grad_ckpt and isinstance(model, AdharaSRG)),
-    )
-    peak_vram_gib = (
-        float(torch.cuda.max_memory_allocated(device)) / float(1024**3) if device.type == "cuda" else 0.0
     )
     final_total = (
         int(model.parameter_report()["total_params"])

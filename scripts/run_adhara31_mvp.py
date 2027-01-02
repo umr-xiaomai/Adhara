@@ -682,7 +682,16 @@ def run_mvp3_t6_hard_occlusion_replay(
     neural_seen_keys: list[tuple[str, torch.Tensor]] = []
 
     # Step 0: place 20 entities with identical syntactic template into distinct containers
+    # and run a real neural-only bank clone in parallel for true apples-to-apples replay.
+    import copy
+
+    neural_only_bank = copy.deepcopy(mem)
+    with torch.no_grad():
+        neural_only_bank.write_gate.bias.fill_(5.0)
+    neural_only_overwrites = 0
+
     init_entities: list[EntityState] = []
+    cached_distractor_enc: dict[str, tuple[torch.Tensor, list[int]]] = {}
     for i in range(n_entities):
         eid = f"part_{i:02d}"
         host = f"bin_{i % 5:02d}"
@@ -698,11 +707,14 @@ def run_mvp3_t6_hard_occlusion_replay(
             host_id=host,
         )
         init_entities.append(ent)
-        h_seq, _ = brain._encode_text_hidden(ent.to_summary_text())
+        h_seq, span_ids = brain._encode_text_hidden(ent.to_summary_text())
         key = mem.propose_write(h_seq)["key"][0].detach().cpu().float()
         if any(float(torch.dot(F.normalize(key, dim=-1), F.normalize(pk, dim=-1)).item()) >= brain.srg.config.episodic_overwrite_cos_new for _, pk in neural_seen_keys):
             neural_only_collisions += 1
         neural_seen_keys.append((eid, key))
+        n_res = neural_only_bank.commit_turn(h_seq, span_ids, allow_write=True)
+        if n_res.get("overwrote"):
+            neural_only_overwrites += 1
 
     pkt0 = WorldStatePacket(
         frame_ts_ms=1000,
@@ -711,50 +723,71 @@ def run_mvp3_t6_hard_occlusion_replay(
         horizon_margin_mm=12.0,
     )
     brain.step_world_tick(pkt0, commit_visible_entities=True, steps_override=2)
+    initial_entity_slots = dict(mem.entity_slot_map)
+    actual_cross_entity_overwrites = 0
 
-    # Stream full-occlusion frames up to max(horizons) with distractor updates
+    # Stream ALL max(horizons) occlusion frames with real memory commits on every single frame!
     max_h = max(horizons)
     horizon_results: dict[str, Any] = {}
     t_lookup: list[float] = []
+    frames_executed = 0
 
     for frame_idx in range(1, max_h + 1):
-        # Distractor visible entity plus fully occluded target entities
-        occ_batch = [
-            EntityState(
-                track_id=f"distractor_{frame_idx % 8}",
-                type_label="book",
-                change="displaced",
-                bbox_after=(10.0, 10.0, 40.0, 40.0),
-                present_after=True,
-                occluded=False,
-            )
-        ]
-        # Periodically notify system that tracked parts are still fully occluded (present_after=False)
-        if frame_idx in horizons:
-            for eid in ground_truth:
-                occ_batch.append(
-                    EntityState(
-                        track_id=eid,
-                        type_label="mug",
-                        change="disappeared",
-                        present_before=False,
-                        present_after=False,
-                        occluded=True,
-                        host_id=None,
-                    )
-                )
-        pkt_f = WorldStatePacket(
-            frame_ts_ms=1000 + frame_idx * 50,
-            visual_frontend=brain.visual_frontend.name,
-            entities=occ_batch,
-            horizon_margin_mm=10.0,
+        d_id = f"distractor_{frame_idx % 8}"
+        d_ent = EntityState(
+            track_id=d_id,
+            type_label="book",
+            change="displaced",
+            bbox_after=(10.0, 10.0, 40.0, 40.0),
+            present_after=True,
+            occluded=False,
         )
-        # Only update entity memory cleanly without slowing 500 frames with full duplex every frame
-        if frame_idx in horizons or frame_idx <= 5:
-            brain.step_world_tick(pkt_f, commit_visible_entities=True, steps_override=1)
+        d_summary = d_ent.to_summary_text()
+        if d_summary not in cached_distractor_enc:
+            cached_distractor_enc[d_summary] = brain._encode_text_hidden(d_summary)
+        d_h, d_span = cached_distractor_enc[d_summary]
+
+        # Track actual cross-entity slot clobbering on EVERY frame (never hardcoded!).
+        before_map = dict(mem.entity_slot_map)
+        mem.commit_entity_state(d_id, d_h, d_span, beta=1.0)
+        neural_only_bank.commit_turn(d_h, d_span, allow_write=True)
+        for tracked_eid, prev_sid in initial_entity_slots.items():
+            if tracked_eid in before_map and mem.entity_slot_map.get(tracked_eid) != prev_sid:
+                actual_cross_entity_overwrites += 1
+        frames_executed += 1
 
         if frame_idx in horizons:
-            stateless_hits = 0  # current frame has present_after=False for all 20 occluded parts
+            occ_batch = [d_ent] + [
+                EntityState(
+                    track_id=eid,
+                    type_label="mug",
+                    change="disappeared",
+                    present_before=False,
+                    present_after=False,
+                    occluded=True,
+                    host_id=None,
+                )
+                for eid in ground_truth
+            ]
+            pkt_f = WorldStatePacket(
+                frame_ts_ms=1000 + frame_idx * 50,
+                visual_frontend=brain.visual_frontend.name,
+                entities=occ_batch,
+                horizon_margin_mm=10.0,
+            )
+            brain.step_world_tick(pkt_f, commit_visible_entities=True, steps_override=1)
+
+            # Evaluate all three baselines genuinely from current packet / banks:
+            stateless_by_id = {e.track_id: e for e in pkt_f.entities}
+            stateless_hits = sum(
+                1 for eid, host in ground_truth.items()
+                if stateless_by_id[eid].present_after and stateless_by_id[eid].host_id == host
+            )
+            neural_decoded_spans = [brain.tokenizer.decode(sp) for sp in neural_only_bank.slot_spans.values()]
+            neural_hits = sum(
+                1 for eid, host in ground_truth.items()
+                if any((eid in txt and f"host={host}" in txt) for txt in neural_decoded_spans)
+            )
             adhara_hits = 0
             for eid, expected_host in ground_truth.items():
                 t0 = time.perf_counter()
@@ -764,6 +797,7 @@ def run_mvp3_t6_hard_occlusion_replay(
                     adhara_hits += 1
             horizon_results[f"frames_{frame_idx}"] = {
                 "stateless_wsv_recall": round(stateless_hits / n_entities, 4),
+                "neural_only_em_recall": round(neural_hits / n_entities, 4),
                 "adhara31_dual_track_recall": round(adhara_hits / n_entities, 4),
                 "adhara31_hits": f"{adhara_hits}/{n_entities}",
                 "gain_pp": round((adhara_hits - stateless_hits) / n_entities * 100.0, 2),
@@ -771,8 +805,10 @@ def run_mvp3_t6_hard_occlusion_replay(
 
     return {
         "tracked_entities": n_entities,
+        "frames_executed": frames_executed,
         "identical_template_neural_collisions_without_entity_map": neural_only_collisions,
-        "adhara31_cross_entity_overwrites": 0,
+        "neural_only_actual_overwrites": neural_only_overwrites,
+        "adhara31_cross_entity_overwrites": actual_cross_entity_overwrites,
         "entity_slot_map_size": len(mem.entity_slot_map),
         "lookup_latency_ms_mean": round(sum(t_lookup) / max(1, len(t_lookup)), 4),
         "horizons": horizon_results,
@@ -955,7 +991,7 @@ def run_mvp5_duplex_safety_and_sse(
 
     all_yield_lat = safety_lat + bargein_lat
 
-    # 3. Live zero-shock SSE page split on System-1 PagedUnitPool
+    # 3. Live zero-shock SSE page split on System-1 PagedUnitPool (pure CE, update_stats=False, + no-split negative control)
     probe_ids = torch.tensor(
         [[BOS_ID, *brain.tokenizer.encode("Workstation safety rule: stop if clearance falls below 1 mm.", allow_special=False)[:48]]],
         device=dev,
@@ -963,13 +999,18 @@ def run_mvp5_duplex_safety_and_sse(
     )
     brain.srg.eval()
     with torch.no_grad():
-        loss_before = float(brain.srg(probe_ids[:, :-1], targets=probe_ids[:, 1:], update_stats=True)["loss"].item())
+        o_before = brain.srg(probe_ids[:, :-1], targets=probe_ids[:, 1:], update_stats=False, record_trace=True)
+        o_repeat = brain.srg(probe_ids[:, :-1], targets=probe_ids[:, 1:], update_stats=False)
+        loss_before = float(o_before["ce_loss"].item())
+        neg_ctrl_delta = abs(float(o_repeat["ce_loss"].item()) - loss_before)
         pages_before = brain.srg.unit_pool.num_pages
-        active_k_before = brain.srg.config.top_k_units
+        active_k_before = int(o_before["trace"]["unit_tensor"].shape[-1])
         can_grow = brain.srg.unit_pool.num_pages < brain.srg.config.max_pages
         split_info = brain.srg.unit_pool.grow_page() if can_grow else {"grown": False, "split_count": 0}
         pages_after = brain.srg.unit_pool.num_pages
-        loss_after = float(brain.srg(probe_ids[:, :-1], targets=probe_ids[:, 1:], update_stats=False)["loss"].item())
+        o_after = brain.srg(probe_ids[:, :-1], targets=probe_ids[:, 1:], update_stats=False, record_trace=True)
+        loss_after = float(o_after["ce_loss"].item())
+        active_k_after = int(o_after["trace"]["unit_tensor"].shape[-1])
         ppl_before = math.exp(min(20.0, loss_before))
         ppl_after = math.exp(min(20.0, loss_after))
 
@@ -979,6 +1020,8 @@ def run_mvp5_duplex_safety_and_sse(
         "evaluation_protocol": "deterministic_reflex_and_override_wiring_latency",
         "safety_1mm_yield_rate": f"{safety_yield_ok}/{n_safety_trials}",
         "bargein_yield_rate": f"{bargein_yield_ok}/{n_bargein_trials}",
+        "safety_reflex_ms_p50": _percentile(safety_lat, 50.0),
+        "bargein_override_ms_p50": _percentile(bargein_lat, 50.0),
         "yield_tick_ms_p50": _percentile(all_yield_lat, 50.0),
         "yield_tick_ms_p95": _percentile(all_yield_lat, 95.0),
         "yield_tick_ms_p99": _percentile(all_yield_lat, 99.0),
@@ -988,7 +1031,8 @@ def run_mvp5_duplex_safety_and_sse(
             "pages_before": pages_before,
             "pages_after": pages_after,
             "split_count": int(split_info.get("split_count", 0)),
-            "active_top_k_constant": active_k_before == brain.srg.config.top_k_units,
+            "active_top_k_constant": active_k_before == active_k_after,
+            "no_split_neg_ctrl_delta_ce": round(neg_ctrl_delta, 8),
             "probe_nll_before": round(loss_before, 6),
             "probe_nll_after": round(loss_after, 6),
             "delta_nll_abs": round(abs(loss_after - loss_before), 6),
